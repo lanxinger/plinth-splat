@@ -94,6 +94,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL is2DGS;
 @property (nonatomic, assign) BOOL splitGTAvailable;
 @property (nonatomic, assign) NSInteger cameraCount;
+@property (nonatomic, assign) NSInteger testCameraCount;
 @property (nonatomic, assign) NSInteger currentCameraIndex;
 @property (nonatomic, copy) NSString *sceneName;
 @property (nonatomic, assign) uint32_t lastEvalIter;
@@ -263,6 +264,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)stepCameraDelta:(NSInteger)delta;
 - (void)resetCamera;
 - (void)setCameraFovY:(float)degrees;
+// mode: 0 = off, 1 = box, 2 = sphere
+- (void)setCropPreviewMode:(NSInteger)mode
+                      minX:(float)minX minY:(float)minY minZ:(float)minZ
+                      maxX:(float)maxX maxY:(float)maxY maxZ:(float)maxZ
+                   centerX:(float)cx centerY:(float)cy centerZ:(float)cz
+                    radius:(float)radius
+                keepInside:(BOOL)keepInside;
 - (BOOL)saveViewportPNGToPath:(NSString *)path
                         width:(uint32_t)width
                        height:(uint32_t)height

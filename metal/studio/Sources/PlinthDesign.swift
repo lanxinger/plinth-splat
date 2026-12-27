@@ -12,33 +12,42 @@ enum PlinthDesign {
     /// Exact Display P3 fill used by the iOS/macOS `Plinth.icon` Liquid Glass icon.
     static let iconPurple = Color(.displayP3, red: 0.37647, green: 0.18431, blue: 0.89412)
 
-    /// High-contrast accent text color (`#643BE0` light, `#A491FF` dark).
+    /// High-contrast accent text color (`#5C30D6` light, `#B09FFF` dark).
     static let accentText = adaptiveColor(
-        light: NSColor(srgbRed: 100.0 / 255.0, green: 59.0 / 255.0, blue: 224.0 / 255.0, alpha: 1.0),
-        dark: NSColor(srgbRed: 164.0 / 255.0, green: 145.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
+        light: NSColor(srgbRed: 92.0 / 255.0, green: 48.0 / 255.0, blue: 214.0 / 255.0, alpha: 1.0),
+        dark: NSColor(srgbRed: 176.0 / 255.0, green: 159.0 / 255.0, blue: 255.0 / 255.0, alpha: 1.0)
     )
 
-    /// Destructive / error coral (`#EB363A` light, `#FF575C` dark).
+    /// Destructive / error coral (`#B0161C` light, `#FF767A` dark).
     static let coral = adaptiveColor(
-        light: NSColor(srgbRed: 235.0 / 255.0, green: 54.0 / 255.0, blue: 58.0 / 255.0, alpha: 1.0),
-        dark: NSColor(srgbRed: 255.0 / 255.0, green: 87.0 / 255.0, blue: 92.0 / 255.0, alpha: 1.0)
+        light: NSColor(srgbRed: 176.0 / 255.0, green: 22.0 / 255.0, blue: 28.0 / 255.0, alpha: 1.0),
+        dark: NSColor(srgbRed: 255.0 / 255.0, green: 118.0 / 255.0, blue: 122.0 / 255.0, alpha: 1.0)
     )
     static let error = coral
 
-    /// Semantic success green (`#34C94D` light, `#4CE566` dark).
+    /// Semantic success green (`#0D6822` light, `#4CE566` dark).
     static let success = adaptiveColor(
-        light: NSColor(srgbRed: 52.0 / 255.0, green: 201.0 / 255.0, blue: 77.0 / 255.0, alpha: 1.0),
+        light: NSColor(srgbRed: 13.0 / 255.0, green: 104.0 / 255.0, blue: 34.0 / 255.0, alpha: 1.0),
         dark: NSColor(srgbRed: 76.0 / 255.0, green: 229.0 / 255.0, blue: 102.0 / 255.0, alpha: 1.0)
     )
 
-    /// Semantic warning orange (`#FD8821`).
-    static let warning = Color(red: 253.0 / 255.0, green: 136.0 / 255.0, blue: 33.0 / 255.0)
+    /// Semantic warning orange (`#964100` light, `#FFA447` dark).
+    static let warning = adaptiveColor(
+        light: NSColor(srgbRed: 150.0 / 255.0, green: 65.0 / 255.0, blue: 0.0 / 255.0, alpha: 1.0),
+        dark: NSColor(srgbRed: 255.0 / 255.0, green: 164.0 / 255.0, blue: 71.0 / 255.0, alpha: 1.0)
+    )
 
-    /// Secondary teal (`#05BD9C`).
-    static let teal = Color(red: 5.0 / 255.0, green: 189.0 / 255.0, blue: 156.0 / 255.0)
+    /// Secondary teal (`#006A56` light, `#2ED8B6` dark).
+    static let teal = adaptiveColor(
+        light: NSColor(srgbRed: 0.0 / 255.0, green: 106.0 / 255.0, blue: 86.0 / 255.0, alpha: 1.0),
+        dark: NSColor(srgbRed: 46.0 / 255.0, green: 216.0 / 255.0, blue: 182.0 / 255.0, alpha: 1.0)
+    )
 
-    /// Secondary cyan highlight.
-    static let cyan = Color(red: 0.40, green: 0.80, blue: 0.89)
+    /// Secondary cyan highlight (`#00627C` light, `#66D4EE` dark).
+    static let cyan = adaptiveColor(
+        light: NSColor(srgbRed: 0.0 / 255.0, green: 98.0 / 255.0, blue: 124.0 / 255.0, alpha: 1.0),
+        dark: NSColor(srgbRed: 102.0 / 255.0, green: 212.0 / 255.0, blue: 238.0 / 255.0, alpha: 1.0)
+    )
 
     /// 3D viewport backdrop matching Plinth's `ColorPalette.modelBackground` (`#0E1314`).
     static let viewportBackground = Color(red: 14.0 / 255.0, green: 19.0 / 255.0, blue: 20.0 / 255.0)
@@ -189,14 +198,16 @@ struct PlinthLogoView: View {
 
 struct PlinthPrimaryButtonStyle: ButtonStyle {
     var compact: Bool = false
+    var fullWidth: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        PlinthPrimaryButtonBody(configuration: configuration, compact: compact)
+        PlinthPrimaryButtonBody(configuration: configuration, compact: compact, fullWidth: fullWidth)
     }
 
     private struct PlinthPrimaryButtonBody: View {
         let configuration: ButtonStyle.Configuration
         let compact: Bool
+        let fullWidth: Bool
         @Environment(\.isEnabled) private var isEnabled
         @State private var isHovered = false
 
@@ -205,6 +216,7 @@ struct PlinthPrimaryButtonStyle: ButtonStyle {
                 .font(PlinthDesign.bodyMediumFont(compact ? 11.5 : 13))
                 .foregroundStyle(Color.white)
                 .padding(.horizontal, compact ? 12 : 16)
+                .frame(maxWidth: fullWidth ? .infinity : nil)
                 .frame(height: compact ? PlinthDesign.compactButtonHeight : PlinthDesign.buttonHeight)
                 .background {
                     RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous)
@@ -225,14 +237,16 @@ struct PlinthPrimaryButtonStyle: ButtonStyle {
 
 struct PlinthSecondaryButtonStyle: ButtonStyle {
     var compact: Bool = false
+    var fullWidth: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        PlinthSecondaryButtonBody(configuration: configuration, compact: compact)
+        PlinthSecondaryButtonBody(configuration: configuration, compact: compact, fullWidth: fullWidth)
     }
 
     private struct PlinthSecondaryButtonBody: View {
         let configuration: ButtonStyle.Configuration
         let compact: Bool
+        let fullWidth: Bool
         @Environment(\.isEnabled) private var isEnabled
         @State private var isHovered = false
 
@@ -241,6 +255,7 @@ struct PlinthSecondaryButtonStyle: ButtonStyle {
                 .font(PlinthDesign.bodyFont(compact ? 11.5 : 13))
                 .foregroundStyle(PlinthDesign.text)
                 .padding(.horizontal, compact ? 10 : 14)
+                .frame(maxWidth: fullWidth ? .infinity : nil)
                 .frame(height: compact ? PlinthDesign.compactButtonHeight : PlinthDesign.buttonHeight)
                 .background {
                     RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous)
@@ -262,14 +277,16 @@ struct PlinthSecondaryButtonStyle: ButtonStyle {
 
 struct PlinthDestructiveButtonStyle: ButtonStyle {
     var compact: Bool = false
+    var fullWidth: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        PlinthDestructiveButtonBody(configuration: configuration, compact: compact)
+        PlinthDestructiveButtonBody(configuration: configuration, compact: compact, fullWidth: fullWidth)
     }
 
     private struct PlinthDestructiveButtonBody: View {
         let configuration: ButtonStyle.Configuration
         let compact: Bool
+        let fullWidth: Bool
         @Environment(\.isEnabled) private var isEnabled
         @State private var isHovered = false
 
@@ -279,6 +296,7 @@ struct PlinthDestructiveButtonStyle: ButtonStyle {
                 .font(PlinthDesign.bodyMediumFont(compact ? 11.5 : 13))
                 .foregroundStyle(PlinthDesign.coral)
                 .padding(.horizontal, compact ? 10 : 14)
+                .frame(maxWidth: fullWidth ? .infinity : nil)
                 .frame(height: compact ? PlinthDesign.compactButtonHeight : PlinthDesign.buttonHeight)
                 .background {
                     RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous)
@@ -501,7 +519,7 @@ struct PlinthSegmentedPicker<Value: Hashable>: View {
 struct PlinthBadge: View {
     let text: String
     var icon: String? = nil
-    var color: Color = PlinthDesign.purple
+    var color: Color = PlinthDesign.accentText
 
     var body: some View {
         HStack(spacing: 3) {

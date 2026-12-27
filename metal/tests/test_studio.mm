@@ -39,6 +39,104 @@ void verify_texture_has_signal(id<MTLTexture> tex, const std::string& label) {
 int main() {
     @autoreleasepool {
         try {
+            // Standalone synthetic checks (run even when build/datasets/playroom is absent)
+            {
+                const std::string synthDir = "/tmp/igs_studio_synth_test";
+                fs::remove_all(synthDir);
+                fs::create_directories(synthDir);
+
+                // Dotted directory name must not be truncated at the last dot
+                const std::string dottedDir = synthDir + "/10.50.43";
+                fs::create_directories(dottedDir);
+                { std::ofstream f1(dottedDir + "/a.jpg"); f1 << "x"; }
+                { std::ofstream f2(dottedDir + "/b.jpg"); f2 << "y"; }
+                IGSProbeResult* dotPr = [IGSStudioEngine probeInputAtPath:[NSString stringWithUTF8String:dottedDir.c_str()]];
+                check([dotPr.recommendedOutputDir hasSuffix:@"/10.50.43_instantgs"],
+                      std::string("Dotted dir recommendedOutputDir truncated: ") + [dotPr.recommendedOutputDir UTF8String]);
+                std::printf("[Studio Test] Dotted dir probe OK: %s\n", [dotPr.recommendedOutputDir UTF8String]);
+
+                // Preview image list must not cap at 512 photos
+                const std::string manyDir = synthDir + "/many_620";
+                fs::create_directories(manyDir);
+                for (int i = 0; i < 620; ++i) {
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "/img_%04d.jpg", i);
+                    std::ofstream f(manyDir + buf);
+                    f << "x";
+                }
+                IGSProbeResult* manyPr = [IGSStudioEngine probeInputAtPath:[NSString stringWithUTF8String:manyDir.c_str()]];
+                check(manyPr.viewCount == 620, "viewCount must report all 620 images");
+                check(manyPr.previewImagePaths.count == 620,
+                      "previewImagePaths must return all 620 images (got " + std::to_string(manyPr.previewImagePaths.count) + ")");
+                std::printf("[Studio Test] 620-photo preview cap OK: %lu paths\n",
+                            static_cast<unsigned long>(manyPr.previewImagePaths.count));
+
+                // 3D crop box & sphere wireframe overlay rendering on a synthetic 2-splat scene
+                const std::string miniPly = synthDir + "/mini.ply";
+                {
+                    std::ofstream f(miniPly, std::ios::binary);
+                    f << "ply\nformat binary_little_endian 1.0\nelement vertex 2\n"
+                      << "property float x\nproperty float y\nproperty float z\n"
+                      << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+                      << "property float opacity\nproperty float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+                      << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\nend_header\n";
+                    const float v0[14] = {-1.0f, -1.0f, -1.0f, 0,0,0, 1.0f, -1,-1,-1, 1,0,0,0};
+                    const float v1[14] = { 1.0f,  1.0f,  1.0f, 0,0,0, 1.0f, -1,-1,-1, 1,0,0,0};
+                    f.write(reinterpret_cast<const char*>(v0), sizeof(v0));
+                    f.write(reinterpret_cast<const char*>(v1), sizeof(v1));
+                }
+                NSError* sErr = nil;
+                IGSStudioEngine* sEng = [[IGSStudioEngine alloc] initWithMetallibPath:@"build/instantgs_metal.metallib"
+                                                                                error:&sErr];
+                check(sEng != nil, sErr ? [sErr.localizedDescription UTF8String] : "synth engine init failed");
+                check([sEng loadTrainedSceneAtPath:[NSString stringWithUTF8String:miniPly.c_str()] error:&sErr],
+                      sErr ? [sErr.localizedDescription UTF8String] : "load mini.ply failed");
+                const uint32_t OW = 320, OH = 240;
+                MTLTextureDescriptor* od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                              width:OW height:OH mipmapped:NO];
+                od.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                id<MTLTexture> oTex = [sEng.device newTextureWithDescriptor:od];
+                auto count_bright = [&](NSInteger mode) -> size_t {
+                    [sEng setCropPreviewMode:mode
+                                        minX:-0.6f minY:-0.6f minZ:-0.6f
+                                        maxX:0.6f maxY:0.6f maxZ:0.6f
+                                     centerX:0.0f centerY:0.0f centerZ:0.0f
+                                      radius:0.6f
+                                  keepInside:YES];
+                    id<MTLCommandBuffer> cb = [sEng.commandQueue commandBuffer];
+                    const BOOL drew = [sEng renderOverlaysToCommandBuffer:cb texture:oTex width:OW height:OH
+                                                        clearBackground:YES showCameras:NO showSparsePoints:NO selectedCamera:-1];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    check(drew == YES, "renderOverlaysToCommandBuffer must return YES for crop preview mode " + std::to_string(mode));
+                    std::vector<uint8_t> px(OW * OH * 4u, 0);
+                    [oTex getBytes:px.data() bytesPerRow:OW * 4u fromRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0];
+                    size_t lit = 0;
+                    for (size_t i = 0; i < OW * OH; ++i) {
+                        if (px[4 * i + 1] > 80 || px[4 * i + 2] > 80 || px[4 * i + 0] > 80) ++lit;
+                    }
+                    return lit;
+                };
+                const size_t boxLit = count_bright(1);
+                const size_t sphereLit = count_bright(2);
+                [sEng setCropPreviewMode:0 minX:0 minY:0 minZ:0 maxX:0 maxY:0 maxZ:0 centerX:0 centerY:0 centerZ:0 radius:1 keepInside:YES];
+                std::printf("[Studio Test] Crop overlays OK: box_px=%zu sphere_px=%zu\n", boxLit, sphereLit);
+                check(boxLit > 100, "Box crop wireframe must render visible pixels");
+                check(sphereLit > 100, "Sphere crop wireframe must render visible pixels");
+
+                // Inverted box crop bounds must be normalized identically to the preview
+                check([sEng sceneBounds].aliveCount == 2, "mini.ply should start with 2 alive splats");
+                [sEng cropBoxMinX:0.0f minY:0.0f minZ:0.0f
+                             maxX:-2.0f maxY:-2.0f maxZ:-2.0f
+                       keepInside:YES];
+                check([sEng sceneBounds].aliveCount == 1,
+                      "Inverted box crop with keepInside=YES must keep the splat inside [-2,0]^3");
+                [sEng undoEdit];
+                check([sEng sceneBounds].aliveCount == 2, "Undo after inverted box crop must restore both splats");
+                std::printf("[Studio Test] Inverted box crop normalization OK\n");
+                fs::remove_all(synthDir);
+            }
+
             const std::string dataset = fs::is_directory("build/datasets/playroom")
                 ? "build/datasets/playroom"
                 : "";
@@ -87,9 +185,10 @@ int main() {
 
             IGSTrainingSnapshot* snap = [eng stepTraining:100];
             check(snap.isFinished && snap.iteration == 100, "should reach iter 100");
-            std::printf("[Studio Test] Live train: iter=%u  P=%u  loss=%.4f  psnr=%.2f dB  %.2fs (%.1f it/s)\n",
+            check(snap.testCameraCount > 0, "evalSplit=YES must report held-out testCameraCount > 0");
+            std::printf("[Studio Test] Live train: iter=%u  P=%u  loss=%.4f  psnr=%.2f dB  %.2fs (%.1f it/s)  testCams=%ld\n",
                         snap.iteration, snap.gaussianCount, snap.loss, snap.psnr,
-                        snap.elapsedSec, snap.itersPerSec);
+                        snap.elapsedSec, snap.itersPerSec, (long)snap.testCameraCount);
 
             // 4. Render RGB & Depth to real bgra8Unorm MTLTextures + GT texture + PNG snapshot
             const uint32_t W = 320, H = 240;

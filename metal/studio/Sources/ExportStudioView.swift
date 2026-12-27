@@ -29,22 +29,23 @@ struct ExportStudioInspectorView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Splat Formats")
                             .font(PlinthDesign.titleFont(13))
+                            .foregroundStyle(PlinthDesign.text)
                         Toggle("PlayCanvas SOG v3 (.sog)", isOn: $vm.exportSelection.exportSOG)
                             .font(PlinthDesign.bodyFont(11.5))
                         Toggle("Scaniverse SPZ v2 (.spz)", isOn: $vm.exportSelection.exportSPZ)
-                            .font(.callout)
+                            .font(PlinthDesign.bodyFont(11.5))
                         Toggle("Web-Viewer Splat (.splat)", isOn: $vm.exportSelection.exportSplat)
-                            .font(.callout)
+                            .font(PlinthDesign.bodyFont(11.5))
                         Toggle(vm.snapshot.isLiveTraining ? "Checkpoint (PLY + cameras)" : "Standard 3DGS (.ply)",
                                isOn: $vm.exportSelection.exportPLY)
-                            .font(.callout)
+                            .font(PlinthDesign.bodyFont(11.5))
 
                         DisclosureGroup("Export Options", isExpanded: $showExportOptions) {
                             VStack(alignment: .leading, spacing: 8) {
                                 if vm.exportSelection.exportSOG {
                                     Text("SOG Palette Size")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .font(PlinthDesign.bodyFont(11))
+                                        .foregroundStyle(PlinthDesign.secondaryText)
                                     PlinthSegmentedPicker(
                                         selection: $vm.exportSelection.sogPaletteSize,
                                         items: [0, 1024, 4096, 16384, 65536],
@@ -63,10 +64,12 @@ struct ExportStudioInspectorView: View {
 
                                 HStack {
                                     Text("Optional Decimate")
-                                        .font(.caption)
+                                        .font(PlinthDesign.bodyFont(11))
+                                        .foregroundStyle(PlinthDesign.secondaryText)
                                     Spacer()
                                     Text(vm.exportSelection.decimateTarget == 0 ? "Off" : formatCount(vm.exportSelection.decimateTarget))
-                                        .font(.caption.monospacedDigit())
+                                        .font(PlinthDesign.monoFont(11))
+                                        .foregroundStyle(PlinthDesign.text)
                                 }
                                 Slider(
                                     value: Binding(
@@ -79,7 +82,8 @@ struct ExportStudioInspectorView: View {
                             }
                             .padding(.top, 6)
                         }
-                        .font(.caption.weight(.medium))
+                        .font(PlinthDesign.bodyMediumFont(11))
+                        .foregroundStyle(PlinthDesign.text)
                     }
 
                     Divider()
@@ -88,26 +92,30 @@ struct ExportStudioInspectorView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Textured Mesh")
                             .font(PlinthDesign.titleFont(13))
+                            .foregroundStyle(PlinthDesign.text)
                         Toggle("Apple Quick Look (.usdz)", isOn: $vm.exportSelection.exportUSDZ)
-                            .font(.callout)
+                            .font(PlinthDesign.bodyFont(11.5))
                         Toggle("glTF Binary (.glb)", isOn: $vm.exportSelection.exportGLB)
-                            .font(.callout)
+                            .font(PlinthDesign.bodyFont(11.5))
                         Toggle("Wavefront OBJ (.obj)", isOn: $vm.exportSelection.exportOBJ)
-                            .font(.callout)
+                            .font(PlinthDesign.bodyFont(11.5))
 
                         if vm.exportSelection.exportUSDZ || vm.exportSelection.exportGLB || vm.exportSelection.exportOBJ {
                             DisclosureGroup("Mesh Options", isExpanded: $showMeshOptions) {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Toggle("Photo-Projected UV Atlas", isOn: $vm.exportSelection.meshPhotoProject)
-                                        .font(.caption)
+                                        .font(PlinthDesign.bodyFont(11))
                                     Toggle("Bake Texture Atlas", isOn: $vm.exportSelection.meshBakeTexture)
-                                        .font(.caption)
+                                        .font(PlinthDesign.bodyFont(11))
                                     Stepper("TSDF Res: \(vm.exportSelection.meshResolution)",
                                             value: $vm.exportSelection.meshResolution, in: 128...384, step: 64)
-                                        .font(.caption)
+                                        .font(PlinthDesign.bodyFont(11))
                                     Stepper("Target Faces: \(formatCount(vm.exportSelection.meshTargetFaces))",
                                             value: $vm.exportSelection.meshTargetFaces, in: 5_000...150_000, step: 5_000)
-                                        .font(.caption)
+                                        .font(PlinthDesign.bodyFont(11))
+                                    Text("Texture Size")
+                                        .font(PlinthDesign.bodyFont(11))
+                                        .foregroundStyle(PlinthDesign.secondaryText)
                                     PlinthSegmentedPicker(
                                         selection: $vm.exportSelection.meshAtlasRes,
                                         items: [1024, 2048, 4096],
@@ -117,7 +125,8 @@ struct ExportStudioInspectorView: View {
                                 }
                                 .padding(.top, 6)
                             }
-                            .font(.caption.weight(.medium))
+                            .font(PlinthDesign.bodyMediumFont(11))
+                            .foregroundStyle(PlinthDesign.text)
                         }
                     }
 
@@ -127,15 +136,22 @@ struct ExportStudioInspectorView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Turntable Preview Video")
                             .font(PlinthDesign.titleFont(13))
+                            .foregroundStyle(PlinthDesign.text)
                         Toggle("360° Turntable Video (.mp4)", isOn: $vm.exportSelection.exportMP4)
                             .font(PlinthDesign.bodyFont(11.5))
                         if vm.exportSelection.exportMP4 {
+                            Text("Resolution")
+                                .font(PlinthDesign.bodyFont(11))
+                                .foregroundStyle(PlinthDesign.secondaryText)
                             PlinthSegmentedPicker(
                                 selection: $vm.exportSelection.mp4Resolution,
                                 items: [720, 1080],
                                 label: { "\($0)p" },
                                 compact: true
                             )
+                            Text("Duration")
+                                .font(PlinthDesign.bodyFont(11))
+                                .foregroundStyle(PlinthDesign.secondaryText)
                             PlinthSegmentedPicker(
                                 selection: $vm.exportSelection.mp4Seconds,
                                 items: [4, 6, 8],
@@ -151,26 +167,30 @@ struct ExportStudioInspectorView: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Recent Outputs")
                                 .font(PlinthDesign.titleFont(13))
+                                .foregroundStyle(PlinthDesign.text)
                             ForEach(vm.artifacts) { art in
                                 VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
-                                        PlinthBadge(text: art.format, color: PlinthDesign.purple)
+                                    HStack(spacing: 6) {
+                                        PlinthBadge(text: art.format, color: PlinthDesign.accentText)
                                         Spacer()
                                         Text(formatBytes(art.sizeBytes))
-                                            .font(PlinthDesign.monoFont(11))
+                                            .font(PlinthDesign.monoFont(10.5))
                                             .foregroundStyle(PlinthDesign.secondaryText)
+                                        Text(String(format: "%.1fs", art.elapsedSec))
+                                            .font(PlinthDesign.monoFont(10))
+                                            .foregroundStyle(PlinthDesign.tertiaryText)
                                     }
                                     Text(art.summary)
                                         .font(PlinthDesign.bodyFont(10.5))
                                         .foregroundStyle(PlinthDesign.secondaryText)
                                     HStack(spacing: 6) {
                                         Button("Quick Look") { vm.previewArtifact(art.url) }
+                                            .fixedSize(horizontal: true, vertical: false)
                                         Button("Finder") { vm.revealInFinder(art.url) }
+                                            .fixedSize(horizontal: true, vertical: false)
                                         Button("Copy") { vm.copyPath(art.url) }
-                                        Spacer()
-                                        Text(String(format: "%.2fs", art.elapsedSec))
-                                            .font(PlinthDesign.monoFont(10))
-                                            .foregroundStyle(PlinthDesign.tertiaryText)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                        Spacer(minLength: 0)
                                     }
                                     .buttonStyle(PlinthToolbarButtonStyle())
                                 }
@@ -195,13 +215,10 @@ struct ExportStudioInspectorView: View {
                         Spacer()
                     }
                 }
-                Button {
-                    vm.runSelectedExports()
-                } label: {
-                    Text(vm.isExporting ? "Exporting…" : "Export Selected Formats")
-                        .frame(maxWidth: .infinity)
+                Button(vm.isExporting ? "Exporting…" : "Export Selected Formats") {
+                    vm.requestSelectedExports()
                 }
-                .buttonStyle(PlinthPrimaryButtonStyle())
+                .buttonStyle(PlinthPrimaryButtonStyle(fullWidth: true))
                 .disabled(!vm.hasScene || vm.isExporting)
             }
         }

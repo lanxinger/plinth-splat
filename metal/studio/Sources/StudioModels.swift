@@ -109,6 +109,22 @@ enum TrainingPreset: String, CaseIterable, Identifiable {
         }
     }
 
+    var defaultIterations: Int {
+        switch self {
+        case .quick: return 3_000
+        case .standard: return 15_000
+        case .highQuality: return 30_000
+        }
+    }
+
+    var defaultResolution: Int {
+        switch self {
+        case .quick: return 2
+        case .standard: return -1
+        case .highQuality: return 1
+        }
+    }
+
     var badge: String {
         switch self {
         case .quick: return "3K · Half res"
@@ -314,7 +330,7 @@ struct TrainingParams {
     var iterations: Int = 15_000
     var resolution: Int = -1   // -1=auto, 1, 2, 4, 8
     var maxSHDegree: Int = 3
-    var evalSplit: Bool = true
+    var evalSplit: Bool = false
     var progressive: Bool = true
     var whiteBackground: Bool = false
     var lowVramMB: Int = 0
@@ -473,6 +489,244 @@ struct BatchQueueItem: Identifiable {
     var elapsedSec: Double = 0
 }
 
+enum CropPreviewMode: Equatable {
+    case none
+    case box
+    case sphere
+}
+
+struct RecentItem: Codable, Identifiable, Equatable {
+    var id: String { path }
+    let path: String
+    let name: String
+    let kind: String
+    let lastOpened: Date
+}
+
+struct ExportOverwritePrompt {
+    let existingNames: [String]
+    let folderName: String
+    let selection: ExportJobSelection
+}
+
+struct MaskingSignature: Equatable {
+    var maskBackend: MaskBackend
+    var maskModel: String
+    var maskRes: Int
+    var maskThreshold: Double
+    var maskDilatePx: Int
+    var maskErodePx: Int
+    var maskCoremlPath: String
+    var invertMasks: Bool
+    var videoFPS: Double
+    var maxFrames: Int
+    var photoMaxFrames: Int
+    var lensMode: LensMode
+    var sfmBlurFilter: Bool
+    var turntableMode: Bool
+
+    init(preprocess p: PreprocessOptions, invertMasks: Bool) {
+        self.maskBackend = p.maskBackend
+        self.maskModel = p.maskModel
+        self.maskRes = p.maskRes
+        self.maskThreshold = p.maskThreshold
+        self.maskDilatePx = p.maskDilatePx
+        self.maskErodePx = p.maskErodePx
+        self.maskCoremlPath = p.maskCoremlPath
+        self.invertMasks = invertMasks
+        self.videoFPS = p.videoFPS
+        self.maxFrames = p.maxFrames
+        self.photoMaxFrames = p.photoMaxFrames
+        self.lensMode = p.lensMode
+        self.sfmBlurFilter = p.sfmBlurFilter
+        self.turntableMode = p.turntableMode
+    }
+}
+
+struct AlignmentSignature: Equatable {
+    var videoFPS: Double
+    var maxFrames: Int
+    var lensMode: LensMode
+    var photoMaxFrames: Int
+    var poseBackend: PoseBackend
+    var sfmCameraModel: SfMCameraModel
+    var sfmSharedIntrinsics: Bool
+    var sfmMultiLensGrouping: Bool
+    var sfmRefinePrincipalPoint: Bool
+    var sfmPoseRetry: Bool
+    var sfmMatcher: SfMMatcher
+    var sfmBlurFilter: Bool
+    var neuralModel: String
+    var neuralMaxPoints: Int
+    var neuralConfPercentile: Double
+    var monoDepthMode: MonoDepthMode
+    var depthModel: String
+    var coremlPath: String
+    var turntableMode: Bool
+    var autoMaskMode: AutoMaskMode
+    var maskBackend: MaskBackend
+    var maskModel: String
+    var maskRes: Int
+    var maskThreshold: Double
+    var maskDilatePx: Int
+    var maskErodePx: Int
+    var maskCoremlPath: String
+    var invertMasks: Bool
+    var customMasksDir: String
+    var refineQuickScanPoses: Bool
+    var minRegFrac: Double
+
+    init(preprocess p: PreprocessOptions, invertMasks: Bool, customMasksDir: String = "") {
+        self.videoFPS = p.videoFPS
+        self.maxFrames = p.maxFrames
+        self.lensMode = p.lensMode
+        self.photoMaxFrames = p.photoMaxFrames
+        self.poseBackend = p.poseBackend
+        self.sfmCameraModel = p.sfmCameraModel
+        self.sfmSharedIntrinsics = p.sfmSharedIntrinsics
+        self.sfmMultiLensGrouping = p.sfmMultiLensGrouping
+        self.sfmRefinePrincipalPoint = p.sfmRefinePrincipalPoint
+        self.sfmPoseRetry = p.sfmPoseRetry
+        self.sfmMatcher = p.sfmMatcher
+        self.sfmBlurFilter = p.sfmBlurFilter
+        self.neuralModel = p.neuralModel
+        self.neuralMaxPoints = p.neuralMaxPoints
+        self.neuralConfPercentile = p.neuralConfPercentile
+        self.monoDepthMode = p.monoDepthMode
+        self.depthModel = p.depthModel
+        self.coremlPath = p.coremlPath
+        self.turntableMode = p.turntableMode
+        self.autoMaskMode = p.turntableMode ? p.autoMaskMode : .off
+        self.maskBackend = p.turntableMode ? p.maskBackend : .birefnet
+        self.maskModel = p.turntableMode ? p.maskModel : ""
+        self.maskRes = p.turntableMode ? p.maskRes : 0
+        self.maskThreshold = p.turntableMode ? p.maskThreshold : 0
+        self.maskDilatePx = p.turntableMode ? p.maskDilatePx : 0
+        self.maskErodePx = p.turntableMode ? p.maskErodePx : 0
+        self.maskCoremlPath = p.turntableMode ? p.maskCoremlPath : ""
+        self.invertMasks = p.turntableMode ? invertMasks : false
+        self.customMasksDir = p.turntableMode ? customMasksDir : ""
+        self.refineQuickScanPoses = p.refineQuickScanPoses
+        self.minRegFrac = p.minRegFrac
+    }
+}
+
+struct SavedStudioPreferences: Codable {
+    // Capture & preset
+    var captureMode: String
+    var preset: String
+    var iterations: Int
+    var resolution: Int
+    var maxSHDegree: Int
+    var evalSplit: Bool
+    var progressive: Bool
+    var whiteBackground: Bool
+    var lowVramMB: Int
+    var useMipSplatting: Bool
+    var useBilaGrid: Bool
+    var usePPISP: Bool
+    var useAppearance: Bool
+    var use2DGS: Bool
+    var lambdaNormal: Double
+    var lambdaDistort: Double
+    var useMCMC: Bool
+    var mcmcCap: Int
+    var mcmcGradWeight: Double
+    var depthMode: Int
+    var lambdaDepth: Double
+    var undistort: Bool
+    var alphaMasks: Bool
+    var invertMasks: Bool
+    var optPoses: Bool
+    var optPP: Bool
+    var emaFinal: Bool
+    var colorMatch: Bool
+    var exifExposure: Bool
+    var visualHullCull: Bool
+    var poseLR: Double
+    var poseFromIter: Int
+    var poseReg: Double
+    var depthScale: Double
+    var lambdaOpacityReg: Double
+    var batchSize: Int
+    var qualityPreset: Int
+    var useSSIM11x11: Bool
+    var annealCompactBox: Bool
+    var nativePrincipalPoint: Bool
+    var evalEvery: Int
+    var saveResume: Bool
+
+    // Preprocess
+    var videoFPS: Double
+    var maxFrames: Int
+    var lensMode: String
+    var photoMaxFrames: Int
+    var poseBackend: String
+    var sfmCameraModel: String
+    var sfmSharedIntrinsics: Bool
+    var sfmMultiLensGrouping: Bool
+    var sfmRefinePrincipalPoint: Bool
+    var sfmPoseRetry: Bool
+    var sfmMatcher: String
+    var sfmBlurFilter: Bool
+    var neuralModel: String
+    var neuralMaxPoints: Int
+    var neuralConfPercentile: Double
+    var monoDepthMode: String
+    var depthModel: String
+    var coremlPath: String
+    var autoMaskMode: String
+    var maskBackend: String
+    var maskPreset: String
+    var maskModel: String
+    var maskRes: Int
+    var maskThreshold: Double
+    var maskDilatePx: Int
+    var maskErodePx: Int
+    var maskCoremlPath: String
+    var turntableMode: Bool
+    var minRegFrac: Double
+    var refineQuickScanPoses: Bool
+
+    // Export format / quality flags (never outputDir or baseName)
+    var exportSOG: Bool
+    var sogPaletteSize: Int
+    var exportSPZ: Bool
+    var spzFractionalBits: Int
+    var exportSplat: Bool
+    var exportPLY: Bool
+    var decimateTarget: Int
+    var exportUSDZ: Bool
+    var exportGLB: Bool
+    var exportOBJ: Bool
+    var meshResolution: Int
+    var meshMaxViews: Int
+    var meshTargetFaces: Int
+    var meshBakeTexture: Bool
+    var meshPhotoProject: Bool
+    var meshPhotoViews: Int
+    var meshAtlasRes: Int
+    var exportMP4: Bool
+    var mp4Resolution: Int
+    var mp4Seconds: Int
+
+    // Viewport / UI prefs
+    var showCameras: Bool
+    var compactFP16: Bool
+    var fovDegrees: Double
+    var maskPreviewMode: String
+    var showChartsStrip: Bool
+    var showLogDrawer: Bool
+
+    // Batch defaults
+    var batchCaptureMode: String
+    var batchPreset: String
+    var batchTurntable: Bool
+    var batchExportSOG: Bool
+    var batchExportUSDZ: Bool
+    var batchExportMP4: Bool
+}
+
 /// Something the user asked for that replaces or closes the current work.
 enum DiscardAction {
     case cancelWork
@@ -480,6 +734,7 @@ enum DiscardAction {
     case startOver
     case retrain
     case open([URL])
+    case handoffToEdit(targetTab: ReadySidebarTab, autosave: Bool)
 }
 
 /// What would be lost if the current work were closed right now.
@@ -615,6 +870,17 @@ func formatBytes(_ bytes: UInt64) -> String {
     formatter.allowedUnits = [.useKB, .useMB, .useGB]
     formatter.countStyle = .file
     return formatter.string(fromByteCount: Int64(bytes))
+}
+
+func psnrQualityLabel(_ psnr: Double) -> String {
+    if psnr >= 30.0 { return "Excellent" }
+    if psnr >= 26.0 { return "Good" }
+    if psnr >= 22.0 { return "Fair" }
+    return "Low"
+}
+
+func formatPSNRWithQuality(_ psnr: Double, decimals: Int = 1) -> String {
+    String(format: "%.\(decimals)f dB · %@", psnr, psnrQualityLabel(psnr))
 }
 
 func formatCount(_ n: Int) -> String {

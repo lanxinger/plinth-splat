@@ -49,6 +49,7 @@ LINK_ARGS=(
     -framework QuickLookUI
     -framework CoreML
     -framework Vision
+    -framework UserNotifications
 )
 
 if [[ -n "${WEBP_LIB}" && -f "${WEBP_LIB}" ]]; then

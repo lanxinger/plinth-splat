@@ -1,11 +1,26 @@
 import AppKit
 import SwiftUI
+import UserNotifications
 
 @MainActor
-final class StudioAppDelegate: NSObject, NSApplicationDelegate {
+final class StudioAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     var onOpenURLs: (([URL]) -> Void)?
     var pendingURLs: [URL] = []
     weak var viewModel: StudioViewModel?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            UNUserNotificationCenter.current().delegate = self
+        }
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
 
     func application(_ application: NSApplication, open urls: [URL]) {
         if let handler = onOpenURLs {
@@ -97,6 +112,23 @@ struct InstantGSStudioApp: App {
                 .keyboardShortcut("o", modifiers: .command)
                 .disabled(vm.isWorkingPhase)
 
+                Menu("Open Recent") {
+                    if vm.recentItems.isEmpty {
+                        Text("No Recent Captures")
+                    } else {
+                        ForEach(vm.recentItems) { item in
+                            Button(item.name) {
+                                vm.ingestMultiple(urls: [URL(fileURLWithPath: item.path)])
+                            }
+                        }
+                        Divider()
+                        Button("Clear Menu") {
+                            vm.clearRecents()
+                        }
+                    }
+                }
+                .disabled(vm.recentItems.isEmpty || vm.isWorkingPhase)
+
                 Button("Batch Queue…") {
                     vm.showBatchQueue = true
                 }
@@ -128,12 +160,27 @@ struct InstantGSStudioApp: App {
             }
 
             CommandGroup(replacing: .undoRedo) {
-                Button("Undo Edit") { vm.undo() }
-                    .keyboardShortcut("z", modifiers: .command)
-                    .disabled(!vm.snapshot.canUndo)
-                Button("Redo Edit") { vm.redo() }
-                    .keyboardShortcut("z", modifiers: [.command, .shift])
-                    .disabled(!vm.snapshot.canRedo)
+                Button(vm.isEditingTextField ? "Undo" : "Undo Edit") {
+                    let editingText = vm.isEditingTextField || (NSApp.keyWindow?.firstResponder is NSTextView)
+                    if editingText {
+                        NSApp.sendAction(Selector(("undo:")), to: nil, from: nil)
+                    } else {
+                        vm.undo()
+                    }
+                }
+                .keyboardShortcut("z", modifiers: .command)
+                .disabled(!vm.isEditingTextField && !vm.snapshot.canUndo)
+
+                Button(vm.isEditingTextField ? "Redo" : "Redo Edit") {
+                    let editingText = vm.isEditingTextField || (NSApp.keyWindow?.firstResponder is NSTextView)
+                    if editingText {
+                        NSApp.sendAction(Selector(("redo:")), to: nil, from: nil)
+                    } else {
+                        vm.redo()
+                    }
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(!vm.isEditingTextField && !vm.snapshot.canRedo)
             }
 
             CommandGroup(before: .toolbar) {
@@ -155,7 +202,7 @@ struct InstantGSStudioApp: App {
                 .keyboardShortcut(.leftArrow, modifiers: .command)
                 .disabled(vm.displayPhotoPaths.isEmpty)
 
-                Toggle("Split GT", isOn: $vm.splitGT)
+                Toggle("Compare with Original Photo", isOn: $vm.splitGT)
                     .keyboardShortcut("g", modifiers: .command)
                     .disabled(!vm.snapshot.splitGTAvailable)
 
@@ -193,8 +240,13 @@ struct InstantGSStudioApp: App {
                 }
                 .disabled(!vm.snapshot.isLiveTraining || vm.isEvaluating)
 
+                Button("Finish Training Now") {
+                    vm.requestFinishTrainingEarly()
+                }
+                .disabled(!vm.snapshot.isLiveTraining || vm.snapshot.isFinished || vm.snapshot.iteration == 0 || vm.isProcessingEdit)
+
                 Button("Hand Off to Edit Scene") {
-                    vm.handoffToEdit()
+                    vm.requestHandoffToEdit(targetTab: .edit, autosave: true)
                 }
                 .disabled(!vm.hasScene || vm.isProcessingEdit)
             }
