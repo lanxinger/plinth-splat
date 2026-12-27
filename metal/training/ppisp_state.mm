@@ -336,10 +336,12 @@ PpispUniforms PpispState::make_uniforms(uint32_t view_idx, uint32_t width, uint3
     u.height = height;
     if (view_idx < view_parts_.size() && view_parts_[view_idx].is_fisheye) {
         const auto& vp = view_parts_[view_idx];
+        const float sx = (vp.cut_size[0] > 0.0f) ? (float(width) / vp.cut_size[0]) : 1.0f;
+        const float sy = (vp.cut_size[1] > 0.0f) ? (float(height) / vp.cut_size[1]) : 1.0f;
         u.is_fisheye = 1u;
         std::copy(vp.turn.begin(), vp.turn.end(), u.turn);
-        u.focal[0] = vp.focal[0]; u.focal[1] = vp.focal[1];
-        u.center[0] = vp.center[0]; u.center[1] = vp.center[1];
+        u.focal[0] = vp.focal[0] * sx; u.focal[1] = vp.focal[1] * sy;
+        u.center[0] = vp.center[0] * sx; u.center[1] = vp.center[1] * sy;
         u.lens_focal[0] = vp.lens_focal[0]; u.lens_focal[1] = vp.lens_focal[1];
         u.lens_center[0] = vp.lens_center[0]; u.lens_center[1] = vp.lens_center[1];
         u.distortion[0] = vp.distortion[0]; u.distortion[1] = vp.distortion[1];

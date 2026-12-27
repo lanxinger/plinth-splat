@@ -276,6 +276,7 @@ bool write_rig_manifest(const std::string& path, const RigManifest& manifest) {
                         @"turn": turnArr,
                         @"focal": @[@(v.fisheye_part.focal[0]), @(v.fisheye_part.focal[1])],
                         @"center": @[@(v.fisheye_part.center[0]), @(v.fisheye_part.center[1])],
+                        @"cut_size": @[@(v.fisheye_part.cut_size[0]), @(v.fisheye_part.cut_size[1])],
                         @"lens_focal": @[@(v.fisheye_part.lens_focal[0]), @(v.fisheye_part.lens_focal[1])],
                         @"lens_center": @[@(v.fisheye_part.lens_center[0]), @(v.fisheye_part.lens_center[1])],
                         @"distortion": @[@(v.fisheye_part.distortion[0]), @(v.fisheye_part.distortion[1])],
@@ -361,6 +362,11 @@ bool load_rig_manifest(const std::string& path, RigManifest& out_manifest) {
                         };
                         read2(@"focal", v.fisheye_part.focal);
                         read2(@"center", v.fisheye_part.center);
+                        if ([fp[@"cut_size"] isKindOfClass:[NSArray class]]) {
+                            read2(@"cut_size", v.fisheye_part.cut_size);
+                        } else {
+                            v.fisheye_part.cut_size = {float(v.width), float(v.height)};
+                        }
                         read2(@"lens_focal", v.fisheye_part.lens_focal);
                         read2(@"lens_center", v.fisheye_part.lens_center);
                         read2(@"distortion", v.fisheye_part.distortion);
@@ -420,6 +426,12 @@ WideLensPrepareResult prepare_wide_lens_dataset(
         {"down",   tilt_rotation_x(-tilt_rad)},
     }};
 
+    // Cache detected circular-fisheye parameters outside the frame loop so all frames share consistent geometry.
+    float cached_cx_norm = opts.circle_cx_norm;
+    float cached_cy_norm = opts.circle_cy_norm;
+    float cached_r_norm = opts.circle_r_norm;
+    bool circle_probed = (opts.circle_r_norm > 0.0f);
+
     for (size_t fi = 0; fi < src_files.size(); ++fi) {
         uint32_t sw = 0, sh = 0;
         std::vector<uint8_t> rgba;
@@ -463,17 +475,18 @@ WideLensPrepareResult prepare_wide_lens_dataset(
             // Fisheye: compute initial equidistant lens model (circular if detected, else full-frame diagonal).
             double circle_cx = 0.0, circle_cy = 0.0, circle_r = -1.0;
             double lens_f = 0.0, lens_cx = 0.5 * double(sw), lens_cy = 0.5 * double(sh);
-            float r_norm = opts.circle_r_norm;
-            float cx_norm = opts.circle_cx_norm;
-            float cy_norm = opts.circle_cy_norm;
-            if (r_norm <= 0.0f && fi == 0u) {
+            if (!circle_probed) {
                 const auto pp = probe_photo_projection(src_files[fi].string(), true);
                 if (pp.is_circular_fisheye) {
-                    cx_norm = pp.circle_cx;
-                    cy_norm = pp.circle_cy;
-                    r_norm = pp.circle_radius;
+                    cached_cx_norm = pp.circle_cx;
+                    cached_cy_norm = pp.circle_cy;
+                    cached_r_norm = pp.circle_radius;
                 }
+                circle_probed = true;
             }
+            const float cx_norm = cached_cx_norm;
+            const float cy_norm = cached_cy_norm;
+            const float r_norm = cached_r_norm;
             if (r_norm > 0.0f) {
                 circle_cx = double(cx_norm) * double(sw);
                 circle_cy = double(cy_norm) * double(sw);
@@ -524,6 +537,7 @@ WideLensPrepareResult prepare_wide_lens_dataset(
                 v.fisheye_part.turn = transpose_to_f32(R_face);
                 v.fisheye_part.focal = {float(cut_f), float(cut_f)};
                 v.fisheye_part.center = {0.5f * float(edge), 0.5f * float(edge)};
+                v.fisheye_part.cut_size = {float(edge), float(edge)};
                 v.fisheye_part.lens_focal = {float(lens_f), float(lens_f)};
                 v.fisheye_part.lens_center = {float(lens_cx), float(lens_cy)};
                 v.fisheye_part.distortion = {0.0f, 0.0f};

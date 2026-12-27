@@ -1195,6 +1195,12 @@ enum NativeCapturePipeline {
         try? fm.removeItem(at: oldImgs)
         try fm.moveItem(at: imgDir, to: oldImgs)
         try fm.moveItem(at: csOut.appendingPathComponent("images"), to: imgDir)
+        let remappedRig = csOut.appendingPathComponent("rig_manifest.json")
+        if fm.fileExists(atPath: remappedRig.path) {
+            let dstRig = workDir.appendingPathComponent("rig_manifest.json")
+            try? fm.removeItem(at: dstRig)
+            try? fm.moveItem(at: remappedRig, to: dstRig)
+        }
         if sfmImagesDir != nil {
             restoreUnmaskedImages(workDir: workDir, origImgDir: oldImgs, nameMapURL: nameMap)
         }
@@ -1573,8 +1579,25 @@ enum NativeCapturePipeline {
         let ordered: Bool
         var sharpnessByName: [String: Double] = [:]
         var minFeatureDistByName: [String: Double] = [:]
+        let viewsPerFrame = isEquirect ? 6 : (isWideRig ? 5 : 1)
+        let willUseColmapSparseLimit: Bool
+        switch preprocess.poseBackend {
+        case .colmapMetal, .glomap, .colmap:
+            willUseColmapSparseLimit = false
+        case .colmapSparse, .vggtmuHybrid, .da3, .vggt:
+            willUseColmapSparseLimit = true
+        case .auto:
+            willUseColmapSparseLimit = (colmapBin == nil)
+        }
+        let maxSourceFramesForBackend = isWideRig
+            ? (willUseColmapSparseLimit ? max(2, 256 / viewsPerFrame) : (isEquirect ? 80 : 120))
+            : preprocess.maxFrames
+
         if isVideo {
-            let capFrames = isEquirect ? min(preprocess.maxFrames, (colmapBin != nil ? 80 : 40)) : preprocess.maxFrames
+            let capFrames = isWideRig ? min(preprocess.maxFrames, maxSourceFramesForBackend) : preprocess.maxFrames
+            if isWideRig && capFrames < preprocess.maxFrames {
+                onLog("[native] Capping \(effectiveLensKind) video frames to \(capFrames) (<= \(capFrames * viewsPerFrame) views for selected backend)")
+            }
             let res = try extractSharpVideoFrames(
                 videoURL: src, outDir: outDir, fps: preprocess.videoFPS,
                 maxFrames: capFrames, isEquirectangular: isEquirect, cancelToken: cancelToken,
@@ -1582,8 +1605,19 @@ enum NativeCapturePipeline {
             )
             workDir = res.workDir; nImgs = res.frameCount; ordered = true
         } else {
+            let effectivePhotoMax: Int
+            if isWideRig && willUseColmapSparseLimit {
+                effectivePhotoMax = preprocess.photoMaxFrames > 0
+                    ? min(preprocess.photoMaxFrames, maxSourceFramesForBackend)
+                    : maxSourceFramesForBackend
+                if effectivePhotoMax < preprocess.photoMaxFrames || preprocess.photoMaxFrames == 0 {
+                    onLog("[native] Capping \(effectiveLensKind) source photos to \(effectivePhotoMax) (<= \(effectivePhotoMax * viewsPerFrame) views for ColmapSparse)")
+                }
+            } else {
+                effectivePhotoMax = preprocess.photoMaxFrames
+            }
             let res = try prepareUnposedImages(
-                srcDir: src, outDir: outDir, maxFrames: preprocess.photoMaxFrames,
+                srcDir: src, outDir: outDir, maxFrames: effectivePhotoMax,
                 blurFilter: preprocess.sfmBlurFilter, cancelToken: cancelToken,
                 onStatus: onStatus, onLog: onLog
             )

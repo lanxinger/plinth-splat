@@ -464,6 +464,7 @@ void test_ppisp_gradients(MetalContext& ctx) {
             vp.is_fisheye = 1u;
             vp.focal = {14.0f, 14.0f};
             vp.center = {12.0f, 8.0f};
+            vp.cut_size = {float(W), float(H)};
             vp.lens_focal = {20.0f, 20.0f};
             vp.lens_center = {32.0f, 24.0f};
             vp.distortion = {0.02f, -0.005f};
@@ -556,6 +557,13 @@ void test_ppisp_gradients(MetalContext& ctx) {
         }
         check(max_rel < 1.0e-2, "PPISP param grad rel err too high (fisheye=" + std::to_string(fisheye) + "): " + std::to_string(max_rel));
         check(max_pix_rel < 2.0e-3, "PPISP pixel grad rel err too high (fisheye=" + std::to_string(fisheye) + "): " + std::to_string(max_pix_rel));
+        if (fisheye) {
+            const PpispUniforms u_q = st.make_uniforms(0u, W / 4u, H / 4u);
+            check(std::fabs(u_q.focal[0] - 14.0f * 0.25f) < 1.0e-5f &&
+                  std::fabs(u_q.center[0] - 12.0f * 0.25f) < 1.0e-5f &&
+                  std::fabs(u_q.center[1] - 8.0f * 0.25f) < 1.0e-5f,
+                  "PPISP fisheye cut intrinsics did not scale to quarter resolution");
+        }
         std::printf("  fisheye=%d: max_param_rel=%.5f, max_pix_rel=%.5f\n", fisheye, max_rel, max_pix_rel);
     }
     std::printf("  OK\n");
@@ -648,6 +656,11 @@ void test_ppisp_train_and_bake(MetalContext& ctx, const fs::path& tmp) {
     trainer.mutable_ppisp_state().mutable_params()[0] += 0.5;
     const float raw_dc_before = rast.sh_dc_buf().data_as<float>()[0];
     const fs::path baked_ply = tmp / "ppisp_baked.ply";
+    const fs::path resume_opt = tmp / "ppisp_resume_opt.bin";
+    // Seed a non-zero sh_rest_f value to verify raw SH restore round-trips alongside baked PLY.
+    rast.sh_rest_f_buf().data_as<float>()[0] = 0.123f;
+    rast.sh_rest_f_buf().data_as<float>()[15] = -0.045f;
+    trainer.save_optimizer_state(resume_opt.string());
     trainer.export_ply(baked_ply.string());
     const float raw_dc_after = rast.sh_dc_buf().data_as<float>()[0];
     check(raw_dc_before == raw_dc_after, "export_ply mutated raw rasterizer sh_dc!");
@@ -657,6 +670,25 @@ void test_ppisp_train_and_bake(MetalContext& ctx, const fs::path& tmp) {
     const auto exp_rgb = look.develop_rgb({0.5f, 0.5f, 0.5f});
     const float expected_dc0 = (exp_rgb[0] - 0.5f) / 0.28209479177387814f;
     check(std::fabs(loaded.sh_dc[0] - expected_dc0) < 1.0e-3f, "Baked PLY DC mismatch vs average_look");
+
+    // Simulate resume: load the baked PLY into a fresh rasterizer/trainer, then restore optimizer.bin.
+    {
+        MetalRasterizer rast2(ctx);
+        GaussianScene gs2{};
+        gs2.count = loaded.count; gs2.sh_degree = loaded.sh_degree; gs2.compact_box_mult = 0.25f;
+        gs2.means3D = loaded.means3D.data(); gs2.scales_raw = loaded.scales_raw.data();
+        gs2.rotations = loaded.rotations.data(); gs2.opacities = loaded.opacities.data();
+        gs2.sh_dc = loaded.sh_dc.data(); gs2.sh_rest_f = loaded.sh_rest_f.data();
+        rast2.upload_gaussians(gs2);
+        MetalTrainer tr2(ctx, rast2);
+        tr2.init_ppisp(v2p, v2l);
+        check(tr2.load_optimizer_state(resume_opt.string()), "Resume load_optimizer_state with kTagRawSH failed");
+        check(std::fabs(rast2.sh_dc_buf().data_as<float>()[0] - raw_dc_before) < 1.0e-6f,
+              "Resumed sh_dc was not restored to unbaked raw value");
+        check(std::fabs(rast2.sh_rest_f_buf().data_as<float>()[0] - 0.123f) < 1.0e-6f &&
+              std::fabs(rast2.sh_rest_f_buf().data_as<float>()[15] - (-0.045f)) < 1.0e-6f,
+              "Resumed sh_rest_f was not restored to unbaked raw value");
+    }
     std::printf("  OK (loss %.4f -> %.4f, exp0=%.3f, exp7=%.3f)\n", loss_first, loss_last, exp0, exp7);
 }
 
@@ -707,6 +739,43 @@ void test_wide_lens_and_rig_ba(MetalContext& ctx, const fs::path& tmp) {
             160.0, 120.0, 45.0, cut_rgba, cut_mask);
         check(valid > 0u && valid < E * E, "Fisheye circular mask expected partial coverage, got " + std::to_string(valid));
         check(cut_mask[0] == 0u && cut_mask[(E / 2) * E + (E / 2)] == 255u, "Fisheye mask polarity mismatch");
+
+        // Multi-frame circular fisheye dataset: verify detected circle is retained for frame 2+.
+        const fs::path fe_in = tmp / "fe_multi_in";
+        const fs::path fe_imgs = tmp / "fe_multi_imgs";
+        const fs::path fe_masks = tmp / "fe_multi_masks";
+        const fs::path fe_work = tmp / "fe_multi_work";
+        fs::create_directories(fe_in);
+        std::vector<uint8_t> circ(size_t(640) * 480 * 4u, 0u);
+        for (uint32_t y = 0; y < 480u; ++y) {
+            for (uint32_t x = 0; x < 640u; ++x) {
+                const size_t idx = (size_t(y) * 640u + x) * 4u;
+                circ[idx + 3] = 255u;
+                if (std::hypot(float(x) - 320.0f, float(y) - 240.0f) <= 220.0f) {
+                    circ[idx] = 200u; circ[idx + 1] = 190u; circ[idx + 2] = 180u;
+                }
+            }
+        }
+        write_rgba_file(fe_in / "img_0.png", circ, 640u, 480u, (__bridge CFStringRef)UTTypePNG.identifier);
+        write_rgba_file(fe_in / "img_1.png", circ, 640u, 480u, (__bridge CFStringRef)UTTypePNG.identifier);
+        WideLensPrepareOptions wopts{};
+        wopts.kind = ProjectionKind::Fisheye;
+        wopts.circle_r_norm = 0.0f;  // force auto-detect on frame 0
+        const auto wres = prepare_wide_lens_dataset(
+            ctx, fe_in.string(), fe_imgs.string(), fe_masks.string(), fe_work.string(), wopts);
+        check(wres.ok && wres.source_frames == 2u, "Multi-frame fisheye prepare failed");
+        check(fs::exists(fe_masks / "frame_0000_center.png") || fs::exists(fe_masks / "frame_0000_left.png"),
+              "Frame 0 missing fisheye mask");
+        bool frame1_has_mask = false;
+        if (fs::is_directory(fe_masks)) {
+            for (const auto& entry : fs::directory_iterator(fe_masks)) {
+                if (entry.path().filename().string().find("frame_0001_") == 0) {
+                    frame1_has_mask = true;
+                    break;
+                }
+            }
+        }
+        check(frame1_has_mask, "Frame 1 lost cached circular fisheye mask!");
     }
 
     // 6c. Synthetic 4-frame equirectangular rig sparse model with frame 2's `up` face missing + pose noise.
@@ -724,11 +793,12 @@ void test_wide_lens_and_rig_ba(MetalContext& ctx, const fs::path& tmp) {
         manifest.fixed_intrinsics = true;
 
         struct GTFrame { std::array<double, 9> R_f; std::array<double, 3> C_f; };
+        // Large world translation offset exercises rotational Jacobian -[R_f * X]_x vs t_f != 0.
         const std::vector<GTFrame> gt_frames = {
-            {rot_y_t(0.00), {0.0, 0.0, 0.0}},
-            {rot_y_t(0.10), {0.8, 0.0, 0.1}},
-            {rot_y_t(-0.08), {1.6, 0.05, -0.05}},
-            {rot_y_t(0.15), {2.4, -0.02, 0.1}},
+            {rot_y_t(0.00), {10.0, -5.0, 8.0}},
+            {rot_y_t(0.10), {10.8, -5.0, 8.1}},
+            {rot_y_t(-0.08), {11.6, -4.95, 7.95}},
+            {rot_y_t(0.15), {12.4, -5.02, 8.1}},
         };
 
         // 24 3D points surrounding the rig trajectory.
@@ -738,7 +808,7 @@ void test_wide_lens_and_rig_ba(MetalContext& ctx, const fs::path& tmp) {
         for (int i = 0; i < 24; ++i) {
             const double ang = double(i) * (6.2831853 / 24.0);
             const double rad = 4.0 + 0.5 * udir(rng);
-            gt_pts.push_back({1.2 + rad * std::cos(ang), 0.4 * udir(rng), rad * std::sin(ang)});
+            gt_pts.push_back({11.2 + rad * std::cos(ang), -5.0 + 0.4 * udir(rng), 8.0 + rad * std::sin(ang)});
         }
 
         // Write cameras.bin (single PINHOLE camera).

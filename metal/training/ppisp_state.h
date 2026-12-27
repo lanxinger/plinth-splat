@@ -14,6 +14,7 @@ struct PpispViewPart {
     std::array<float, 9> turn{1, 0, 0, 0, 1, 0, 0, 0, 1};  // face -> fisheye ray rotation (row-major 3x3)
     std::array<float, 2> focal{1.0f, 1.0f};
     std::array<float, 2> center{0.0f, 0.0f};
+    std::array<float, 2> cut_size{0.0f, 0.0f};    // reference tangent-cut (W, H) for resolution scaling
     std::array<float, 2> lens_focal{1.0f, 1.0f};
     std::array<float, 2> lens_center{0.0f, 0.0f};
     std::array<float, 2> distortion{0.0f, 0.0f};  // k1, k2

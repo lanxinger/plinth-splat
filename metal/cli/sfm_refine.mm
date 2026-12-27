@@ -1804,7 +1804,8 @@ void run_rig_schur_ba(
         for (const auto& o : obs) {
             const auto& rp = rig_poses[o.f_idx];
             const auto& Rf = img_R_face[o.img_idx];
-            const Vec3 pf = v_add(mat3_vec(rp.R_f, {pts[o.pt_idx].x, pts[o.pt_idx].y, pts[o.pt_idx].z}), rp.t_f);
+            const Vec3 q = mat3_vec(rp.R_f, {pts[o.pt_idx].x, pts[o.pt_idx].y, pts[o.pt_idx].z});
+            const Vec3 pf = v_add(q, rp.t_f);
             const Vec3 pc = mat3_vec(Rf, pf);
             double u = 0.0, v = 0.0;
             double J_proj[2][3]{};
@@ -1813,10 +1814,11 @@ void run_rig_schur_ba(
             const double e = std::hypot(rx, ry);
             const double w = huber_weight(e, opts.huber_delta_px);
 
+            // Pose update rotates R_f only (R_f' = exp(dtheta) * R_f, t_f' = t_f + dt), so d(pf)/d(dtheta) = -[R_f * X]_x.
             const double skew[3][3] = {
-                {0.0,    pf[2], -pf[1]},
-                {-pf[2], 0.0,    pf[0]},
-                {pf[1], -pf[0],  0.0},
+                {0.0,   q[2], -q[1]},
+                {-q[2], 0.0,   q[0]},
+                {q[1], -q[0],  0.0},
             };
             double Jpf[2][3]{};
             for (int r = 0; r < 2; ++r) {

@@ -1871,6 +1871,7 @@ constexpr uint32_t kTagBilaGrid = 0x42534749u;  // "IGSB"
 constexpr uint32_t kTagAppear   = 0x41534749u;  // "IGSA"
 constexpr uint32_t kTagPPISP    = 0x49534749u;  // "IGSI"
 constexpr uint32_t kTagRawGeom  = 0x52534749u;  // "IGSR"
+constexpr uint32_t kTagRawSH    = 0x48534749u;  // "IGSH"
 constexpr uint32_t kTagPoses    = 0x50534749u;  // "IGSP"
 constexpr uint32_t kTagPosesV2  = 0x51534749u;  // "IGSQ"
 constexpr uint32_t kTagSceneSig = 0x53534749u;  // "IGSS"
@@ -1991,6 +1992,19 @@ void MetalTrainer::save_optimizer_state(
             write_buf(rast_.opacities_buf(), p1);
         }
 
+        // Raw unbaked SH coefficients when PPISP is enabled (prevents double-baking tone curve on resume).
+        if (ppisp_.enabled() && P > 0u && rast_.sh_dc_buf().valid()) {
+            const uint32_t has_rest = (rast_.sh_rest_is_float() && rast_.sh_rest_f_buf().valid()) ? 1u : 0u;
+            const uint32_t tag_hdr[2] = {kTagRawSH, P};
+            f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
+            f.write(reinterpret_cast<const char*>(&has_rest), sizeof(has_rest));
+            write_buf(rast_.sh_dc_buf(), p3);
+            if (has_rest) {
+                const size_t p45 = static_cast<size_t>(P) * IGS_SH_REST_VALUES * sizeof(float);
+                write_buf(rast_.sh_rest_f_buf(), p45);
+            }
+        }
+
         // Optional refined train-view poses & principal points (when trained with --opt_poses / --opt_pp).
         if (opt_poses_views && !opt_poses_views->empty()) {
             const uint32_t nv = static_cast<uint32_t>(opt_poses_views->size());
@@ -2082,6 +2096,10 @@ bool MetalTrainer::load_optimizer_state(
 
     bool has_raw_geom = false;
     std::vector<uint8_t> raw_scales_tmp, raw_ops_tmp;
+
+    bool has_raw_sh = false;
+    bool has_raw_sh_rest = false;
+    std::vector<uint8_t> raw_dc_tmp, raw_rest_tmp;
 
     bool has_poses_v1 = false;
     std::vector<SavedPoseRecord> poses_v1_tmp;
@@ -2184,6 +2202,35 @@ bool MetalTrainer::load_optimizer_state(
                 has_raw_geom = true;
             }
             offset += payload;
+        } else if (tag == kTagRawSH) {
+            if (rem < sizeof(uint32_t)) return false;
+            uint32_t has_rest = 0u;
+            f.read(reinterpret_cast<char*>(&has_rest), sizeof(has_rest));
+            if (!f || has_rest > 1u || count != P) return false;
+            const uint64_t dc_bytes = static_cast<uint64_t>(P) * 3ull * sizeof(float);
+            const uint64_t rest_bytes = has_rest
+                ? (static_cast<uint64_t>(P) * IGS_SH_REST_VALUES * sizeof(float))
+                : 0ull;
+            const uint64_t payload = sizeof(uint32_t) + dc_bytes + rest_bytes;
+            if (rem < payload) return false;
+            if (P > 0u) {
+                if (!rast_.sh_dc_buf().valid() || rast_.sh_dc_buf().size_bytes() < dc_bytes) return false;
+                raw_dc_tmp.resize(static_cast<size_t>(dc_bytes));
+                f.read(reinterpret_cast<char*>(raw_dc_tmp.data()), static_cast<std::streamsize>(dc_bytes));
+                if (!f) return false;
+                if (has_rest) {
+                    if (!rast_.sh_rest_is_float() || !rast_.sh_rest_f_buf().valid() ||
+                        rast_.sh_rest_f_buf().size_bytes() < rest_bytes) {
+                        return false;
+                    }
+                    raw_rest_tmp.resize(static_cast<size_t>(rest_bytes));
+                    f.read(reinterpret_cast<char*>(raw_rest_tmp.data()), static_cast<std::streamsize>(rest_bytes));
+                    if (!f) return false;
+                    has_raw_sh_rest = true;
+                }
+                has_raw_sh = true;
+            }
+            offset += payload;
         } else if (tag == kTagPoses) {
             uint64_t payload = 0u;
             if (!checked_mul_u64(count, sizeof(SavedPoseRecord), payload) || rem < payload) return false;
@@ -2272,6 +2319,12 @@ bool MetalTrainer::load_optimizer_state(
     if (has_raw_geom) {
         std::memcpy(rast_.scales_raw_buf().data(), raw_scales_tmp.data(), raw_scales_tmp.size());
         std::memcpy(rast_.opacities_buf().data(), raw_ops_tmp.data(), raw_ops_tmp.size());
+    }
+    if (has_raw_sh) {
+        std::memcpy(rast_.sh_dc_buf().data(), raw_dc_tmp.data(), raw_dc_tmp.size());
+        if (has_raw_sh_rest && rast_.sh_rest_is_float() && rast_.sh_rest_f_buf().valid()) {
+            std::memcpy(rast_.sh_rest_f_buf().data(), raw_rest_tmp.data(), raw_rest_tmp.size());
+        }
     }
     if (has_poses_v1) {
         for (size_t i = 0; i < poses_v1_tmp.size(); ++i) {

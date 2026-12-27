@@ -7,6 +7,7 @@
 #include "ColmapSparse.h"
 #include "metal/cli/heic_capture.h"
 #include "metal/cli/sfm_refine.h"
+#include "metal/cli/wide_lens.h"
 
 #include <algorithm>
 #include <atomic>
@@ -891,15 +892,54 @@ int run_sparse_reconstruct(
     }
     emit_sfm_snapshot(sparse0, out_imgs);
 
+    // Remap rig_manifest.json view names & intrinsics into published numeric names before refinement and training.
+    std::string effective_rig_manifest = rig_manifest_path;
+    if (!rig_manifest_path.empty() && fs::is_regular_file(rig_manifest_path)) {
+        igs_metal::RigManifest rm{};
+        if (igs_metal::load_rig_manifest(rig_manifest_path, rm)) {
+            std::unordered_map<std::string, const PrepItem*> by_orig_name;
+            by_orig_name.reserve(items.size());
+            for (const auto& it : items) {
+                by_orig_name[it.orig_path.filename().string()] = &it;
+            }
+            for (auto& fr : rm.frames) {
+                for (auto& v : fr.views) {
+                    auto mit = by_orig_name.find(v.name);
+                    if (mit == by_orig_name.end()) continue;
+                    const PrepItem* it = mit->second;
+                    v.name = it->pub_name;
+                    v.width = it->w;
+                    v.height = it->h;
+                    v.fx *= it->scale_x;
+                    v.fy *= it->scale_y;
+                    v.cx *= it->scale_x;
+                    v.cy *= it->scale_y;
+                    if (v.fisheye_part.is_fisheye) {
+                        v.fisheye_part.focal[0] *= static_cast<float>(it->scale_x);
+                        v.fisheye_part.focal[1] *= static_cast<float>(it->scale_y);
+                        v.fisheye_part.center[0] *= static_cast<float>(it->scale_x);
+                        v.fisheye_part.center[1] *= static_cast<float>(it->scale_y);
+                        v.fisheye_part.cut_size[0] = static_cast<float>(it->w);
+                        v.fisheye_part.cut_size[1] = static_cast<float>(it->h);
+                    }
+                }
+            }
+            const fs::path remapped_rm = out_p / "rig_manifest.json";
+            if (igs_metal::write_rig_manifest(remapped_rm.string(), rm)) {
+                effective_rig_manifest = remapped_rm.string();
+            }
+        }
+    }
+
     // Optional in-SfM (cx, cy) optimization + outlier pose retry loop.
-    if (refine_pp || pose_retry || !rig_manifest_path.empty()) {
+    if (refine_pp || pose_retry || !effective_rig_manifest.empty()) {
         std::printf("SFM_PROGRESS stage=refining completed=0 total=1\n");
         std::fflush(stdout);
         igs_metal::SfmRefineOptions ropts;
         ropts.refine_principal_point = refine_pp;
         ropts.per_image_principal_point = refine_pp_per_image;
         ropts.pose_retry = pose_retry;
-        ropts.rig_manifest_path = rig_manifest_path;
+        ropts.rig_manifest_path = effective_rig_manifest;
         ropts.cancel_flag = &g_cancel_requested;
         const auto rr = igs_metal::refine_colmap_sparse_model(sparse0.string(), ropts);
         if (g_cancel_requested.load(std::memory_order_relaxed)) {
