@@ -8,6 +8,10 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-green" alt="License: Apache 2.0"></a>
 </p>
 
+![Plinth Splat Studio showing a reconstructed rabbit sculpture, its masked reference photo, and the training summary](assets/studio-whitecube.webp)
+
+*WhiteCube · Studio reconstructed the sculpture from 82 photos using the Quick preset.*
+
 **Plinth Splat** (`lanxinger/plinth-splat`) is the Apple Silicon 3D Gaussian Splatting engine in the **Plinth** ecosystem alongside **Plinth** (iOS/macOS capture), [`colmap-metal`](https://github.com/lanxinger/colmap-metal) (Metal GPU SfM), **MetalSplatter**, and **SplatKit**. Built directly on **Metal 4.1**, **MetalFX**, **unified memory (`MTLResourceStorageModeShared`)**, **Accelerate/AMX**, **ImageIO**, and **SwiftUI**, it runs the entire pipeline locally on Mac — from raw iOS HEIC captures, Quick Scans, videos, or unposed photos through training, editing, and compressed splat or photo-textured USDZ/GLB export.
 
 > **macOS version note:** Current builds target **macOS 27+ (Metal 4.1)**. For the final Metal 3.1 release (macOS 14–26), see [v0.4.0-metal](https://github.com/lanxinger/plinth-splat/releases/tag/v0.4.0-metal).
@@ -21,7 +25,7 @@ For the full CLI flag reference, architecture internals, and wave-by-wave benchm
 - **Native Metal 4.1 Runtime & GPU-Driven Indirect Pipeline**: Uses `MTL4CommandQueue`, pooled `MTL4CommandBuffer`/`MTL4CommandAllocator`/`MTL4ArgumentTable`, per-slot `MTLResidencySet` diffing, unified compute+blit encoders with explicit barriers, `MTLSharedEvent` timeline sync, and single-command-buffer indirect dispatch with async `B=1` double-buffering.
 - **High-Throughput Training & Quality Profile**: Parallel tile-list slicing (`> 512` splats/tile) for straggler tiles, 32-bit packed tile-depth radix sort (64-bit fallback), FP16 scaled `sh_rest` Adam moments (`50%` less optimizer memory), `uint8_t` CHW targets with LRU low-VRAM streaming, separable `11×11` Gaussian D-SSIM, `compact_box_mult` tail annealing, and auto-scaled Quality defaults (`>= 2500` iters).
 - **2DGS Surfaces & Photo-Projected Textured Meshes**: Planar 2DGS disks (`--2dgs`), depth-normal consistency (`--lambda_normal`), order-invariant West/Welford depth-distortion regularization (`--lambda_distort`), GPU TSDF + Marching Tetrahedra extraction, Garland–Heckbert QEM decimation, and multi-view hardware-visibility photo-projected UV atlas baking to `.obj`, `.glb`, and `/usr/bin/usdchecker`-verified `.usdz`.
-- **Advanced Reconstruction Controls**: Mip-Splatting 2D/3D anti-aliasing (`--mip_splatting`), gradient-weighted 3DGS-MCMC (`--mcmc`), zero-atomic per-view 3D bilateral grid (`--bilagrid`), affine appearance compensation (`--appearance`), analytical SE(3) pose refinement (`--opt_poses`), standalone `(cx, cy)` principal-point refinement (`--opt_pp`, `--native_pp`), SO(3) gravity prior (`--gravity_reg`), final-quarter EMA averaging (`--ema_final`), linear-light Cauchy-IRLS `ColorMatch` (`--color_match`), iOS EXIF EV100 exposure compensation (`--exif_exposure`), binary/alpha masked training with visual-hull floater culling (`--visual_hull_cull`, `--visual_hull_every`), checkpoint resume (`--resume` / `--save_resume`), and periodic held-out eval (`--eval_every`).
+- **Advanced Reconstruction Controls**: Mip-Splatting 2D/3D anti-aliasing (`--mip_splatting`), gradient-weighted 3DGS-MCMC (`--mcmc`), zero-atomic per-view 3D bilateral grid (`--bilagrid`), affine appearance compensation (`--appearance`), analytical SE(3) pose refinement (`--opt_poses`), standalone `(cx, cy)` principal-point refinement (`--opt_pp`, `--native_pp`), SO(3) gravity prior (`--gravity_reg`), final-quarter EMA averaging (`--ema_final`), linear-light Cauchy-IRLS `ColorMatch` (`--color_match`), iOS EXIF EV100 exposure compensation (`--exif_exposure`), opacity training from foreground masks (`--transparent_background`) and visual-hull filtering (`--visual_hull_cull`), checkpoint resume (`--resume` / `--save_resume`), and periodic held-out eval (`--eval_every`).
 - **Metal-Accelerated SfM, Turntable Mode & Monocular Priors**: Built-in zero-install `instantgs-sfm-metal` (wrapping `ColmapSparse.xcframework` from [`lanxinger/colmap-metal`](https://github.com/lanxinger/colmap-metal)) plus desktop `colmap-metal` `global_mapper` support, automatic SfM → neural pose fallback (**Depth Anything 3** / **VGGT-1B** on PyTorch MPS when SfM fails or registers `< 50%`, configurable via `--min-reg-frac` and `--neural-fallback-max-views`), **Turntable Mode (`--turntable`)** running foreground masking before posing (`--ImageReader.mask_path` on `colmap-metal`, feathered masked staging + original-RGB restore on `ColmapSparse` / neural pose), zero-LiDAR **Depth Anything V3** monocular depth (`pearson_disp`), and foreground auto-masking with **BiRefNet** (default) or fast **Apple Vision** (`--mask-backend vision`).
 - **Interactive MetalFX Viewer & Compact Compression**: Real-time `instantgs-viewer` with **MetalFX Spatial & Temporal** upscaling, FP16 compact inference layout (`24 B/G`, `~36–40%` less VRAM, `18%` faster real-scene frame time), split-screen Ground Truth comparison, keyframe MP4 export, interactive `Edit Scene` tools (crop, brush delete, PCA auto-level, undo/redo), and Metal GPU **PlayCanvas SOG v3** k-means & Morton decimation, **Niantic SPZ v2**, `.splat`, and `.ply` export.
 
@@ -45,12 +49,16 @@ For the full CLI flag reference, architecture internals, and wave-by-wave benchm
 
 ## Plinth Splat Studio (`PlinthSplat.app`)
 
-A native macOS 27+ SwiftUI + Metal 4.1 2-pane studio app built directly over `libinstantgs_metal.a`:
+Studio is a native macOS 27+ app built with SwiftUI and Metal 4.1 on top of `libinstantgs_metal.a`.
+
+| Browse the WhiteCube photos | Compare the photo with the splat (⌘G) |
+| --- | --- |
+| [![Photo browser with the rabbit sculpture selected and Object and Quick settings visible](assets/studio-input.webp)](assets/studio-input.webp) | [![Compare Photo with Cutout selected and a vertical divider between the rabbit photo on the left and the rendered splat on the right](assets/studio-compare.webp)](assets/studio-compare.webp) |
 
 - **Empty & Photo Browser**: Drop any supported capture, video, photo folder, or splat scene (Live Photo companion `.mov` files ignored automatically when paired photos are dropped). Browse up to `512` thumbnails with **All / Needs Attention** SfM diagnostics (**Used**, **Used with doubts** for `<40` support points or `>2×` exposure shift, **Left out** for low detail / no overlap / unregistered) plus optional foreground mask overlays, and jump the Metal viewport directly to any camera (`⌘←` / `⌘→`, `⌘0` overview).
 - **Zero-Python Native Pipeline**: Runs **motion-spaced video frame extraction** (`AVAssetReader` Y-plane motion & sharpness scan + `AVFoundation`), Plinth HEIC depth/gravity extraction (`instantgs-heic-extract`), foreground masking (**CoreML BiRefNet** or built-in **Apple Vision** — zero downloads or Python), **Apple Vision `VNFeaturePrintObservation` adaptive top-12..20 pair retrieval** for built-in `instantgs-sfm-metal` and desktop `colmap-metal` (`matches_importer`), monocular depth (**CoreML DA3**), Metal SfM (`instantgs-sfm-metal` / desktop `colmap-metal`), and C++ gravity/LiDAR scale alignment (`plinth_align.mm`) natively inside the app bundle. Python is only invoked for optional PyTorch MPS neural pose (`DA3-Pose` / `VGGT-1B`) fallback.
-- **Configure**: Presets (*Fast Preview*, *Balanced 3DGS*, *High Quality*, *Surface & Mesh*, *Compact MCMC*), Image Size, `Match Color`, `Refine Principal Point`, and collapsible sections exposing SfM backend, ARKit pose refinement, DA3 mono-depth, BiRefNet auto-masking, EXIF exposure compensation, visual-hull floater culling (auto-enabled on `Turntable`), 2DGS/MCMC, BilaGrid, gravity prior, resume, and low-VRAM controls.
-- **Working (Live Train)**: Zero-copy Metal 4.1 `MTKView` viewport (`RGB` / `Depth`, `Split GT` `⌘G`, clickable **3D camera frustums** `⌘K` with cyan selection highlight & sparse COLMAP preview, `FP16`, `Turntable`, `Snapshot` `⇧⌘S`) with live step checklist, ETA, metrics, SwiftUI `Charts` strip, Pause/Resume (`Space`), and on-demand Train/Test evaluation.
+- **Configure** the capture as *Object* to isolate the subject or *Environment* to keep the surrounding scene. Object mode enables **Train transparent background** by default. It uses the masks to train opacity, including along the outline. Turn it off to ignore pixels outside the masks. Choose *Quick*, *Standard*, or *High Quality*. Expand **Advanced Settings** for camera alignment, masking, depth, color, and training controls.
+- **Live training** shows the reconstruction in RGB or depth alongside progress, estimated time remaining, and optional **Live Charts**. Select a thumbnail and use **Compare Photo** (⌘G) to check the splat against the original. Toggle camera positions with ⌘K, pause or resume with Space, and save a snapshot with ⇧⌘S.
 - **Ready (`Summary | Edit | Export`)**: Review test PSNR/SSIM and memory; switch seamlessly from live training into `Edit` (FP16 compact, Auto-Level, Recenter, AABB/Sphere crop, GPU Morton decimation, 10-level Undo/Redo); export **SOG v3**, **SPZ v2**, `.splat`, `.ply`, native **360° turntable MP4** (`AVAssetWriter` H.264, `720p`/`1080p`, `4s`/`6s`/`8s`), and photo-projected textured `.usdz` / `.glb` / `.obj` meshes with Quick Look preview, plus a sequential **Batch Queue** (`⇧⌘B`) for multi-folder unattended capture-to-export runs.
 
 ---
@@ -104,7 +112,7 @@ python3 metal/scripts/capture_to_splat.py /path/to/quickscan --out ./out/scan --
 python3 metal/scripts/capture_to_splat.py /path/to/walkthrough.mov --out ./out/video --video-fps 2
 
 # Turntable capture (runs BiRefNet before posing to mask static background, reuses masks for training)
-python3 metal/scripts/capture_to_splat.py /path/to/turntable_photos --out ./out/turntable --turntable
+python3 metal/scripts/capture_to_splat.py /path/to/turntable_photos --out ./out/turntable --turntable --transparent-background --visual-hull-cull
 ```
 
 ### Training CLI (`instantgs-train`)
@@ -112,6 +120,10 @@ python3 metal/scripts/capture_to_splat.py /path/to/turntable_photos --out ./out/
 ```bash
 # Quality Profile (7k iters, 11×11 D-SSIM, tail annealing, held-out eval + resume checkpoint)
 ./build/instantgs-train -s /path/to/scene -m ./out/scene_q7k --iterations 7000 --eval --eval_every 1000 --save_resume
+
+# Isolate an object using masks and a single initial point filter
+./build/instantgs-train -s /path/to/scene -m ./out/object --masks /path/to/masks \
+  --transparent_background --visual_hull_cull
 
 # 2DGS surface reconstruction + photo-projected textured USDZ/GLB mesh
 ./build/instantgs-train -s /path/to/scene -m ./out/scene_mesh --2dgs --lambda_normal 0.05 \

@@ -1372,6 +1372,7 @@ static void load_plinth_exposure_map_studio(const fs::path& dataset_dir,
     NSInteger _cachedGTCamIndex;
     uint32_t _cachedGTW;
     uint32_t _cachedGTH;
+    CGRect _cachedGTPhotoRect;
     // Wave 24: Overlay rendering pipelines, sparse point preview & cached diagnostics
     std::vector<OverlayVertex> _sparsePoints;
     bool _sparseDirty;
@@ -2147,6 +2148,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         tc.ema_final = config.emaFinal;
         tc.color_match = config.colorMatch;
         tc.exif_exposure = config.exifExposure;
+        tc.transparent_background = config.transparentBackground;
         tc.visual_hull_cull = config.visualHullCull;
         tc.pose_lr_init = config.poseLR > 0.0f ? config.poseLR : 1.0e-4f;
         tc.pose_lr_final = tc.pose_lr_init * 0.01f;
@@ -2363,6 +2365,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     try {
         _live->trainer().flush_async();
         _rast->flush_pending_texture();
+        if (!_live->is_finished()) _live->finalize_visual_hull();
         const bool is_2d = _rast->is_2dgs();
         const float cbm = _rast->compact_box_mult();
         _model.compact_box_mult = cbm;
@@ -2523,7 +2526,18 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     const auto& tv = _live->scene().train_views[static_cast<size_t>(idx)];
     const uint32_t dstW = (reqW > 0) ? reqW : tv.width;
     const uint32_t dstH = (reqH > 0) ? reqH : tv.height;
-    if (_cachedGTTex && _cachedGTCamIndex == idx && _cachedGTW == dstW && _cachedGTH == dstH) {
+    const bool resize = dstW != tv.width || dstH != tv.height;
+    CGRect photoRect = CGRectMake(0, 0, dstW, dstH);
+    if (resize) {
+        // camera_of preserves vertical FOV and uses square viewport pixels
+        // on resize. The source camera can have different fx and fy.
+        const CGFloat photoW = CGFloat(dstH) * tv.camera.tan_fovx / tv.camera.tan_fovy;
+        const CGFloat x = (CGFloat(dstW) - photoW) * (0.5 + tv.camera.cx_offset_frac);
+        photoRect = CGRectMake(x, 0, photoW, dstH);
+    }
+    // Principal point refinement can change placement without a camera switch.
+    if (_cachedGTTex && _cachedGTCamIndex == idx && _cachedGTW == dstW && _cachedGTH == dstH &&
+        CGRectEqualToRect(_cachedGTPhotoRect, photoRect)) {
         return _cachedGTTex;
     }
     try {
@@ -2541,7 +2555,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         }
         const uint8_t* uploadPtr = srcBGRA.data();
         std::vector<uint8_t> resampledBGRA;
-        if (dstW != w || dstH != hh) {
+        if (resize) {
             CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
             if (!cs) cs = CGColorSpaceCreateDeviceRGB();
             const CGBitmapInfo bmpInfo = static_cast<uint32_t>(kCGImageAlphaPremultipliedFirst) |
@@ -2556,11 +2570,14 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
             CGColorSpaceRelease(cs);
             if (srcImg && dstCtx) {
                 CGContextSetInterpolationQuality(dstCtx, kCGInterpolationHigh);
-                CGContextDrawImage(dstCtx, CGRectMake(0, 0, dstW, dstH), srcImg);
+                CGContextSetRGBFillColor(dstCtx, 0, 0, 0, 1);
+                CGContextFillRect(dstCtx, CGRectMake(0, 0, dstW, dstH));
+                CGContextDrawImage(dstCtx, photoRect, srcImg);
                 uploadPtr = resampledBGRA.data();
             }
             if (dstCtx) CGContextRelease(dstCtx);
             if (srcImg) CGImageRelease(srcImg);
+            if (uploadPtr != resampledBGRA.data()) return nil;
         }
         id<MTLDevice> dev = (__bridge id<MTLDevice>)_ctx->mtl_device();
         MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -2578,6 +2595,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         _cachedGTCamIndex = idx;
         _cachedGTW = dstW;
         _cachedGTH = dstH;
+        _cachedGTPhotoRect = photoRect;
         return tex;
     } catch (...) {
         return nil;

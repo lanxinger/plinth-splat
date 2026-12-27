@@ -1,4 +1,5 @@
 #include "metal/training/metal_densification.h"
+#include "metal/training/metal_knn.h"
 
 #include <dispatch/dispatch.h>
 #include <random>
@@ -710,7 +711,8 @@ DensityEventStats DensityManager::run_visual_hull_prune(
     ViewImageCache* cache,
     uint32_t max_views,
     float outside_ratio,
-    float margin_px) {
+    float margin_px,
+    bool full_pass) {
     DensityEventStats stats{};
     const uint32_t P = rast_.gaussian_count();
     stats.count_before = P;
@@ -720,86 +722,148 @@ DensityEventStats DensityManager::run_visual_hull_prune(
     // Gather indices of masked views, evenly sampled up to max_views.
     std::vector<size_t> masked_idx;
     for (size_t i = 0; i < views.size(); ++i) {
-        if (views[i].has_mask) masked_idx.push_back(i);
+        const auto& view = views[i];
+        // Lens undistortion can create a validity mask even for an unmasked scene.
+        if (view.has_mask && (!view.needs_undistort || !view.mask_path.empty() || view.use_alpha_mask))
+            masked_idx.push_back(i);
     }
     if (masked_idx.size() < 2u) return stats;
 
-    const size_t step = std::max<size_t>(1u, masked_idx.size() / std::max<uint32_t>(1u, max_views));
-    struct MaskViewRef {
-        CameraParams cam;
-        uint32_t w = 0;
-        uint32_t h = 0;
-        const uint8_t* mask = nullptr;
+    // Span the whole sequence even when the view count isn't divisible by the budget.
+    // Stream one mask at a time so an all-view pass doesn't pin the entire RGB cache.
+    const size_t count = full_pass ? masked_idx.size() : std::min<size_t>(masked_idx.size(), max_views);
+    if (count < 2) return stats;
+    struct Votes { uint32_t visible = 0, outside = 0; };
+    std::vector<Votes> votes(P);
+    Votes* tally = votes.data();
+    const float* means = rast_.means3D_buf().data_as<float>();
+    const int margin = std::max(0, static_cast<int>(std::lround(margin_px)));
+    size_t sampled = 0;
+    for (size_t k = 0; k < count; ++k) {
+        const auto& view = views[masked_idx[k * (masked_idx.size() - 1) / (count - 1)]];
+        const CameraParams cam = view.camera;
+        uint32_t w = view.width, h = view.height;
+        const MetalBuffer* mask = &view.mask_chw;
         ViewImageCache::Handle handle;
-    };
-    std::vector<MaskViewRef> sampled;
-    sampled.reserve(std::min<size_t>(masked_idx.size(), std::max<uint32_t>(1u, max_views)));
-    for (size_t k = 0; k < masked_idx.size() && sampled.size() < max_views; k += step) {
-        const auto& v = views[masked_idx[k]];
-        MaskViewRef r{};
-        r.cam = v.camera;
-        if (v.mask_chw.valid()) {
-            r.w = v.width; r.h = v.height; r.mask = v.mask_chw.data_as<uint8_t>();
-        } else if (v.mask_chw_half.valid()) {
-            r.w = std::max(1u, v.width / 2u); r.h = std::max(1u, v.height / 2u); r.mask = v.mask_chw_half.data_as<uint8_t>();
-        } else if (v.mask_chw_quarter.valid()) {
-            r.w = std::max(1u, v.width / 4u); r.h = std::max(1u, v.height / 4u); r.mask = v.mask_chw_quarter.data_as<uint8_t>();
-        } else if (cache != nullptr) {
-            r.handle = cache->acquire_full_res(ctx_, v);
-            if (r.handle.mask && r.handle.mask->valid()) {
-                r.w = v.width; r.h = v.height; r.mask = r.handle.mask->data_as<uint8_t>();
+        if (!mask->valid()) {
+            if (view.mask_chw_half.valid()) {
+                mask = &view.mask_chw_half;
+                w = view.width_half; h = view.height_half;
+            } else if (view.mask_chw_quarter.valid()) {
+                mask = &view.mask_chw_quarter;
+                w = view.width_quarter; h = view.height_quarter;
+            } else if (cache) {
+                handle = cache->acquire_full_res(ctx_, view);
+                mask = handle.mask;
             }
         }
-        if (r.mask && r.w > 8u && r.h > 8u && r.cam.tan_fovx > 1e-6f && r.cam.tan_fovy > 1e-6f) {
-            sampled.push_back(std::move(r));
+        if (!mask || !mask->valid() || w <= 8 || h <= 8 ||
+            cam.tan_fovx <= 1e-6f || cam.tan_fovy <= 1e-6f) continue;
+        const uint8_t* m = mask->data_as<uint8_t>();
+        // A missed detection provides no evidence, including for the full-set
+        // support check. Inspect the resolved mip, which may have lost thin details.
+        const size_t pixels = size_t(w) * h;
+        if (mask->size_bytes() < pixels || std::none_of(m, m + pixels, [](uint8_t v) { return v >= 128; }))
+            continue;
+        ++sampled;
+        const float fx = 0.5f * float(w) / cam.tan_fovx;
+        const float fy = 0.5f * float(h) / cam.tan_fovy;
+        const float cx = camera_cx_px(cam, w), cy = camera_cy_px(cam, h);
+        constexpr size_t block = 1024;
+        dispatch_apply((P + block - 1) / block, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t chunk) {
+            const size_t end = std::min<size_t>(P, (chunk + 1) * block);
+            for (size_t i = chunk * block; i < end; ++i) {
+                const float x = means[3 * i], y = means[3 * i + 1], z = means[3 * i + 2];
+                const float* vm = cam.viewmatrix;
+                const float pz = vm[2] * x + vm[6] * y + vm[10] * z + vm[14];
+                if (pz <= 0.05f) continue;
+                const float px = vm[0] * x + vm[4] * y + vm[8] * z + vm[12];
+                const float py = vm[1] * x + vm[5] * y + vm[9] * z + vm[13];
+                const int u = static_cast<int>(std::lround((px / pz) * fx + cx));
+                const int v = static_cast<int>(std::lround((py / pz) * fy + cy));
+                if (u < margin || v < margin || u >= static_cast<int>(w) - margin || v >= static_cast<int>(h) - margin) {
+                    continue;
+                }
+                ++tally[i].visible;
+                // Conservative 5-point silhouette check: only count outside when center AND ±margin offsets are background.
+                const size_t W = w;
+                const bool any_fg =
+                    (m[size_t(v) * W + size_t(u)] >= 128u) ||
+                    (m[size_t(v) * W + size_t(u - margin)] >= 128u) ||
+                    (m[size_t(v) * W + size_t(u + margin)] >= 128u) ||
+                    (m[size_t(v - margin) * W + size_t(u)] >= 128u) ||
+                    (m[size_t(v + margin) * W + size_t(u)] >= 128u);
+                if (!any_fg) ++tally[i].outside;
+            }
+        });
+    }
+    if (sampled < 2) return stats;
+
+    // Missing coverage in a subset is inconclusive. Only require multi-view
+    // support when a complete, densely photographed object has been checked.
+    uint32_t min_support = 0;
+    if (full_pass && sampled == views.size() && sampled >= 8) {
+        // Adapt to camera overlap: sparse captures may only see each surface twice.
+        std::vector<size_t> histogram(sampled + 1);
+        for (auto v : votes) ++histogram[v.visible - v.outside];
+        size_t cumulative = 0;
+        for (size_t n = 0; n <= sampled; ++n) {
+            cumulative += histogram[n];
+            if (cumulative * 2 >= P) {
+                min_support = std::clamp<uint32_t>(n / 5, 2, 8);
+                break;
+            }
         }
     }
-    if (sampled.size() < 2u) return stats;
-
-    // Caller ensures any async GPU work touching means3D has completed before pruning on unified memory.
+    const float ratio_thr = std::clamp(outside_ratio, 0.05f, 1.0f);
     ensure_capacity(P);
-    const float* means = rast_.means3D_buf().data_as<float>();
     MetalBuffer keep_tmp = ctx_.make_buffer(size_t(P) * sizeof(uint32_t));
     uint32_t* keep = keep_tmp.data_as<uint32_t>();
-    const float ratio_thr = std::clamp(outside_ratio, 0.05f, 1.0f);
-    const int margin = std::max(0, static_cast<int>(std::lround(margin_px)));
-    const MaskViewRef* sptr = sampled.data();
-    const size_t n_views = sampled.size();
+    for (size_t i = 0; i < P; ++i) {
+        const auto [visible, outside] = votes[i];
+        const bool rejected = visible >= 2 && outside >= ratio_thr * visible;
+        keep[i] = !(rejected || visible - outside < min_support);
+    }
 
-    dispatch_apply(P, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-        const float x = means[3u * i + 0u];
-        const float y = means[3u * i + 1u];
-        const float z = means[3u * i + 2u];
-        uint32_t visible = 0u;
-        uint32_t outside = 0u;
-        for (size_t vi = 0; vi < n_views; ++vi) {
-            const auto& r = sptr[vi];
-            const float* vm = r.cam.viewmatrix;
-            const float pz = vm[2] * x + vm[6] * y + vm[10] * z + vm[14];
-            if (pz <= 0.05f) continue;
-            const float px = vm[0] * x + vm[4] * y + vm[8] * z + vm[12];
-            const float py = vm[1] * x + vm[5] * y + vm[9] * z + vm[13];
-            const float fx = 0.5f * float(r.w) / r.cam.tan_fovx;
-            const float fy = 0.5f * float(r.h) / r.cam.tan_fovy;
-            const int u = static_cast<int>(std::lround((px / pz) * fx + camera_cx_px(r.cam, r.w)));
-            const int v = static_cast<int>(std::lround((py / pz) * fy + camera_cy_px(r.cam, r.h)));
-            if (u < margin || v < margin || u >= static_cast<int>(r.w) - margin || v >= static_cast<int>(r.h) - margin) {
-                continue;
-            }
-            ++visible;
-            // Conservative 5-point silhouette check: only count outside when center AND ±margin offsets are background.
-            const uint8_t* m = r.mask;
-            const size_t W = r.w;
-            const bool any_fg =
-                (m[size_t(v) * W + size_t(u)] >= 128u) ||
-                (m[size_t(v) * W + size_t(u - margin)] >= 128u) ||
-                (m[size_t(v) * W + size_t(u + margin)] >= 128u) ||
-                (m[size_t(v - margin) * W + size_t(u)] >= 128u) ||
-                (m[size_t(v + margin) * W + size_t(u)] >= 128u);
-            if (!any_fg) ++outside;
+    // A distant splat can project through the object in every camera that sees
+    // it. Reject extreme spacing and scale outliers relative to the supported
+    // surface, independent of the scene's world units.
+    if (min_support && P >= 10000) {
+        // Rejected points must not make an isolated survivor look well supported.
+        // Preserve the original indices until both tests have finished.
+        std::vector<uint32_t> supported;
+        supported.reserve(P);
+        for (uint32_t i = 0; i < P; ++i) if (keep[i]) supported.push_back(i);
+        const uint32_t n = static_cast<uint32_t>(supported.size());
+        if (n < 100) return stats;
+        std::vector<float> xyz;
+        if (n != P) {
+            xyz.resize(size_t(n) * 3);
+            for (size_t j = 0; j < n; ++j)
+                std::copy_n(means + 3 * supported[j], 3, xyz.data() + 3 * j);
         }
-        keep[i] = (visible >= 2u && (float(outside) / float(visible)) >= ratio_thr) ? 0u : 1u;
-    });
+        std::vector<float> spacing;
+        compute_knn3_mean_dist2(ctx_, rast_, n == P ? means : xyz.data(), n, spacing);
+        const float* scales = rast_.scales_raw_buf().data_as<float>();
+        auto largest_axis = [&](size_t j) {
+            const size_t i = supported[j];
+            return std::max({scales[3 * i], scales[3 * i + 1], scales[3 * i + 2]});
+        };
+        std::vector<float> samples(n);
+        auto median = [&](auto value) {
+            for (size_t j = 0; j < n; ++j) samples[j] = value(j);
+            auto mid = samples.begin() + samples.size() / 2;
+            std::nth_element(samples.begin(), mid, samples.end());
+            return *mid;
+        };
+        constexpr float outlier_factor = 16.f;
+        const float spacing_limit = median([&](size_t j) { return spacing[j]; }) * outlier_factor * outlier_factor;
+        const float scale_limit = median(largest_axis) + std::log(outlier_factor);
+        for (size_t j = 0; j < n; ++j) {
+            if ((spacing_limit > 0 && spacing[j] > spacing_limit) || largest_axis(j) > scale_limit)
+                keep[supported[j]] = 0;
+        }
+    }
 
     uint32_t alive = 0u;
     for (uint32_t i = 0; i < P; ++i) alive += keep[i];

@@ -48,7 +48,7 @@ constexpr const char* kUsage =
     "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] [--mcmc_grad_weight F] "
     "[--opt_poses] [--pose_lr F] [--pose_lr_final F] [--pose_from_iter N] [--pose_reg F] [--gravity_reg F] "
     "[--opt_pp] [--pp_lr F] [--ema_final] [--color_match] [--exif_exposure] "
-    "[--visual_hull_cull] [--visual_hull_every N] "
+    "[--transparent_background] [--visual_hull_cull] [--visual_hull_every N] "
     "[--low_vram] [--image_cache_mb N] "
     "[--export_splat PATH] [--export_spz PATH] [--export_sog PATH] [--sog_palette N] [--decimate N] "
     "[--export_mesh PATH] [--export_usdz PATH] [--mesh_res N] [--mesh_views N] "
@@ -318,6 +318,8 @@ int main(int argc, char** argv) {
                 cfg.color_match = true;
             } else if (a == "--exif_exposure") {
                 cfg.exif_exposure = true;
+            } else if (a == "--transparent_background") {
+                cfg.transparent_background = true;
             } else if (a == "--visual_hull_cull") {
                 cfg.visual_hull_cull = true;
             } else if (a == "--visual_hull_every") {
@@ -414,14 +416,15 @@ int main(int argc, char** argv) {
         const uint32_t init_P = static_cast<uint32_t>(scene.points_xyz.size() / 3u);
         std::printf("Loaded %s scene: %zu train, %zu test, %u pts, extent=%.3f "
                     "(preset=%s, ssim=%s, cbm=%.2f->%.2f, bg_noise=%.2f, densify_until=%u, "
-                    "masked=%zu, depths=%zu, gravity=%zu, undistorted=%zu, progressive=%s, fp16_sh=%s, "
+                    "masked=%zu, transparent_background=%s, depths=%zu, gravity=%zu, undistorted=%zu, progressive=%s, fp16_sh=%s, "
                     "app=%s, bilagrid=%s, ppisp=%s, 2dgs=%s, ln=%.3f, mip=%s, f2d=%.2f, async=%s, cache=%zuMB)\n",
                     scene.dataset_type.c_str(),
                     scene.train_views.size(), scene.test_views.size(), init_P, scene.cameras_extent,
                     igs_metal::effective_quality_mode(cfg) ? "quality" : "fast",
                     cfg.use_ssim_11x11 ? "11x11" : "3x3",
                     cfg.compact_box_mult, cfg.compact_box_mult_final, cfg.bg_noise, cfg.densify_until_iter,
-                    scene.masked_view_count, scene.depth_view_count, scene.gravity_view_count, scene.undistorted_view_count,
+                    scene.masked_view_count, cfg.transparent_background ? "on" : "off",
+                    scene.depth_view_count, scene.gravity_view_count, scene.undistorted_view_count,
                     progressive ? "on" : "off", fp16_sh ? "on" : "off",
                     cfg.use_appearance ? "on" : "off",
                     cfg.use_bilagrid ? "on" : "off",
@@ -738,6 +741,7 @@ int main(int argc, char** argv) {
             batch_vp.reserve(B);
             batch_w.reserve(B); batch_h.reserve(B);
 
+            igs_metal::BatchOptions opts{};
             const bool use_depth_iter = (cfg.lambda_depth > 0.0f && scene.depth_view_count > 0u);
             const bool record_freq = (iter <= cfg.densify_until_iter && iter % cfg.freq_stats_interval == 0);
             if (record_freq) trainer.flush_async();
@@ -771,10 +775,12 @@ int main(int argc, char** argv) {
                     batch_w.push_back(v.width);
                     batch_h.push_back(v.height);
                 }
+                if (cfg.transparent_background) {
+                    opts.alpha_targets.push_back(v.silhouette_target(batch_masks.back(), batch_vp.back()));
+                }
                 if (record_freq) ensure_st_view(lvl, vi, *batch_targets.back(), batch_w.back(), batch_h.back(), batch_masks.back());
             }
 
-            igs_metal::BatchOptions opts{};
             opts.masks = &batch_masks;
             opts.depths = use_depth_iter ? &batch_depths : nullptr;
             if (use_depth_iter) {
@@ -890,13 +896,12 @@ int main(int argc, char** argv) {
                     topology_changed = true;
                 }
             }
-            if (cfg.visual_hull_cull && cfg.visual_hull_every > 0u &&
-                scene.masked_view_count >= 2u &&
-                ((iter >= 300u && iter <= cfg.densify_until_iter && iter % cfg.visual_hull_every == 0u) ||
-                 (iter == static_cast<uint32_t>(float(cfg.iterations) * 0.90f)))) {
+            const auto hull = igs_metal::visual_hull_pass(cfg, iter);
+            if (hull != igs_metal::HullPass::None && scene.masked_view_count >= 2u) {
                 trainer.flush_async();
                 const auto vh = density.run_visual_hull_prune(
-                    scene.train_views, &img_cache, 24u, cfg.visual_hull_ratio, cfg.visual_hull_margin_px);
+                    scene.train_views, &img_cache, 24u, cfg.visual_hull_ratio, cfg.visual_hull_margin_px,
+                    hull == igs_metal::HullPass::Full);
                 if (vh.pruned > 0u) {
                     density.reorder_morton();
                     topology_changed = true;
@@ -933,6 +938,14 @@ int main(int argc, char** argv) {
         trainer.flush_async();
         if (cfg.ema_final && trainer.ema_initialized()) {
             trainer.apply_ema_scales_opacity();
+        }
+        if (cfg.visual_hull_cull && !cfg.transparent_background && cfg.visual_hull_every && scene.masked_view_count >= 2) {
+            const auto vh = density.run_visual_hull_prune(
+                scene.train_views, &img_cache, 0, cfg.visual_hull_ratio, cfg.visual_hull_margin_px, true);
+            if (vh.pruned) {
+                if (cfg.use_mip_splatting) recompute_3d_filter();
+                std::printf("  [VisualHull final] pruned %u background floaters -> %u\n", vh.pruned, vh.count_after);
+            }
         }
         const auto t_trained = std::chrono::steady_clock::now();
         const EvalMetrics train_m = eval_views_metrics(ctx, rast, trainer, img_cache, scene.train_views, bg);

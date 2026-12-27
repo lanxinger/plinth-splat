@@ -43,6 +43,7 @@ public:
         uint32_t eval_every = 0);
 
     bool step(uint32_t num_steps = 1);
+    void finalize_visual_hull();
 
     void save_checkpoint(const std::string& model_dir) const;
     void export_splat(const std::string& path) const;

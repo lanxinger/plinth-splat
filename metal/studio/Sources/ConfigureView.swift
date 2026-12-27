@@ -71,6 +71,13 @@ struct ConfigureInspectorView: View {
                                             : "Uses full background to align photos, then masks during training.")
                                 )
 
+                                Toggle("Train transparent background", isOn: $vm.params.transparentBackground)
+                                    .font(PlinthDesign.bodyMediumFont(12))
+                                    .disabled(!vm.objectMasksEnabled || vm.isPreprocessing)
+                                gossamerNote(vm.objectMasksEnabled
+                                    ? "Uses masks to train opacity. Turn off to ignore pixels outside the subject."
+                                    : "Enable masks in Masking & Depth to train opacity.")
+
                                 VStack(alignment: .leading, spacing: 6) {
                                     Button {
                                         vm.runBiRefNetAutoMaskOnly()
@@ -395,10 +402,6 @@ struct ConfigureInspectorView: View {
                 .font(PlinthDesign.bodyFont(11))
             gossamerNote("Normalizes exposure drift across iOS photos using EV100 EXIF tags.")
 
-            Toggle("Visual-Hull Floater Culling", isOn: $vm.params.visualHullCull)
-                .font(PlinthDesign.bodyFont(11))
-            gossamerNote("Prunes background floaters outside masked silhouettes during training.")
-
             Divider()
 
             Text("Output Directory")
@@ -582,6 +585,12 @@ struct ConfigureInspectorView: View {
                 .font(PlinthDesign.bodyFont(11))
             Toggle("Invert Masks", isOn: $vm.params.invertMasks)
                 .font(PlinthDesign.bodyFont(11))
+            Toggle(vm.trainsTransparentBackground ? "Filter Initial Points" : "Visual-Hull Floater Culling",
+                   isOn: $vm.params.visualHullCull)
+                .font(PlinthDesign.bodyFont(11))
+            gossamerNote(vm.trainsTransparentBackground
+                ? "Checks starting points against masks from multiple photos once, at the start of training."
+                : "Prunes background floaters outside masked silhouettes during training.")
             if vm.captureMode != .object && !vm.preprocessedMasksDir.isEmpty {
                 let readyName = vm.lastMaskBackendLabel.isEmpty ? "Foreground" : vm.lastMaskBackendLabel
                 Label("\(readyName) masks ready", systemImage: "checkmark.circle.fill")

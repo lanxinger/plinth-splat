@@ -1,6 +1,7 @@
-#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -32,6 +33,61 @@ void verify_texture_has_signal(id<MTLTexture> tex, const std::string& label) {
     std::printf("[Studio Test] %s texture: %zu/%lu non-black pixels\n",
                 label.c_str(), nonzero, static_cast<unsigned long>(w * h));
     check(nonzero > (w * h) / 20u, label + " render must contain visible scene pixels");
+}
+
+void test_compare_projection(IGSStudioEngine* eng, const fs::path& root) {
+    // A non-square focal ratio and an off-center principal point make both
+    // the width and placement of the reference image observable.
+    const auto sparse = root / "sparse" / "0";
+    fs::create_directories(sparse);
+    fs::create_directories(root / "images");
+    std::ofstream(sparse / "cameras.txt") << "1 PINHOLE 64 64 128 64 39.5 31.5\n";
+    std::ofstream(sparse / "images.txt") << "1 1 0 0 0 0 0 3 1 photo.png\n\n";
+    {
+        std::ofstream points(sparse / "points3D.txt");
+        for (int i = 0; i < 100; ++i)
+            points << i + 1 << " " << (i % 10 - 5) * .06 << " " << (i / 10 - 5) * .06
+                   << " 0 200 200 200 0\n";
+    }
+    NSBitmapImageRep* photo = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:nullptr
+        pixelsWide:64 pixelsHigh:64 bitsPerSample:8 samplesPerPixel:3 hasAlpha:NO isPlanar:NO
+        colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:192 bitsPerPixel:24];
+    check(photo.bitmapData != nullptr, "Allocate synthetic comparison image");
+    for (int i = 0; i < 64 * 64; ++i)
+        std::fill_n(photo.bitmapData + 3 * i, 3, i % 64 < 32 ? 255 : 96);
+    NSData* png = [photo representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    check([png writeToFile:[NSString stringWithUTF8String:(root / "images/photo.png").c_str()] atomically:YES],
+          "Write synthetic comparison image");
+
+    IGSTrainConfig* cfg = [IGSTrainConfig new];
+    cfg.sourcePath = [NSString stringWithUTF8String:root.c_str()];
+    cfg.resolution = 1;
+    cfg.evalSplit = NO;
+    cfg.progressive = NO;
+    cfg.nativePrincipalPoint = YES;
+    cfg.optPP = YES;
+    cfg.poseFromIter = 1;
+    cfg.iterations = 50;
+    NSError* err = nil;
+    check([eng startTrainingWithConfig:cfg error:&err],
+          err ? err.localizedDescription.UTF8String : "Start synthetic comparison");
+    [eng jumpToCameraIndex:0];
+    id<MTLTexture> native = [eng gtTextureForCurrentCamera];
+    check(native.width == 64 && native.height == 64, "Native comparison dimensions");
+    id<MTLTexture> wide = [eng gtTextureForCurrentCameraWithWidth:128 height:64];
+    check(wide && wide == [eng gtTextureForCurrentCameraWithWidth:128 height:64],
+          "Unchanged camera should reuse the comparison texture");
+    // Resizing uses fy for both viewport axes, so the photo spans 32 pixels
+    // starting at (128 - 32) * (0.5 + 8/64) = 60.
+    std::array<uint8_t, 128 * 4> row{};
+    [wide getBytes:row.data() bytesPerRow:row.size() fromRegion:MTLRegionMake2D(0, 32, 128, 1) mipmapLevel:0];
+    for (size_t x = 0; x < 128; ++x)
+        check((row[4 * x] > 0) == (x >= 60 && x < 92) && row[4 * x + 3] == 255,
+              "Comparison must match the resized camera focal lengths and principal point");
+    [eng stepTraining:4];
+    id<MTLTexture> refined = [eng gtTextureForCurrentCameraWithWidth:128 height:64];
+    check(refined && refined != wide, "Principal point refinement must update the comparison texture");
+    std::printf("[Studio Test] Comparison projection and principal point refinement OK\n");
 }
 
 }  // namespace
@@ -134,6 +190,7 @@ int main() {
                 [sEng undoEdit];
                 check([sEng sceneBounds].aliveCount == 2, "Undo after inverted box crop must restore both splats");
                 std::printf("[Studio Test] Inverted box crop normalization OK\n");
+                test_compare_projection(sEng, fs::path(synthDir) / "compare");
                 fs::remove_all(synthDir);
             }
 
@@ -216,6 +273,19 @@ int main() {
             [gtResampled getBytes:gtCorner.data() bytesPerRow:4
                        fromRegion:MTLRegionMake2D(639, 359, 1, 1) mipmapLevel:0];
             check(gtCorner[3] == 255, "Resampled GT texture bottom-right corner must be fully initialized");
+
+            // A wider viewport must add opaque margins, not widen the photo.
+            const NSUInteger wideW = gtTex.width * 2;
+            id<MTLTexture> wide = [eng gtTextureForCurrentCameraWithWidth:wideW height:gtTex.height];
+            check(wide != nil, "Wide comparison texture missing");
+            std::vector<uint8_t> row(wideW * 4);
+            [wide getBytes:row.data() bytesPerRow:row.size()
+                fromRegion:MTLRegionMake2D(0, gtTex.height / 2, wideW, 1) mipmapLevel:0];
+            for (NSUInteger x = 0; x < wideW; ++x) {
+                if (x >= wideW / 8 && x < wideW * 7 / 8) continue;
+                check(row[4*x] == 0 && row[4*x+1] == 0 && row[4*x+2] == 0 && row[4*x+3] == 255,
+                      "Compare Photo must preserve aspect ratio and clear side margins");
+            }
 
             // Validate-before-destroy check: failed open during live training must preserve _live.
             NSError* badErr = nil;

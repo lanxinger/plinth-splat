@@ -3608,6 +3608,20 @@ ColmapScene load_arquickscan_impl(
 
 }  // namespace
 
+SilhouetteTarget ColmapView::silhouette_target(const MetalBuffer* mask, uint32_t valid_count) const {
+    // Lens correction can create a validity mask even without a foreground mask.
+    // An empty segmentation is also unsafe to use as evidence against the whole object.
+    if ((mask_path.empty() && !use_alpha_mask) || !mask || !mask->valid() || valid_count == 0) return {};
+    SilhouetteTarget target{mask};
+    if (needs_undistort) {
+        const double sx = double(width) / std::max(1u, raw_width);
+        const double sy = double(height) / std::max(1u, raw_height);
+        fill_undistort_uniforms(target.lens, width, height, dist_model_id, 0,
+                                raw_fx * sx, raw_fy * sy, raw_cx * sx, raw_cy * sy, dist_params);
+    }
+    return target;
+}
+
 void decode_view_full_res(
     MetalContext& ctx,
     const ColmapView& v,

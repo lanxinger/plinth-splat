@@ -687,6 +687,93 @@ void test_6_appearance_fd_and_exposure(MetalContext& ctx) {
                 max_p_err, max_x_err, l_init, l_final, ap1[0]);
 }
 
+void test_transparent_background(MetalContext& ctx) {
+    // Two disjoint black splats on black. Only alpha can tell the subject from the background.
+    constexpr uint32_t W = 65, H = 49, N = W * H;
+    float xyz[] = {-0.9f, 0, 0, 0.9f, 0, 0};
+    float sc[] = {-2, -2, -2, -2, -2, -2};
+    float rot[] = {1, 0, 0, 0, 1, 0, 0, 0};
+    float op[] = {0, 0};
+    float dc[] = {-2, -2, -2, -2, -2, -2};
+    GaussianScene gs{2, 0, 1.0f, xyz, sc, rot, op, dc};
+    const auto cam = make_orbit_cam(0.0f);
+    MetalRasterizer rast(ctx);
+    rast.upload_gaussians(gs);
+    MetalTrainer tr(ctx, rast);
+    MetalBuffer target = ctx.make_buffer(3 * N);
+    std::memset(target.data(), 0, target.size_bytes());
+    MetalBuffer mask = ctx.make_buffer(N);
+    for (uint32_t p = 0; p < N; ++p) mask.data_as<uint8_t>()[p] = p % W < W / 2 ? 255 : 0;
+    const uint32_t valid = (W / 2) * H;
+    ColmapView view{};
+    view.has_mask = true;
+    check(!view.silhouette_target(&mask, valid).mask, "lens-only mask used as a silhouette");
+    view.mask_path = "subject.png";
+    check(!view.silhouette_target(&mask, 0).mask, "empty detection used as a silhouette");
+    const auto silhouette = view.silhouette_target(&mask, valid);
+    check(silhouette.mask == &mask, "foreground mask lost");
+
+    AdamConfig ac{};
+    ac.lr_xyz = ac.lr_scales = ac.lr_rotations = ac.lr_opacities = ac.lr_sh_dc = ac.lr_sh_rest = 0;
+    LossConfig lc{1.0f, 0.0f, 0.0f};
+    auto step = [&](BatchOptions opts, uint32_t batch = 1u) {
+        std::vector<const MetalBuffer*> masks(batch, &mask);
+        std::vector<uint32_t> counts(batch, valid);
+        opts.masks = &masks;
+        opts.valid_pixels = &counts;
+        return tr.train_batch_step_ex(std::vector<CameraParams>(batch, cam),
+                                      std::vector<const MetalBuffer*>(batch, &target),
+                                      std::vector<uint32_t>(batch, W), std::vector<uint32_t>(batch, H),
+                                      {0, 0, 0}, lc, ac, opts);
+    };
+    check(step({}).loss == 0 && tr.grad_opacities_buf().data_as<float>()[1] == 0,
+          "ordinary masked training penalized a background splat");
+
+    // For a single splat with logit zero, dA/dlogit = A * (1 - sigmoid(0)) = A/2.
+    const float* t = rast.final_T_buf().data_as<float>();
+    double area = 0;
+    for (uint32_t p = 0; p < N; ++p) if (p % W < W / 2) area += 1.0 - t[p];
+    check(area > 1, "empty silhouette test fixture");
+    auto verify = [&](BatchOptions opts, uint32_t batch = 1u) {
+        const auto result = step(opts, batch);
+        const float* grad = tr.grad_opacities_buf().data_as<float>();
+        const double expected = (area / 2) * result.loss / valid;
+        check(expected > 0 && std::abs(grad[0] + expected) < expected * 0.01 &&
+              std::abs(grad[1] - expected) < expected * 0.01, "wrong silhouette opacity gradient");
+        check(tr.last_mse() == 0, "alpha loss contaminated foreground RGB metrics");
+    };
+    BatchOptions opts;
+    opts.alpha_targets = {silhouette};
+    verify(opts);
+    opts.fuse_single_view = false;
+    verify(opts);
+    // A view without a foreground mask contributes zero alpha loss and gradient.
+    opts.alpha_targets.push_back({});
+    verify(opts, 2);
+    opts.alpha_targets.resize(1);
+    MetalBuffer depth = ctx.make_buffer(N * sizeof(float));
+    std::memset(depth.data(), 0, depth.size_bytes());
+    std::vector<const MetalBuffer*> depths{&depth};
+    opts.depths = &depths;
+    opts.depth_cfg.lambda_depth = 0.1f;
+    verify(opts);
+    opts.lambda_distort = 0.01f;
+    verify(opts);
+
+    // Principal point remapping places the right splat outside the observed sensor.
+    view.needs_undistort = true;
+    view.width = view.raw_width = W;
+    view.height = view.raw_height = H;
+    view.raw_fx = view.raw_fy = 50;
+    view.raw_cx = W - 1;
+    view.raw_cy = H / 2;
+    opts = {};
+    opts.alpha_targets = {view.silhouette_target(&mask, valid)};
+    step(opts);
+    check(tr.grad_opacities_buf().data_as<float>()[1] == 0, "unobserved lens border penalized opacity");
+    std::printf("  [PASS] Transparent background (opacity gradients, depth, mixed batches and lens borders)\n");
+}
+
 void test_7_opacity_regularization(MetalContext& ctx) {
     const uint32_t P = 16, W = 32, H = 32;
     std::vector<float> xyz(P * 3, 0.0f), sc(P * 3, std::log(0.2f)), rot(P * 4, 0.0f),
@@ -1148,6 +1235,7 @@ int main() {
         test_4_undistortion_and_border_mask(ctx);
         test_5_transforms_json_and_mask_mips(ctx);
         test_6_appearance_fd_and_exposure(ctx);
+        test_transparent_background(ctx);
         test_7_opacity_regularization(ctx);
         test_8_low_vram_lru_parity(ctx);
         test_9_codex_wave5_regressions(ctx);

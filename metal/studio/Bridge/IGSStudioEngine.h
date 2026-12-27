@@ -66,6 +66,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL emaFinal;
 @property (nonatomic, assign) BOOL colorMatch;
 @property (nonatomic, assign) BOOL exifExposure;
+@property (nonatomic, assign) BOOL transparentBackground;  // Train opacity from foreground masks
 @property (nonatomic, assign) BOOL visualHullCull;
 @property (nonatomic, copy) NSString *resumePath;
 @property (nonatomic, assign) BOOL saveResume;

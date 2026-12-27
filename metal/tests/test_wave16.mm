@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -31,7 +32,7 @@ CameraParams make_cam(float z_eye, float tan_fov) {
     return c;
 }
 
-void test_slice_fwd_bwd_parity(MetalContext& ctx) {
+void test_slice_fwd_bwd_parity(MetalContext& ctx, bool alpha_only = false) {
     std::printf("[1/2] Testing tile-list slicing (>512 splats/tile) forward & backward parity...\n");
     // Pack 1,600 overlapping translucent Gaussians inside a single 64x48 viewport so tiles exceed 512 splats (3-4 slices).
     const uint32_t P = 1600;
@@ -74,6 +75,10 @@ void test_slice_fwd_bwd_parity(MetalContext& ctx) {
     targ_buf.upload(ctx.mtl_device(), target.data(), N * sizeof(float));
     const LossConfig lc{0.8f, 0.2f, 0.0f, 1e-4f, 9e-4f, true};
 
+    MetalBuffer alpha_grad = ctx.make_buffer(W * H * sizeof(float));
+    std::fill_n(alpha_grad.data_as<float>(), W * H, 1.0f / float(W * H));
+    const auto* dA = alpha_only ? &alpha_grad : nullptr;
+    if (alpha_only) std::puts("  Testing alpha gradients with zero RGB loss");
     auto run_mode = [&](bool sliced, bool indirect, std::vector<float>& out_img, std::vector<float>& out_grads, uint32_t& max_tile) {
         MetalRasterizer rast(ctx);
         rast.set_tile_slicing(sliced);
@@ -81,21 +86,22 @@ void test_slice_fwd_bwd_parity(MetalContext& ctx) {
         MetalTrainer tr(ctx, rast);
         MetalBuffer dL = ctx.make_buffer(N * sizeof(float));
         MetalBuffer pg = ctx.make_buffer(size_t(P) * IGS_PROJ_GRAD_FIELDS * sizeof(float));
+        if (alpha_only) std::memset(dL.data(), 0, dL.size_bytes());
         if (indirect) {
             void* cb = ctx.begin_command_buffer();
             void* enc = ctx.begin_compute_encoder(cb);
             rast.encode_training_prepare_and_bin_indirect(enc, cam, W, H, 1.0f, tr.pred_buf());
             rast.encode_forward_training_render_indirect(enc, W, H, bg, tr.pred_buf());
-            tr.encode_loss(enc, tr.pred_buf(), targ_buf, W, H, lc, dL);
-            rast.encode_backward_render(enc, W, H, bg, dL, pg, true);
+            if (!alpha_only) tr.encode_loss(enc, tr.pred_buf(), targ_buf, W, H, lc, dL);
+            rast.encode_backward_render(enc, W, H, bg, dL, pg, true, dA);
             MetalContext::end_compute_encoder(enc);
             MetalContext::commit_and_wait(cb);
         } else {
             rast.forward_training(cam, W, H, bg, 1.0f, tr.pred_buf());
-            tr.compute_loss(tr.pred_buf(), targ_buf, W, H, lc, dL);
+            if (!alpha_only) tr.compute_loss(tr.pred_buf(), targ_buf, W, H, lc, dL);
             void* cb = ctx.begin_command_buffer();
             void* enc = ctx.begin_compute_encoder(cb);
-            rast.encode_backward_render(enc, W, H, bg, dL, pg, false);
+            rast.encode_backward_render(enc, W, H, bg, dL, pg, false, dA);
             MetalContext::end_compute_encoder(enc);
             MetalContext::commit_and_wait(cb);
         }
@@ -280,6 +286,7 @@ int main() {
         MetalContext ctx;
         std::printf("=== Wave 16 Tests (%s) ===\n", ctx.device_name().c_str());
         test_slice_fwd_bwd_parity(ctx);
+        test_slice_fwd_bwd_parity(ctx, true);
         test_sliced_mixed_short_and_long(ctx);
         test_slice_cap_overflow_straddle(ctx);
         std::printf("ALL WAVE 16 TESTS PASSED\n");

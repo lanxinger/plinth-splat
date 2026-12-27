@@ -56,6 +56,8 @@ struct AdamConfig {
 };
 
 struct BatchOptions {
+    // Optional per-view silhouettes. A validity mask from lens correction alone is not a silhouette.
+    std::vector<SilhouetteTarget> alpha_targets;
     const std::vector<const MetalBuffer*>* masks = nullptr;
     const std::vector<uint32_t>* valid_pixels = nullptr;
     const std::vector<uint32_t>* view_ids = nullptr;
@@ -378,6 +380,7 @@ private:
         CameraParams cam{};
         const MetalBuffer* target = nullptr;
         const MetalBuffer* mask = nullptr;
+        SilhouetteTarget alpha_target;
         const MetalBuffer* depth = nullptr;
         uint32_t width = 0;
         uint32_t height = 0;
@@ -420,6 +423,8 @@ private:
                                const MetalBuffer& pred_raw, const MetalBuffer& dL_dout,
                                MetalBuffer& dL_draw, MetalBuffer& sums_buf, uint32_t& out_groups);
 
+    const MetalBuffer* encode_silhouette_loss(void* encoder, uint32_t width, uint32_t height,
+                                              const SilhouetteTarget& target);
     void encode_appearance_forward(void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
                                    const MetalBuffer& pred_raw, MetalBuffer& pred_app);
     void encode_appearance_backward(void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
@@ -443,6 +448,7 @@ private:
     MetalBuffer pred_chw_;
     MetalBuffer pred_depth_;
     MetalBuffer pred_app_chw_;
+    MetalBuffer dL_dalpha_;
     MetalBuffer dL_dpixels_;
     MetalBuffer dL_ddepth_;
     MetalBuffer grad_depth_proj_;
