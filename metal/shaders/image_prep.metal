@@ -68,6 +68,47 @@ static inline void distort_normalized_gpu(
     }
 }
 
+static inline float2 distorted_pixel(constant ImageUndistortUniforms& u, float2 pixel) {
+    const float x = (pixel.x - u.out_cx) / u.fx;
+    const float y = (pixel.y - u.out_cy) / u.fy;
+    float xd, yd;
+    distort_normalized_gpu(u.model_id, u.d, x, y, xd, yd);
+    return float2(u.fx * xd + u.cx, u.fy * yd + u.cy);
+}
+
+// Supervise rendered opacity independently of RGB and any per-view color correction.
+// Remapped pixels outside the source photo have no target, even though their mask is zero.
+kernel void loss_silhouette(
+    device const float* final_T      [[buffer(0)]],
+    device const uchar* mask         [[buffer(1)]],
+    device float* dL_dalpha          [[buffer(2)]],
+    device atomic<float>* loss_accum [[buffer(3)]],
+    constant uint2& size             [[buffer(4)]],
+    constant float& weight_per_pixel [[buffer(5)]],
+    constant ImageUndistortUniforms& lens [[buffer(6)]],
+    uint2 gid                        [[thread_position_in_grid]],
+    uint lane                        [[thread_index_in_simdgroup]])
+{
+    float loss = 0.0f;
+    if (all(gid < size)) {
+        const uint p = gid.y * size.x + gid.x;
+        const bool foreground = mask[p] > 127u;
+        bool observed = true;
+        if (!foreground && lens.width != 0u) {
+            const float2 extent = float2(lens.width, lens.height);
+            const float2 center = (float2(gid) + 0.5f) * extent / float2(size) - 0.5f;
+            const float2 src = distorted_pixel(lens, center);
+            observed = all(src >= 0.0f) && all(src <= extent - 1.0f);
+        }
+        // A = 1 - T, so A - target is -T on the subject and 1 - T outside.
+        const float error = observed ? ((foreground ? 0.0f : 1.0f) - final_T[p]) : 0.0f;
+        dL_dalpha[p] = weight_per_pixel * sign(error);
+        loss = weight_per_pixel * abs(error);
+    }
+    const float sum = simd_sum(loss);
+    if (lane == 0u && sum > 0.0f) atomic_fetch_add_explicit(&loss_accum[0], sum, memory_order_relaxed);
+}
+
 // Kernel 1: Interleaved RGBA8 -> planar RGB CHW8 + optional unpremultiply / ext mask / invert / valid count.
 // Divergence-free simd_sum reduction (no early return before simd_sum).
 kernel void image_prep_rgba_to_chw_mask(
@@ -155,12 +196,8 @@ kernel void image_prep_undistort_rgb_mask(
         const uint p = y_px * W + x_px;
         const bool has_src_mask = (u.flags & 1u) != 0u;
 
-        const float y = (float(y_px) - u.out_cy) / u.fy;
-        const float x = (float(x_px) - u.out_cx) / u.fx;
-        float xd = 0.0f, yd = 0.0f;
-        distort_normalized_gpu(u.model_id, u.d, x, y, xd, yd);
-        const float us = u.fx * xd + u.cx;
-        const float vs = u.fy * yd + u.cy;
+        const float2 src = distorted_pixel(u, float2(gid));
+        const float us = src.x, vs = src.y;
 
         if (!(us >= 0.0f && us <= float(W - 1u) && vs >= 0.0f && vs <= float(H - 1u))) {
             out_chw[p] = 0u;
@@ -225,12 +262,8 @@ kernel void image_prep_undistort_depth(
         out_depth[p] = 0.0f;
         return;
     }
-    const float y = (float(gid.y) - u.out_cy) / u.fy;
-    const float x = (float(gid.x) - u.out_cx) / u.fx;
-    float xd = 0.0f, yd = 0.0f;
-    distort_normalized_gpu(u.model_id, u.d, x, y, xd, yd);
-    const float us = u.fx * xd + u.cx;
-    const float vs = u.fy * yd + u.cy;
+    const float2 src = distorted_pixel(u, float2(gid));
+    const float us = src.x, vs = src.y;
     if (!(us >= 0.0f && us <= float(W - 1u) && vs >= 0.0f && vs <= float(H - 1u))) {
         out_depth[p] = 0.0f;
         return;

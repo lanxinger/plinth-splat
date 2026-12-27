@@ -210,7 +210,8 @@ public:
         MetalBuffer& grad_normal_proj_buf,
         bool force_encode = false,
         float distort_weight = 0.0f,
-        const MetalBuffer* mask_u8 = nullptr);
+        const MetalBuffer* mask_u8 = nullptr,
+        const MetalBuffer* dL_dalpha = nullptr);
 
     void encode_backward_add_normal_grad(
         void* encoder,
@@ -267,7 +268,8 @@ public:
         const std::array<float, 3>& bg,
         const MetalBuffer& dL_dpixels_buf,
         MetalBuffer& projected_grads_buf,
-        bool force_encode = false);
+        bool force_encode = false,
+        const MetalBuffer* dL_dalpha = nullptr);
 
     void encode_backward_render_depth(
         void* encoder,
@@ -278,7 +280,8 @@ public:
         const MetalBuffer& rendered_depth_buf,
         MetalBuffer& projected_grads_buf,
         MetalBuffer& grad_depth_proj_buf,
-        bool force_encode = false);
+        bool force_encode = false,
+        const MetalBuffer* dL_dalpha = nullptr);
 
     void encode_backward_preprocess(
         void* encoder,

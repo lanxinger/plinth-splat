@@ -2704,6 +2704,8 @@ def main() -> int:
     ap.add_argument("--lambda-distort", type=float, default=None, help="Optional 2DGS depth-distortion weight")
     ap.add_argument("--lambda-opacity-reg", type=float, default=None, help="Optional opacity regularization weight")
     ap.add_argument("--masks", default=None, help="Optional masks directory or 'none'")
+    ap.add_argument("--transparent-background", action="store_true", help="Train opacity against the foreground masks")
+    ap.add_argument("--visual-hull-cull", action="store_true", help="Filter splats against multiple masks (initial points only with --transparent-background)")
     ap.add_argument("--alpha-masks", action="store_true", help="Use image alpha channel as training mask")
     ap.add_argument("--invert-masks", action="store_true", help="Invert training masks")
     ap.add_argument("--auto-mask", choices=("off", "on", "auto"), default="off",
@@ -2959,6 +2961,10 @@ def main() -> int:
         cmd.extend(["--lambda_opacity_reg", str(args.lambda_opacity_reg)])
     if resolved_masks_dir is not None:
         cmd.extend(["--masks", resolved_masks_dir])
+    if args.transparent_background:
+        cmd.append("--transparent_background")
+    if args.visual_hull_cull:
+        cmd.append("--visual_hull_cull")
     if args.alpha_masks:
         cmd.append("--alpha_masks")
     if args.invert_masks:

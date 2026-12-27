@@ -1936,6 +1936,8 @@ void MetalRasterizer::encode_forward_training_render(
 
     if (count_ == 0u || last_pairs_ == 0u) {
         last_sorted_vals_ = nullptr;
+        final_T_.resize(ctx_.mtl_device(), pixels * sizeof(float));
+        std::fill_n(final_T_.data_as<float>(), pixels, 1.0f);
         std::memset(n_contrib_.data(), 0, pixels * sizeof(uint32_t));
         std::memset(tile_max_contrib_.data(), 0, static_cast<size_t>(num_tiles) * sizeof(uint32_t));
         ctx_.encode_compute(encoder, "fill_background_buffer",
@@ -2136,7 +2138,8 @@ void MetalRasterizer::encode_backward_render_depth_normal(
     MetalBuffer& grad_normal_proj_buf,
     bool force_encode,
     float distort_weight,
-    const MetalBuffer* mask_u8) {
+    const MetalBuffer* mask_u8,
+    const MetalBuffer* dL_dalpha) {
     if (count_ == 0u) return;
     void* dev = ctx_.mtl_device();
     const size_t grad_bytes = static_cast<size_t>(count_) * IGS_PROJ_GRAD_FIELDS * sizeof(float);
@@ -2159,6 +2162,8 @@ void MetalRasterizer::encode_backward_render_depth_normal(
         bru.grid_x = grid_x; bru.grid_y = grid_y;
         bru.bg_r = bg[0]; bru.bg_g = bg[1]; bru.bg_b = bg[2];
         bru.num_gaussians = count_;
+        bru.has_alpha_grad = dL_dalpha != nullptr;
+        const BufferBinding alpha_grad = dL_dalpha ? dL_dalpha->binding() : final_T_.binding();
         bru.distort_weight = distort_weight;
         bru.has_mask = has_mask ? 1u : 0u;
         const BufferBinding mask_b = has_mask ? mask_u8->binding() : visible_mask_.binding();
@@ -2169,7 +2174,7 @@ void MetalRasterizer::encode_backward_render_depth_normal(
                              dL_dpixels_buf.binding(), projected_grads_buf.binding(),
                              dL_ddepth_buf.binding(), rendered_depth_buf.binding(),
                              grad_depth_proj_buf.binding(), dL_dnormal_buf.binding(),
-                             grad_normal_proj_buf.binding(), dist_meta_.binding(), mask_b},
+                             grad_normal_proj_buf.binding(), dist_meta_.binding(), mask_b, alpha_grad},
                             {{&bru, sizeof(bru)}},
                             grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
                             IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
@@ -2404,7 +2409,8 @@ void MetalRasterizer::encode_backward_render(
     const std::array<float, 3>& bg,
     const MetalBuffer& dL_dpixels_buf,
     MetalBuffer& projected_grads_buf,
-    bool force_encode) {
+    bool force_encode,
+    const MetalBuffer* dL_dalpha) {
     const uint32_t total_grad_floats = count_ * IGS_PROJ_GRAD_FIELDS;
     projected_grads_buf.resize(ctx_.mtl_device(), static_cast<size_t>(total_grad_floats) * sizeof(float));
     if (count_ == 0u) return;
@@ -2424,6 +2430,8 @@ void MetalRasterizer::encode_backward_render(
         bru.bg_g = bg[1];
         bru.bg_b = bg[2];
         bru.num_gaussians = count_;
+        bru.has_alpha_grad = dL_dalpha != nullptr;
+        const BufferBinding alpha_grad = dL_dalpha ? dL_dalpha->binding() : final_T_.binding();
 
         ctx_.encode_compute(encoder, "backward_render",
                             {tile_ranges_.binding(),
@@ -2434,7 +2442,7 @@ void MetalRasterizer::encode_backward_render(
                              final_T_.binding(),
                              tile_max_contrib_.binding(),
                              dL_dpixels_buf.binding(),
-                             projected_grads_buf.binding()},
+                             projected_grads_buf.binding(), alpha_grad},
                             {{&bru, sizeof(bru)}},
                             grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
                             IGS_BLOCK_X, IGS_BLOCK_Y, 1);
@@ -2448,7 +2456,7 @@ void MetalRasterizer::encode_backward_render(
                                           rgb_opacity_.binding(),
                                           last_fwd_out_chw_->binding(),
                                           dL_dpixels_buf.binding(),
-                                          projected_grads_buf.binding()},
+                                          projected_grads_buf.binding(), alpha_grad, final_T_.binding()},
                                          {{&bru, sizeof(bru)}},
                                          slice_meta_.binding(offsetof(SliceMeta, args_slices)),
                                          IGS_BLOCK_X, IGS_BLOCK_Y, 1, false);
@@ -2465,7 +2473,8 @@ void MetalRasterizer::encode_backward_render_depth(
     const MetalBuffer& rendered_depth_buf,
     MetalBuffer& projected_grads_buf,
     MetalBuffer& grad_depth_proj_buf,
-    bool force_encode) {
+    bool force_encode,
+    const MetalBuffer* dL_dalpha) {
     const uint32_t total_grad_floats = count_ * IGS_PROJ_GRAD_FIELDS;
     projected_grads_buf.resize(ctx_.mtl_device(), static_cast<size_t>(total_grad_floats) * sizeof(float));
     grad_depth_proj_buf.resize(ctx_.mtl_device(), static_cast<size_t>(count_) * sizeof(float));
@@ -2488,6 +2497,8 @@ void MetalRasterizer::encode_backward_render_depth(
         bru.bg_g = bg[1];
         bru.bg_b = bg[2];
         bru.num_gaussians = count_;
+        bru.has_alpha_grad = dL_dalpha != nullptr;
+        const BufferBinding alpha_grad = dL_dalpha ? dL_dalpha->binding() : final_T_.binding();
 
         ctx_.encode_compute(encoder, "backward_render_depth",
                             {tile_ranges_.binding(),
@@ -2501,7 +2512,7 @@ void MetalRasterizer::encode_backward_render_depth(
                              projected_grads_buf.binding(),
                              dL_ddepth_buf.binding(),
                              rendered_depth_buf.binding(),
-                             grad_depth_proj_buf.binding()},
+                             grad_depth_proj_buf.binding(), alpha_grad},
                             {{&bru, sizeof(bru)}},
                             grid_x * IGS_BLOCK_X, grid_y * IGS_BLOCK_Y, 1,
                             IGS_BLOCK_X, IGS_BLOCK_Y, 1);

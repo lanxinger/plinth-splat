@@ -87,6 +87,7 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
             encode_loss(enc, pred_chw_, *st.target, st.width, st.height, st.loss_cfg,
                         dL_dpixels_, st.mask, st.valid_pixels);
         }
+        const auto* alpha_grad = encode_silhouette_loss(enc, st.width, st.height, st.alpha_target);
         if (st.use_depth) {
             encode_depth_loss(enc, pred_depth_, *st.depth, rast_.final_T_buf(), st.width, st.height,
                               st.depth_cfg, dL_ddepth_, st.mask);
@@ -110,7 +111,7 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
             rast_.encode_backward_render_depth_normal(enc, st.width, st.height, st.bg, dL_dpixels_, dL_ddepth_,
                                                       pred_depth_, dL_dnormal_, projected_grads_,
                                                       grad_depth_proj_, grad_normal_proj_, true,
-                                                      distort_w, st.mask);
+                                                      distort_w, st.mask, alpha_grad);
             rast_.encode_backward_preprocess_indirect(enc, st.cam, st.width, st.height, st.scale_modifier,
                                                       projected_grads_, grad_means3D_, grad_scales_,
                                                       grad_rotations_, grad_opacities_, grad_sh_dc_,
@@ -121,13 +122,13 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
             }
         } else if (st.use_depth) {
             rast_.encode_backward_render_depth(enc, st.width, st.height, st.bg, dL_dpixels_, dL_ddepth_,
-                                               pred_depth_, projected_grads_, grad_depth_proj_, true);
+                                               pred_depth_, projected_grads_, grad_depth_proj_, true, alpha_grad);
             rast_.encode_backward_preprocess_indirect(enc, st.cam, st.width, st.height, st.scale_modifier,
                                                       projected_grads_, grad_means3D_, grad_scales_,
                                                       grad_rotations_, grad_opacities_, grad_sh_dc_,
                                                       grad_sh_rest_, &grad_depth_proj_);
         } else {
-            rast_.encode_backward_render(enc, st.width, st.height, st.bg, dL_dpixels_, projected_grads_, true);
+            rast_.encode_backward_render(enc, st.width, st.height, st.bg, dL_dpixels_, projected_grads_, true, alpha_grad);
             rast_.encode_backward_preprocess_indirect(enc, st.cam, st.width, st.height, st.scale_modifier,
                                                       projected_grads_, grad_means3D_, grad_scales_,
                                                       grad_rotations_, grad_opacities_, grad_sh_dc_,
@@ -647,6 +648,23 @@ void MetalTrainer::reset_optimizer() {
     grad_sh_rest_.resize(dev, p45);
 }
 
+const MetalBuffer* MetalTrainer::encode_silhouette_loss(
+    void* encoder, uint32_t width, uint32_t height, const SilhouetteTarget& target) {
+    if (!target.mask) return nullptr;
+    const uint32_t pixels = width * height;
+    const uint32_t size[] = {width, height};
+    // RGB averages over foreground pixels only, while alpha averages over the whole view.
+    const float weight_per_pixel = 2.0f / float(pixels);
+    dL_dalpha_.resize(ctx_.mtl_device(), size_t(pixels) * sizeof(float));
+    ctx_.encode_compute(encoder, "loss_silhouette",
+                        {rast_.final_T_buf().binding(), target.mask->binding(), dL_dalpha_.binding(),
+                         loss_accum_.binding()},
+                        {{size, sizeof(size)}, {&weight_per_pixel, sizeof(weight_per_pixel)},
+                         {&target.lens, sizeof(target.lens)}},
+                        width, height, 1, 16, 16, 1);
+    return &dL_dalpha_;
+}
+
 void MetalTrainer::encode_loss(
     void* encoder,
     const MetalBuffer& pred_chw,
@@ -1142,6 +1160,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         release_batch_accumulators();
         const uint32_t vw = widths[0], vh = heights[0];
         const MetalBuffer* mask_ptr = (opts.masks && opts.masks->size() == 1u) ? (*opts.masks)[0] : nullptr;
+        const auto alpha_target = opts.alpha_targets.size() == 1u ? opts.alpha_targets[0] : SilhouetteTarget{};
         const MetalBuffer* depth_ptr = (opts.depths && opts.depths->size() == 1u) ? (*opts.depths)[0] : nullptr;
         const bool use_depth = (depth_ptr != nullptr && depth_ptr->valid() && opts.depth_cfg.lambda_depth > 0.0f);
         const bool use_normal = (opts.lambda_normal > 0.0f);
@@ -1189,6 +1208,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                 } else {
                     encode_loss(enc, pred_chw_, *targets[0], vw, vh, loss_cfg, dL_dpixels_, mask_ptr, vp);
                 }
+                const auto* alpha_grad = encode_silhouette_loss(enc, vw, vh, alpha_target);
                 if (use_depth) {
                     encode_depth_loss(enc, pred_depth_, *depth_ptr, rast_.final_T_buf(), vw, vh,
                                       opts.depth_cfg, dL_ddepth_, mask_ptr);
@@ -1213,7 +1233,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     rast_.encode_backward_render_depth_normal(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                               pred_depth_, dL_dnormal_, projected_grads_,
                                                               grad_depth_proj_, grad_normal_proj_, true,
-                                                              distort_w, mask_ptr);
+                                                              distort_w, mask_ptr, alpha_grad);
                     rast_.encode_backward_preprocess_indirect(enc, cams[0], vw, vh, opts.scale_modifier,
                                                               projected_grads_, grad_means3D_, grad_scales_,
                                                               grad_rotations_, grad_opacities_, grad_sh_dc_,
@@ -1229,7 +1249,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                         ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 8u * sizeof(float), 0u, false);
                     }
                     rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
-                                                       pred_depth_, projected_grads_, grad_depth_proj_, true);
+                                                       pred_depth_, projected_grads_, grad_depth_proj_, true, alpha_grad);
                     rast_.encode_backward_preprocess_indirect(enc, cams[0], vw, vh, opts.scale_modifier,
                                                               projected_grads_, grad_means3D_, grad_scales_,
                                                               grad_rotations_, grad_opacities_, grad_sh_dc_,
@@ -1239,7 +1259,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     if (use_pose) {
                         ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 8u * sizeof(float), 0u, false);
                     }
-                    rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_, true);
+                    rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_, true, alpha_grad);
                     rast_.encode_backward_preprocess_indirect(enc, cams[0], vw, vh, opts.scale_modifier,
                                                               projected_grads_, grad_means3D_, grad_scales_,
                                                               grad_rotations_, grad_opacities_, grad_sh_dc_,
@@ -1272,6 +1292,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     pending_retry_.cam = cams[0];
                     pending_retry_.target = targets[0];
                     pending_retry_.mask = mask_ptr;
+                    pending_retry_.alpha_target = alpha_target;
                     pending_retry_.depth = depth_ptr;
                     pending_retry_.width = vw;
                     pending_retry_.height = vh;
@@ -1388,6 +1409,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         } else {
             encode_loss(enc, pred_chw_, *targets[0], vw, vh, loss_cfg, dL_dpixels_, mask_ptr, vp);
         }
+        const auto* alpha_grad = encode_silhouette_loss(enc, vw, vh, alpha_target);
         if (use_depth) {
             encode_depth_loss(enc, pred_depth_, *depth_ptr, rast_.final_T_buf(), vw, vh,
                               opts.depth_cfg, dL_ddepth_, mask_ptr);
@@ -1412,7 +1434,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             rast_.encode_backward_render_depth_normal(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                       pred_depth_, dL_dnormal_, projected_grads_,
                                                       grad_depth_proj_, grad_normal_proj_, false,
-                                                      distort_w, mask_ptr);
+                                                      distort_w, mask_ptr, alpha_grad);
             rast_.encode_backward_preprocess(enc, cams[0], vw, vh, opts.scale_modifier, projected_grads_,
                                              grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
                                              grad_sh_dc_, grad_sh_rest_, &grad_depth_proj_,
@@ -1427,7 +1449,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                 ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 8u * sizeof(float), 0u, false);
             }
             rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
-                                               pred_depth_, projected_grads_, grad_depth_proj_);
+                                               pred_depth_, projected_grads_, grad_depth_proj_, false, alpha_grad);
             rast_.encode_backward_preprocess(enc, cams[0], vw, vh, opts.scale_modifier, projected_grads_,
                                              grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
                                              grad_sh_dc_, grad_sh_rest_, &grad_depth_proj_,
@@ -1436,7 +1458,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             if (use_pose) {
                 ctx_.encode_fill_buffer(enc, grad_cam_pose_.binding(), 8u * sizeof(float), 0u, false);
             }
-            rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
+            rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_, false, alpha_grad);
             rast_.encode_backward_preprocess(enc, cams[0], vw, vh, opts.scale_modifier, projected_grads_,
                                              grad_means3D_, grad_scales_, grad_rotations_, grad_opacities_,
                                              grad_sh_dc_, grad_sh_rest_, nullptr,
@@ -1521,6 +1543,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         const uint32_t vw = widths[v];
         const uint32_t vh = heights[v];
         const MetalBuffer* mask_ptr = (opts.masks && opts.masks->size() == B) ? (*opts.masks)[v] : nullptr;
+        const auto alpha_target = opts.alpha_targets.size() == B ? opts.alpha_targets[v] : SilhouetteTarget{};
         const MetalBuffer* depth_ptr = (opts.depths && opts.depths->size() == B) ? (*opts.depths)[v] : nullptr;
         const bool use_depth = (depth_ptr != nullptr && depth_ptr->valid() && opts.depth_cfg.lambda_depth > 0.0f);
         const bool use_normal = (opts.lambda_normal > 0.0f);
@@ -1561,6 +1584,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         } else {
             encode_loss(enc, pred_chw_, *targets[v], vw, vh, loss_cfg, dL_dpixels_, mask_ptr, vp);
         }
+        const auto* alpha_grad = encode_silhouette_loss(enc, vw, vh, alpha_target);
         if (use_depth) {
             encode_depth_loss(enc, pred_depth_, *depth_ptr, rast_.final_T_buf(), vw, vh,
                               opts.depth_cfg, dL_ddepth_, mask_ptr);
@@ -1582,12 +1606,12 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             rast_.encode_backward_render_depth_normal(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
                                                       pred_depth_, dL_dnormal_, projected_grads_,
                                                       grad_depth_proj_, grad_normal_proj_, false,
-                                                      distort_w, mask_ptr);
+                                                      distort_w, mask_ptr, alpha_grad);
         } else if (use_depth) {
             rast_.encode_backward_render_depth(enc, vw, vh, bg, dL_dpixels_, dL_ddepth_,
-                                               pred_depth_, projected_grads_, grad_depth_proj_);
+                                               pred_depth_, projected_grads_, grad_depth_proj_, false, alpha_grad);
         } else {
-            rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_);
+            rast_.encode_backward_render(enc, vw, vh, bg, dL_dpixels_, projected_grads_, false, alpha_grad);
         }
         const MetalBuffer* dg_ptr = (use_depth || use_dn) ? &grad_depth_proj_ : nullptr;
         if (use_pose) {

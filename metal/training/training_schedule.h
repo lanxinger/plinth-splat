@@ -113,6 +113,7 @@ struct TrainConfig {
     float ema_start_fraction = 0.75f;
     bool color_match = false;        // Linear-light IRLS exposure & WB pre-pass
     // Wave 23: Visual-hull floater culling & iOS EXIF exposure compensation.
+    bool transparent_background = false;
     bool visual_hull_cull = false;
     uint32_t visual_hull_every = 500;
     float visual_hull_ratio = 0.25f;
@@ -173,6 +174,19 @@ struct TrainConfig {
     bool white_background = false;
     uint32_t batch_size = 1;
 };
+
+enum class HullPass { None, Sampled, Full };
+
+inline HullPass visual_hull_pass(const TrainConfig& cfg, uint32_t iter) {
+    if (!cfg.visual_hull_cull) return HullPass::None;
+    // With alpha supervision, only filter the starting points. Training learns the silhouette.
+    if (cfg.transparent_background) return iter == 1 ? HullPass::Full : HullPass::None;
+    if (!cfg.visual_hull_every) return HullPass::None;
+    if (iter == 1 || iter == static_cast<uint32_t>(float(cfg.iterations) * 0.90f)) return HullPass::Full;
+    if (iter >= 300 && iter <= cfg.densify_until_iter && iter % cfg.visual_hull_every == 0)
+        return HullPass::Sampled;
+    return HullPass::None;
+}
 
 inline bool effective_quality_mode(const TrainConfig& cfg) {
     if (cfg.quality_preset == QualityPreset::Quality) return true;

@@ -149,11 +149,25 @@ final class StudioViewModel: ObservableObject {
     @Published var captureMode: CaptureMode = .object
     @Published var params = TrainingParams()
 
+    var objectMasksEnabled: Bool {
+        params.alphaMasks || params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines) != "none"
+    }
+
+    var trainsTransparentBackground: Bool {
+        captureMode == .object && objectMasksEnabled && params.transparentBackground
+    }
+
     var activeModeSummary: String {
         let modeLabel: String
         switch captureMode {
         case .object:
-            modeLabel = preprocess.turntableMode ? "Object (Turntable)" : "Object (Masked)"
+            if preprocess.turntableMode {
+                modeLabel = "Object (Turntable)"
+            } else if trainsTransparentBackground {
+                modeLabel = "Object (Transparent)"
+            } else {
+                modeLabel = objectMasksEnabled ? "Object (Masked)" : "Object"
+            }
         case .environment:
             modeLabel = "Environment"
         }
@@ -504,6 +518,7 @@ final class StudioViewModel: ObservableObject {
         params.emaFinal = p.emaFinal
         params.colorMatch = p.colorMatch
         params.exifExposure = p.exifExposure
+        params.transparentBackground = p.transparentBackground ?? true
         params.visualHullCull = p.visualHullCull
         params.poseLR = p.poseLR
         params.poseFromIter = p.poseFromIter
@@ -618,6 +633,7 @@ final class StudioViewModel: ObservableObject {
             emaFinal: params.emaFinal,
             colorMatch: params.colorMatch,
             exifExposure: params.exifExposure,
+            transparentBackground: params.transparentBackground,
             visualHullCull: params.visualHullCull,
             poseLR: params.poseLR,
             poseFromIter: params.poseFromIter,
@@ -2403,7 +2419,6 @@ final class StudioViewModel: ObservableObject {
                         }
                         if prep.recommendOptPoses { self.params.optPoses = true }
                         if prep.hasGravity { self.params.gravityReg = max(self.params.gravityReg, 0.02) }
-                        if prep.captureKind.contains("Turntable") { self.params.visualHullCull = true }
                         self.refreshDiagnostics(
                             forDatasetDir: prep.datasetDir,
                             sharpnessByName: prep.sharpnessByName.isEmpty ? nil : prep.sharpnessByName,
@@ -2787,6 +2802,7 @@ final class StudioViewModel: ObservableObject {
         cfg.emaFinal = params.emaFinal
         cfg.colorMatch = params.colorMatch
         cfg.exifExposure = params.exifExposure
+        cfg.transparentBackground = trainsTransparentBackground
         cfg.visualHullCull = params.visualHullCull
         cfg.poseLR = Float(params.poseLR)
         cfg.poseFromIter = UInt32(max(0, params.poseFromIter))
@@ -3790,6 +3806,7 @@ final class StudioViewModel: ObservableObject {
                     cfg.emaFinal = tp.emaFinal
                     cfg.optPP = tp.optPP
                     cfg.exifExposure = tp.exifExposure
+                    cfg.transparentBackground = item.captureMode == .object && tp.transparentBackground
                     cfg.visualHullCull = tp.visualHullCull
                     cfg.gravityReg = Float(tp.gravityReg)
 

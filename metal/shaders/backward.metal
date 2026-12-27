@@ -13,7 +13,9 @@ kernel void backward_render_slices(
     device const float* rendered_chw          [[buffer(6)]],
     device const float* dL_dpixels            [[buffer(7)]],
     device atomic<float>* projected_grads     [[buffer(8)]],
-    constant BackwardRenderUniforms& u        [[buffer(9)]],
+    device const float* dL_dalpha             [[buffer(9)]],
+    device const float* final_T               [[buffer(10)]],
+    constant BackwardRenderUniforms& u        [[buffer(11)]],
     uint2 tg_id                               [[threadgroup_position_in_grid]],
     uint2 local_xy                            [[thread_position_in_threadgroup]],
     uint local_rank                           [[thread_index_in_threadgroup]],
@@ -49,7 +51,8 @@ kernel void backward_render_slices(
     const float3 dL_dpix = inside
         ? float3(dL_dpixels[pix], dL_dpixels[plane + pix], dL_dpixels[2u * plane + pix])
         : float3(0.0f);
-    const bool active_pix = inside && (dL_dpix.x != 0.0f || dL_dpix.y != 0.0f || dL_dpix.z != 0.0f);
+    const float g_alpha = (inside && u.has_alpha_grad) ? dL_dalpha[pix] : 0.0f;
+    const bool active_pix = inside && (g_alpha != 0.0f || any(dL_dpix != 0.0f));
     const float4 front = active_pix
         ? slice_states[uint64_t(slice_idx) * uint64_t(IGS_BLOCK_SIZE) + uint64_t(local_rank)]
         : float4(0.0f);
@@ -59,6 +62,8 @@ kernel void backward_render_slices(
 
     float T = active_pix ? front.w : 0.0f;
     float behind = active_pix ? dot(img_col - front.xyz, dL_dpix) : 0.0f;
+    // The alpha loss contributes through the final transmitted fraction, even in later slices.
+    if (active_pix && u.has_alpha_grad) behind -= g_alpha * final_T[pix];
     const float inv_conic_scale = 2.0f / IGS_LOG2E;
 
     threadgroup uint32_t sg_alive[4];
@@ -247,7 +252,8 @@ kernel void backward_render(
     device const uint32_t* tile_max_contrib   [[buffer(6)]],
     device const float* dL_dpixels            [[buffer(7)]],
     device atomic<float>* projected_grads     [[buffer(8)]],
-    constant BackwardRenderUniforms& u        [[buffer(9)]],
+    device const float* dL_dalpha             [[buffer(9)]],
+    constant BackwardRenderUniforms& u        [[buffer(10)]],
     uint2 tg_id                               [[threadgroup_position_in_grid]],
     uint2 local_xy                            [[thread_position_in_threadgroup]],
     uint local_rank                           [[thread_index_in_threadgroup]],
@@ -281,7 +287,8 @@ kernel void backward_render(
     const float3 dL_dpix = inside
         ? float3(dL_dpixels[pix], dL_dpixels[plane + pix], dL_dpixels[2u * plane + pix])
         : float3(0.0f);
-    const bool active_pix = inside && (dL_dpix.x != 0.0f || dL_dpix.y != 0.0f || dL_dpix.z != 0.0f);
+    const float g_alpha = (inside && u.has_alpha_grad) ? dL_dalpha[pix] : 0.0f;
+    const bool active_pix = inside && (g_alpha != 0.0f || any(dL_dpix != 0.0f));
     const uint32_t last_c = active_pix ? n_contrib[pix] : 0u;
     const uint32_t sg_max_c = simd_max(last_c);
     if (lane == 0u) tg_max_c_arr[sg_id] = sg_max_c;
@@ -292,7 +299,8 @@ kernel void backward_render(
     num_splats = min(num_splats, tile_active_max);
 
     float T = active_pix ? final_T[pix] : 0.0f;
-    float accum_rec = dot(float3(u.bg_r, u.bg_g, u.bg_b), dL_dpix);
+    // A = 1 - T. Seed the reverse compositing recurrence with dL/dT = -dL/dA.
+    float accum_rec = dot(float3(u.bg_r, u.bg_g, u.bg_b), dL_dpix) - g_alpha;
 
     const float inv_conic_scale = 2.0f / IGS_LOG2E;  // 2 * ln(2)
 
@@ -480,7 +488,8 @@ kernel void backward_render_depth(
     device const float* dL_ddepth             [[buffer(9)]],
     device const float* rendered_depth        [[buffer(10)]],
     device atomic<float>* grad_depth_proj     [[buffer(11)]],
-    constant BackwardRenderUniforms& u        [[buffer(12)]],
+    device const float* dL_dalpha             [[buffer(12)]],
+    constant BackwardRenderUniforms& u        [[buffer(13)]],
     uint2 tg_id                               [[threadgroup_position_in_grid]],
     uint2 local_xy                            [[thread_position_in_threadgroup]],
     uint local_rank                           [[thread_index_in_threadgroup]],
@@ -521,7 +530,8 @@ kernel void backward_render_depth(
     const float g_D = (W_acc > 1.0e-4f) ? (dL_dD / W_acc) : 0.0f;
     const float D_pix = inside ? rendered_depth[pix] : 0.0f;
 
-    const bool active_pix = inside && (dL_dpix.x != 0.0f || dL_dpix.y != 0.0f || dL_dpix.z != 0.0f || g_D != 0.0f);
+    const float g_alpha = (inside && u.has_alpha_grad) ? dL_dalpha[pix] : 0.0f;
+    const bool active_pix = inside && (g_alpha != 0.0f || any(dL_dpix != 0.0f) || g_D != 0.0f);
     const uint32_t last_c = active_pix ? n_contrib[pix] : 0u;
     const uint32_t sg_max_c = simd_max(last_c);
     if (lane == 0u) tg_max_c_arr[sg_id] = sg_max_c;
@@ -532,7 +542,7 @@ kernel void backward_render_depth(
     num_splats = min(num_splats, tile_active_max);
 
     float T = active_pix ? final_T[pix] : 0.0f;
-    float accum_rec = dot(float3(u.bg_r, u.bg_g, u.bg_b), dL_dpix);
+    float accum_rec = dot(float3(u.bg_r, u.bg_g, u.bg_b), dL_dpix) - g_alpha;
 
     const float inv_conic_scale = 2.0f / IGS_LOG2E;
 
@@ -744,7 +754,8 @@ kernel void backward_render_depth_normal(
     device atomic<float>* grad_normal_proj    [[buffer(14)]],
     device const float2* dist_meta            [[buffer(15)]],
     device const uint8_t* mask_u8             [[buffer(16)]],
-    constant BackwardRenderUniforms& u        [[buffer(17)]],
+    device const float* dL_dalpha             [[buffer(17)]],
+    constant BackwardRenderUniforms& u        [[buffer(18)]],
     uint2 tg_id                               [[threadgroup_position_in_grid]],
     uint2 local_xy                            [[thread_position_in_threadgroup]],
     uint local_rank                           [[thread_index_in_threadgroup]],
@@ -796,7 +807,8 @@ kernel void backward_render_depth_normal(
     const float m_mean = dmeta.x;
     const float V_dist = dmeta.y;
 
-    const bool active_pix = inside && (dL_dpix.x != 0.0f || dL_dpix.y != 0.0f || dL_dpix.z != 0.0f ||
+    const float g_alpha = (inside && u.has_alpha_grad) ? dL_dalpha[pix] : 0.0f;
+    const bool active_pix = inside && (g_alpha != 0.0f || any(dL_dpix != 0.0f) ||
                                        g_D != 0.0f ||
                                        dL_dN.x != 0.0f || dL_dN.y != 0.0f || dL_dN.z != 0.0f ||
                                        w_dist > 0.0f);
@@ -810,7 +822,7 @@ kernel void backward_render_depth_normal(
     num_splats = min(num_splats, tile_active_max);
 
     float T = active_pix ? final_T[pix] : 0.0f;
-    float accum_rec = dot(float3(u.bg_r, u.bg_g, u.bg_b), dL_dpix);
+    float accum_rec = dot(float3(u.bg_r, u.bg_g, u.bg_b), dL_dpix) - g_alpha;
     const float inv_conic_scale = 2.0f / IGS_LOG2E;
 
     for (int batch_end = int(num_splats); batch_end > 0; batch_end -= int(IGS_BLOCK_SIZE)) {

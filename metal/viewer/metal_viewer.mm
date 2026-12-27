@@ -87,7 +87,7 @@ constexpr const char* kUsage =
     "Live training: instantgs-viewer --train -s SOURCE_PATH [-m OUT_MODEL] [-i images] [-r RES] "
     "[--iterations N] [--steps-per-frame K] [--split-gt RATIO] [--eval] [--white_background] "
     "[--progressive|--no_progressive] [--fp32_sh_moments] "
-    "[--masks DIR|none] [--alpha_masks] [--invert_masks] [--no_undistort] "
+    "[--masks DIR|none] [--alpha_masks] [--transparent_background] [--visual_hull_cull] [--invert_masks] [--no_undistort] "
     "[--appearance] [--bilagrid] [--bilagrid_lr F] [--bilagrid_tv F] "
     "[--2dgs] [--lambda_normal F] [--normal_from_iter N] [--lambda_distort F] [--distort_from_iter N] "
     "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] [--mcmc_grad_weight F] "
@@ -2107,6 +2107,10 @@ int main(int argc, char** argv) {
                 load_opts.resolution = resolution;
             } else if (arg == "--masks") {
                 load_opts.masks_dir = next();
+            } else if (arg == "--transparent_background") {
+                tcfg.transparent_background = true;
+            } else if (arg == "--visual_hull_cull") {
+                tcfg.visual_hull_cull = true;
             } else if (arg == "--alpha_masks") {
                 load_opts.alpha_masks = true;
             } else if (arg == "--invert_masks") {

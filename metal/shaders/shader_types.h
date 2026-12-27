@@ -153,7 +153,7 @@ struct BackwardRenderUniforms {
     uint32_t num_gaussians;
     float distort_weight;
     uint32_t has_mask;
-    uint32_t pad0;
+    uint32_t has_alpha_grad;
     uint32_t pad1;
 };
 IGS_STATIC_ASSERT(sizeof(BackwardRenderUniforms) == 48, "BackwardRenderUniforms size");

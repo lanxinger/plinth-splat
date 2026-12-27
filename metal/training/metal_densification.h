@@ -55,13 +55,15 @@ public:
         float min_opacity,
         float max_scale_world);
 
-    // Wave 23: Projects Gaussians into sampled masked views and prunes background floaters outside silhouette.
+    // A full pass ignores max_views and checks all available foreground masks.
+    // The caller must flush outstanding renders and training work first.
     DensityEventStats run_visual_hull_prune(
         const std::vector<ColmapView>& views,
         ViewImageCache* cache = nullptr,
         uint32_t max_views = 24,
         float outside_ratio = 0.25f,
-        float margin_px = 4.0f);
+        float margin_px = 4.0f,
+        bool full_pass = false);
 
     void apply_opacity_decay(float decay);
     void reorder_morton();

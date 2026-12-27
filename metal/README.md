@@ -145,7 +145,8 @@ Example:
 | `--lambda_opacity_reg` | `0.0` | Decoupled AdamW-style opacity regularization (try `0.01–0.03` to trim floaters) |
 | `--lambda_scale_reg` | `1e-7` | Scale regularization during densification |
 | `--masks DIR\|none` | auto (`masks/`) | Binary mask directory (`0` = ignore, `255` = valid); `none` disables auto-detection |
-| `--alpha_masks` | off | Extract validity mask from RGBA alpha channel (un-premultiplies RGB) |
+| `--alpha_masks` | off | Extract a binary mask from RGBA alpha and unpremultiply RGB |
+| `--transparent_background` | off | Train opacity from external masks or `--alpha_masks`. Targets are 0 outside and 1 inside the subject. |
 | `--invert_masks` | off | Invert binary/alpha masks (`0` = valid, `255` = ignore) |
 | `--no_undistort` | off | Disable automatic lens undistortion and use pinhole approximation |
 | `--native_pp` | off | Keep off-center `(cx, cy)` principal point natively in projection instead of remapping pinhole images |
@@ -168,8 +169,8 @@ Example:
 | `--ema_final` | off | Average log-scales & opacity logits via EMA (`decay=0.98`) over the final 25% of iterations (after densification) |
 | `--color_match` | off | Linear-light Cauchy-IRLS exposure & white-balance pre-pass across training views (requires resident full-res images; warn w/ `--low_vram`) |
 | `--exif_exposure` | off | Normalize handheld/turntable exposure drift using iOS EXIF EV100 (`ExposureTime`, `FNumber`, `ISOSpeedRatings`) with shoulder-preserving sRGB↔linear LUT |
-| `--visual_hull_cull` | off | Periodically project Gaussians against foreground masks (`±4 px` 5-point conservative check) to prune background floaters outside the object silhouette |
-| `--visual_hull_every N` | `500` | Visual-hull pruning interval in iterations (min `50`) |
+| `--visual_hull_cull` | off | Filter initial points once with `--transparent_background`, or periodically prune floaters during ordinary masked training |
+| `--visual_hull_every N` | `500` | Interval for periodic visual-hull pruning (min `50`). Unused with `--transparent_background`. |
 | `--low_vram` / `--image_cache_mb N` | off (`0`) | Stream full-res images via bounded LRU cache (`--low_vram` = `384 MB`) |
 | `--densify_until_iter` | auto | Stop densification after iteration `N` (Quality mode scales to `min(iters*0.6, 15000)`) |
 | `--quality` / `--fast_preset` | auto (`>= 2500`) | Force Quality (Brush-inspired calmer Adam, `11×11` D-SSIM, scaled schedule, `cbm→1.0`) or Fast (legacy 1k) profile |
@@ -222,7 +223,7 @@ Headless PNG export, Turbo depth view, tone controls, & camera-path MP4 export (
 ./build/instantgs-viewer ./out/truck.spz --keyframes keyframes.json --export-video custom_path.mp4 --num-frames 120 --video-fps 30
 ```
 
-Zero-copy live training (orbit and inspect in real time while training runs on unified memory, with live loss/PSNR sparkline, one-click `.ply`/`.spz`/`.splat` export, split-screen Ground Truth comparison, Wave 5 `--masks`/`--alpha_masks`/`--invert_masks`/`--no_undistort`/`--appearance`/`--lambda_opacity_reg`/`--low_vram`, and Wave 6 `--mip_splatting`/`--mip_3d_filter_size`/`--filter_2d_var`/`--depths`/`--depth_mode`/`--lambda_depth`/`--depth_decay`/`--depth_scale`/`--async_pipeline`/`--no_async_pipeline` flags):
+Zero-copy live training (orbit and inspect in real time while training runs on unified memory, with live loss/PSNR sparkline, one-click `.ply`/`.spz`/`.splat` export, split-screen Ground Truth comparison, `--masks`/`--alpha_masks`/`--transparent_background`/`--visual_hull_cull`/`--invert_masks`/`--no_undistort`/`--appearance`/`--lambda_opacity_reg`/`--low_vram`, and Wave 6 `--mip_splatting`/`--mip_3d_filter_size`/`--filter_2d_var`/`--depths`/`--depth_mode`/`--lambda_depth`/`--depth_decay`/`--depth_scale`/`--async_pipeline`/`--no_async_pipeline` flags):
 ```bash
 ./build/instantgs-viewer --train -s /path/to/truck -m ./out/truck_live -r 2 --iterations 1000 --steps-per-frame 2 --eval
 ```
@@ -540,7 +541,10 @@ Turns **Plinth Splat** (`PlinthSplat.app`) into a self-contained native macOS ap
 - **Verification (`instantgs-metal-wave22-test`, `MTL_SHADER_VALIDATION=1`)**: All 4 tests pass — C++ Plinth alignment (`scale=2.5000`, `gravity.json` + `.bin` + `.ply`), `writeNpyFloat32` v1.0 `<f4` round-trip, `detectLocalTools` (`native_pipeline=1 vision_mask=1 colmap_sparse=1 heic_extract=1 colmap_metal=1`), and zero-`ffmpeg` `AVAssetWriter`→`AVAssetImageGenerator` frame extraction.
 
 ### Wave 23: Visual-Hull Floater Culling, iOS EXIF Exposure Compensation, Native Turntable MP4 & Batch Queue
-- **Visual-hull floater culling (`--visual_hull_cull`, `--visual_hull_every N`)**: `DensityManager::run_visual_hull_prune` projects live Gaussians against foreground masks via parallel `dispatch_apply` with a conservative 5-point `±4 px` margin check and compacts survivors while preserving Adam moments (`alive >= min(P, 100u)` safety guard). Auto-enabled when `Turntable` mode is active in Studio.
+- **Transparent background** is on by default for Studio Object captures. Batch Object jobs use this default independently of the current scene’s setting. Batch Environment jobs leave it off. Each step compares the rendered opacity `1 − T` with the binary foreground mask. The loss adds twice the mean absolute opacity error across the image to the foreground RGB loss. Color correction, PSNR, and SSIM still use the foreground. Pixels beyond the source image after lens correction, views without a foreground mask, and empty detections supply no opacity targets. White or black is the compositing color, independent of the opacity target.
+- **Filter Initial Points** checks the starting point cloud against the training masks once when transparency is enabled. Disable it in **Advanced Settings → Masking & Depth** if sparse features disappear. With **Train transparent background** off, masked training ignores background pixels and **Visual-Hull Floater Culling** runs throughout training. Full passes check all training masks at the first iteration, at 90% of training, and at completion.
+  - The filter skips empty masks and checks five positions per point with a ±4 px margin. A full pass requires support from multiple cameras only when there are at least eight training views and every view has a usable mask.
+  - For dense models (10,000+ splats) with complete mask coverage, the filter also checks for extreme scale and spacing outliers. Only points that pass the mask checks count as neighbors.
 - **iOS EXIF EV100 exposure compensation (`--exif_exposure`)**: `heic_capture.mm` reads `ExposureTime`, `FNumber`, and `ISOSpeedRatings` (falling back to `ISOSpeed`) into `plinth_meta.json`, computes `EV100 = log2(N²/t) - log2(ISO/100)`, and `colmap_loader.mm` applies shoulder-preserving (>0.8 linear) sRGB→linear→gain→sRGB LUTs across full/half/quarter mips and `ViewImageCache::acquire_full_res`.
 - **Native 360° turntable MP4 export (`IGSStudioEngine.exportTurntableMP4ToPath:...`)**: Reuses Metal 4.1 `renderToTexture:` → `CVPixelBuffer` → `AVAssetWriter` (H.264 `.mp4`, zero `ffmpeg`) with `720p`/`1080p` and `4s`/`6s`/`8s` presets in `ExportStudioView`, restoring camera pose and principal-point state afterward.
 - **Studio Batch Queue (`BatchQueueView.swift`, `⇧⌘B`)**: Drop multiple Plinth capture folders into a sequential headless queue exporting `.sog`, `.usdz`, and 360° turntable `.mp4` preview videos.

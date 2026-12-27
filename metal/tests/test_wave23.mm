@@ -25,6 +25,29 @@ namespace fs = std::filesystem;
 
 static bool test_visual_hull_culling() {
     std::printf("[1/3] Testing visual-hull floater culling (100 interior + 100 background floaters)...\n");
+    igs_metal::TrainConfig cfg{};
+    cfg.visual_hull_cull = true;
+    cfg.iterations = 3000;
+    cfg.densify_until_iter = 1800;
+    using igs_metal::HullPass;
+    if (visual_hull_pass(cfg, 500) != HullPass::Sampled ||
+        visual_hull_pass(cfg, 2700) != HullPass::Full) return false;
+    cfg.transparent_background = true;
+    if (visual_hull_pass(cfg, 1) != HullPass::Full ||
+        visual_hull_pass(cfg, 500) != HullPass::None ||
+        visual_hull_pass(cfg, 2700) != HullPass::None) return false;
+    cfg.visual_hull_every = 0;
+    if (visual_hull_pass(cfg, 1) != HullPass::Full ||
+        visual_hull_pass(cfg, 500) != HullPass::None ||
+        visual_hull_pass(cfg, 2700) != HullPass::None) return false;
+    cfg.visual_hull_cull = false;
+    if (visual_hull_pass(cfg, 1) != HullPass::None) return false;
+    cfg.visual_hull_cull = true;
+    cfg.transparent_background = false;
+    if (visual_hull_pass(cfg, 1) != HullPass::None ||
+        visual_hull_pass(cfg, 500) != HullPass::None ||
+        visual_hull_pass(cfg, 2700) != HullPass::None) return false;
+
     igs_metal::MetalContext ctx("build/instantgs_metal.metallib");
     igs_metal::MetalRasterizer rast(ctx);
 
@@ -63,7 +86,7 @@ static bool test_visual_hull_culling() {
     trainer.reset_optimizer();
     igs_metal::DensityManager density(ctx, rast, trainer);
 
-    // 4 identical cameras at z = -4 looking along +Z with centered 32x32 mask inside 128x128 frame.
+    // 4 identical cameras at z = -4 looking along +Z with centered 40x40 mask inside 128x128 frame.
     const uint32_t W = 128, H = 128;
     std::vector<uint8_t> mask_data(W * H, 0u);
     for (uint32_t y = 44; y < 84; ++y)
@@ -89,7 +112,10 @@ static bool test_visual_hull_culling() {
         views.push_back(std::move(cv));
     }
 
-    const auto stats = density.run_visual_hull_prune(views, nullptr, 4, 0.5f, 4.0f);
+    // One missed detection would reach the 25% rejection threshold for every point.
+    std::memset(views.front().mask_chw.data(), 0, mask_data.size());
+    const auto stats = density.run_visual_hull_prune(views, nullptr, 4, 0.25f, 4.0f);
+    std::memcpy(views.front().mask_chw.data(), mask_data.data(), mask_data.size());
     if (stats.count_before != 200 || stats.count_after != 100 || stats.pruned != 100) {
         std::cerr << "  Unexpected prune stats: before=" << stats.count_before
                   << " after=" << stats.count_after << " pruned=" << stats.pruned << "\n";
@@ -97,6 +123,86 @@ static bool test_visual_hull_culling() {
     }
     std::printf("  PASS: visual-hull pruned %u/%u background floaters, kept all %u interior splats.\n",
                 stats.pruned, stats.count_before, stats.count_after);
+
+    // A distant cluster only projects into one of eight cameras. A sampled
+    // pass cannot reject it, but a complete mask set can rule it out.
+    for (uint32_t i = 100; i < P; ++i) means[3 * i] = 8.0f;
+    rast.upload_gaussians(gs);
+    trainer.reset_optimizer();
+    for (int i = 4; i < 8; ++i) {
+        igs_metal::ColmapView cv{};
+        cv.width = W;
+        cv.height = H;
+        cv.camera = views.front().camera;
+        if (i == 7) cv.camera.viewmatrix[12] = -8.0f;
+        cv.has_mask = true;
+        cv.mask_chw = ctx.make_buffer(mask_data.size());
+        std::memcpy(cv.mask_chw.data(), mask_data.data(), mask_data.size());
+        views.push_back(std::move(cv));
+    }
+    if (density.run_visual_hull_prune(views, nullptr, 3).pruned != 0) return false;
+    views.front().has_mask = false;
+    if (density.run_visual_hull_prune(views, nullptr, 3, 0.25f, 4.f, true).pruned != 0) return false;
+    views.front().has_mask = true;
+    // An empty fallback mask also makes this an incomplete set for min_support.
+    auto& first = views.front();
+    auto original = std::move(first.mask_chw);
+    first.width_half = W / 2;
+    first.height_half = H / 2;
+    first.mask_chw_half = ctx.make_buffer(W * H / 4);
+    std::memset(first.mask_chw_half.data(), 0, W * H / 4);
+    if (density.run_visual_hull_prune(views, nullptr, 3, 0.25f, 4.f, true).pruned != 0) return false;
+    first.mask_chw = std::move(original);
+    // Lens validity alone is not an object silhouette.
+    for (auto& view : views) view.needs_undistort = true;
+    if (density.run_visual_hull_prune(views, nullptr, 3, 0.25f, 4.f, true).pruned != 0) return false;
+    for (auto& view : views) view.needs_undistort = false;
+    const auto full = density.run_visual_hull_prune(views, nullptr, 3, 0.25f, 4.f, true);
+    if (full.pruned != 100 || full.count_after != 100) return false;
+    for (size_t i = 0; i < full.count_after; ++i) {
+        if (std::abs(rast.means3D_buf().data_as<float>()[3 * i]) > 0.2f) return false;
+    }
+    std::printf("  PASS: complete masks reject isolated single-view splats without pruning on partial evidence.\n");
+
+    // Both outliers project inside the silhouette. One is well behind the
+    // surface, the other is centered on it but has an oversized footprint.
+    constexpr uint32_t N = 10000;
+    means.assign(3 * N, 0.f);
+    scales.assign(3 * N, -5.f);
+    rots.assign(4 * N, 0.f);
+    ops.assign(N, 2.f);
+    dc.assign(3 * N, .5f);
+    for (uint32_t i = 0; i < N; ++i) {
+        means[3 * i] = .005f * float(i % 100);
+        means[3 * i + 1] = .005f * float(i / 100);
+        rots[4 * i] = 1.f;
+    }
+    // The isolated splat projects to column 87, just inside the margin.
+    // Three close neighbors project to 88, outside it. They must not count
+    // as surface neighbors after the silhouette vote has rejected them.
+    means[0] = 1.57f;
+    means[2] = 2.f;
+    for (uint32_t i = 2; i <= 4; ++i) {
+        means[3 * i] = 1.58f;
+        means[3 * i + 1] = .005f * float(i);
+        means[3 * i + 2] = 2.f;
+    }
+    scales[3] = 0.f;
+    gs.count = N;
+    gs.means3D = means.data();
+    gs.scales_raw = scales.data();
+    gs.rotations = rots.data();
+    gs.opacities = ops.data();
+    gs.sh_dc = dc.data();
+    rast.upload_gaussians(gs);
+    trainer.reset_optimizer();
+    const auto geometry = density.run_visual_hull_prune(views, nullptr, 0, 0.25f, 4.f, true);
+    if (geometry.pruned != 5 || geometry.count_after != N - 5) return false;
+    for (size_t i = 0; i < geometry.count_after; ++i) {
+        if (rast.means3D_buf().data_as<float>()[3 * i + 2] != 0.f ||
+            rast.scales_raw_buf().data_as<float>()[3 * i] != -5.f) return false;
+    }
+    std::printf("  PASS: isolated and oversized splats removed even beside rejected neighbors.\n");
     return true;
 }
 

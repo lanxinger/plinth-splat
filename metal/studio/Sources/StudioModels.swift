@@ -88,7 +88,7 @@ enum CaptureMode: String, CaseIterable, Identifiable {
 
     var description: String {
         switch self {
-        case .object: return "Masks the foreground subject and removes background floaters."
+        case .object: return "Uses foreground masks to isolate the subject."
         case .environment: return "Trains the full unmasked scene."
         }
     }
@@ -357,6 +357,7 @@ struct TrainingParams {
     var emaFinal: Bool = true
     var colorMatch: Bool = false
     var exifExposure: Bool = true
+    var transparentBackground: Bool = true
     var visualHullCull: Bool = true
     var poseLR: Double = 1.0e-4
     var poseFromIter: Int = 100
@@ -642,6 +643,7 @@ struct SavedStudioPreferences: Codable {
     var emaFinal: Bool
     var colorMatch: Bool
     var exifExposure: Bool
+    var transparentBackground: Bool?
     var visualHullCull: Bool
     var poseLR: Double
     var poseFromIter: Int

@@ -11,9 +11,15 @@
 
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
+#include "metal/shaders/shader_types.h"
 #include "metal/training/ppisp_state.h"
 
 namespace igs_metal {
+
+struct SilhouetteTarget {
+    const MetalBuffer* mask = nullptr;
+    ImageUndistortUniforms lens{};  // Zero width for views with no lens remapping.
+};
 
 struct ColmapView {
     int id = 0;
@@ -24,6 +30,7 @@ struct ColmapView {
     std::string stem;                   // filename without extension (cameras.json img_name)
     std::string image_path;
     std::string mask_path;
+    SilhouetteTarget silhouette_target(const MetalBuffer* mask, uint32_t valid_count) const;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t width_half = 0;

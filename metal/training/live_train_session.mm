@@ -345,6 +345,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         batch_vp.reserve(B);
         batch_w.reserve(B); batch_h.reserve(B);
 
+        BatchOptions opts{};
         const bool use_depth_iter = (cfg_.lambda_depth > 0.0f && scene_.depth_view_count > 0u);
         const bool record_freq = (iter <= cfg_.densify_until_iter && iter % cfg_.freq_stats_interval == 0);
         if (record_freq) trainer_->flush_async();
@@ -378,10 +379,12 @@ bool LiveTrainSession::step(uint32_t num_steps) {
                 batch_w.push_back(v.width);
                 batch_h.push_back(v.height);
             }
+            if (cfg_.transparent_background) {
+                opts.alpha_targets.push_back(v.silhouette_target(batch_masks.back(), batch_vp.back()));
+            }
             if (record_freq) ensure_st_view(lvl, vi, *batch_targets.back(), batch_w.back(), batch_h.back(), batch_masks.back());
         }
 
-        BatchOptions opts{};
         opts.masks = &batch_masks;
         opts.depths = use_depth_iter ? &batch_depths : nullptr;
         if (use_depth_iter) {
@@ -499,13 +502,12 @@ bool LiveTrainSession::step(uint32_t num_steps) {
                 topology_changed = true;
             }
         }
-        if (cfg_.visual_hull_cull && cfg_.visual_hull_every > 0u &&
-            scene_.masked_view_count >= 2u &&
-            ((iter >= 300u && iter <= cfg_.densify_until_iter && iter % cfg_.visual_hull_every == 0u) ||
-             (iter == static_cast<uint32_t>(float(cfg_.iterations) * 0.90f)))) {
+        const auto hull = visual_hull_pass(cfg_, iter);
+        if (hull != HullPass::None && scene_.masked_view_count >= 2u) {
             trainer_->flush_async();
             const auto vh = density_->run_visual_hull_prune(
-                scene_.train_views, &img_cache_, 24u, cfg_.visual_hull_ratio, cfg_.visual_hull_margin_px);
+                scene_.train_views, &img_cache_, 24u, cfg_.visual_hull_ratio, cfg_.visual_hull_margin_px,
+                hull == HullPass::Full);
             if (vh.pruned > 0u) {
                 density_->reorder_morton();
                 topology_changed = true;
@@ -519,6 +521,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         if (cfg_.ema_final && iter == cfg_.iterations && trainer_->ema_initialized()) {
             trainer_->apply_ema_scales_opacity();
         }
+        if (iter == cfg_.iterations) finalize_visual_hull();
         if (eval_every_ > 0u && !scene_.test_views.empty() &&
             (iter % eval_every_ == 0u || iter == cfg_.iterations)) {
             run_periodic_eval();
@@ -530,6 +533,14 @@ bool LiveTrainSession::step(uint32_t num_steps) {
     last_psnr_ = trainer_->last_completed_psnr();
     train_elapsed_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return iter_ < cfg_.iterations;
+}
+
+void LiveTrainSession::finalize_visual_hull() {
+    if (!cfg_.visual_hull_cull || cfg_.transparent_background || !cfg_.visual_hull_every || scene_.masked_view_count < 2) return;
+    trainer_->flush_async();
+    const auto stats = density_->run_visual_hull_prune(
+        scene_.train_views, &img_cache_, 0, cfg_.visual_hull_ratio, cfg_.visual_hull_margin_px, true);
+    if (stats.pruned) recompute_3d_filter();
 }
 
 void LiveTrainSession::run_periodic_eval() {
