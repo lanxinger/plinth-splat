@@ -139,13 +139,14 @@ struct WorkingSidebarView: View {
                 }
 
                 Button {
-                    vm.cancelWork()
+                    vm.requestDiscard(.cancelWork)
                 } label: {
                     Text("Cancel")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
-                .keyboardShortcut(.cancelAction)
+                // With a photo open, Esc closes the photo instead.
+                .keyboardShortcut(vm.selectedPhotoIndex == nil ? .cancelAction : nil)
             }
         }
         .padding(18)

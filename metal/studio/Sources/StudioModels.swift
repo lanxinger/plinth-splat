@@ -473,6 +473,28 @@ struct BatchQueueItem: Identifiable {
     var elapsedSec: Double = 0
 }
 
+/// Something the user asked for that replaces or closes the current work.
+enum DiscardAction {
+    case cancelWork
+    case changeSettings
+    case startOver
+    case retrain
+    case open([URL])
+}
+
+/// What would be lost if the current work were closed right now.
+struct DiscardRisk {
+    let title: String
+    let message: String
+    let confirmLabel: String
+    let keepLabel: String
+}
+
+struct DiscardPrompt {
+    let action: DiscardAction
+    let risk: DiscardRisk
+}
+
 struct ExportArtifact: Identifiable {
     let id = UUID()
     let format: String

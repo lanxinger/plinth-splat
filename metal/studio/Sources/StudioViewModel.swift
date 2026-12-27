@@ -101,6 +101,7 @@ final class StudioViewModel: ObservableObject {
         downloadState(for: kind).isDownloading
     }
     private var preprocessTask: Process?
+    private var preprocessCancelled: Bool = false
     private var nativeCancelToken: NativePipelineCancelToken?
     private var inputEpoch: UInt64 = 0
 
@@ -209,6 +210,21 @@ final class StudioViewModel: ObservableObject {
     @Published var isExporting: Bool = false
     @Published var exportStatusText: String = ""
     @Published var artifacts: [ExportArtifact] = []
+    @Published var exportHadFailures: Bool = false
+    private var exportCancelToken: NativePipelineCancelToken?
+
+    // Unsaved work
+    nonisolated static let maxAutosavesToKeep = 3
+    @Published var discardPrompt: DiscardPrompt?
+    @Published var hasUnsavedSplat: Bool = false
+    @Published var isAutosaving: Bool = false
+    @Published var autosavedURL: URL?
+    var quitConfirmed: Bool = false
+    var hasModalSheet: Bool { showLiveExportSheet || showBatchQueue || showModelsSheet }
+    private var splatRevision: UInt64 = 0
+    private var trainingOutputDir: String = ""
+    private var autosaveWaiters: [() -> Void] = []
+    private var pendingDiscardAction: DiscardAction?
 
     // Logs
     @Published var logs: [LogEntry] = []
@@ -361,6 +377,219 @@ final class StudioViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Unsaved work
+
+    /// Runs `action` right away when nothing would be lost; otherwise asks first.
+    func requestDiscard(_ action: DiscardAction) {
+        if isAutosaving {
+            pendingDiscardAction = action
+            return
+        }
+        if let risk = discardRisk {
+            discardPrompt = DiscardPrompt(action: action, risk: risk)
+            return
+        }
+        performDiscard(action)
+    }
+
+    func performDiscard(_ action: DiscardAction) {
+        discardPrompt = nil
+        pendingDiscardAction = nil
+        setSplatSaved()
+        exportCancelToken?.cancel()
+        switch action {
+        case .cancelWork: cancelWork()
+        case .changeSettings: changeSettings()
+        case .startOver: startOver()
+        case .retrain: startTraining()
+        case .open(let urls):
+            if isWorkingPhase || isExporting { cancelWork() }
+            openInputs(urls: urls)
+        }
+    }
+
+    var discardRisk: DiscardRisk? {
+        if isPreprocessing {
+            if nativeCancelToken?.isCancelled == true || preprocessCancelled { return nil }
+            return DiscardRisk(
+                title: "Stop preparing photos?",
+                message: "The progress made so far will be lost.",
+                confirmLabel: "Stop",
+                keepLabel: "Keep Going"
+            )
+        }
+        if snapshot.isLiveTraining && !snapshot.isFinished {
+            return DiscardRisk(
+                title: "Stop training?",
+                message: "Training is at \(Int(snapshot.iteration).formatted()) of \(Int(snapshot.maxIterations).formatted()) iterations. Stopping now discards this splat.",
+                confirmLabel: "Stop Training",
+                keepLabel: "Keep Training"
+            )
+        }
+        if isExporting && exportCancelToken?.isCancelled != true {
+            return DiscardRisk(
+                title: "Stop the export?",
+                message: "Formats that haven’t finished won’t be saved." + (hasUnsavedSplat ? " Your latest changes may be lost." : ""),
+                confirmLabel: "Stop Export",
+                keepLabel: "Keep Exporting"
+            )
+        }
+        if hasUnsavedSplat && !isAutosaving {
+            return DiscardRisk(
+                title: "Discard this splat?",
+                message: "Its latest version hasn’t been saved or exported, and will be lost.",
+                confirmLabel: "Discard",
+                keepLabel: "Keep Splat"
+            )
+        }
+        return nil
+    }
+
+    /// Quitting also ends the batch queue, which otherwise runs independently of the open scene.
+    var quitRisk: DiscardRisk? {
+        if isRunningBatch {
+            let openScene = discardRisk == nil ? "" : " Unsaved work in the open scene will also be lost."
+            return DiscardRisk(
+                title: "Stop the batch queue?",
+                message: "The queue is still running. The current capture won’t be finished." + openScene,
+                confirmLabel: "Stop Queue",
+                keepLabel: "Keep Running"
+            )
+        }
+        return discardRisk
+    }
+
+    /// The user agreed to quit: end queued work so a pending autosave isn't stuck behind it.
+    func confirmQuit() {
+        quitConfirmed = true
+        exportCancelToken?.cancel()
+        cancelBatchQueue()
+    }
+
+    func afterAutosave(_ work: @escaping () -> Void) {
+        if isAutosaving { autosaveWaiters.append(work) } else { work() }
+    }
+
+    private func markSplatChanged() {
+        splatRevision &+= 1
+        hasUnsavedSplat = true
+    }
+
+    private func setSplatSaved() {
+        splatRevision &+= 1
+        hasUnsavedSplat = false
+    }
+
+    /// Writes a finished splat to its own dated folder, keeping only the newest few autosaves.
+    private func autosaveFinishedSplat() {
+        let baseOutDir: String
+        if !trainingOutputDir.isEmpty {
+            baseOutDir = trainingOutputDir
+        } else if !params.outputDir.isEmpty {
+            baseOutDir = params.outputDir
+        } else {
+            baseOutDir = probe?.recommendedOutputDir ?? (NSHomeDirectory() + "/Desktop/PlinthSplat_Autosave")
+        }
+        let autosaveRoot = URL(fileURLWithPath: baseOutDir, isDirectory: true)
+            .appendingPathComponent("autosave", isDirectory: true)
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.dateFormat = "yyyy-MM-dd HH.mm.ss"
+        let baseName = stamp.string(from: Date())
+        let fm = FileManager.default
+        var dir = autosaveRoot.appendingPathComponent(baseName, isDirectory: true)
+        var suffix = 2
+        while fm.fileExists(atPath: dir.path) {
+            dir = autosaveRoot.appendingPathComponent("\(baseName)-\(suffix)", isDirectory: true)
+            suffix += 1
+        }
+        markSplatChanged()
+        isAutosaving = true
+        let revision = splatRevision
+        let eng = engine
+        workerQueue.async { [weak self] in
+            var saved: IGSExportResult?
+            var errMsg: String?
+            var prunedCount = 0
+            do {
+                saved = try eng.exportPLYCheckpoint(toDir: dir.path)
+                prunedCount = Self.pruneOldAutosaves(in: autosaveRoot, keeping: Self.maxAutosavesToKeep, preserving: dir)
+            } catch {
+                errMsg = error.localizedDescription
+            }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isAutosaving = false
+                if let saved {
+                    if revision == self.splatRevision {
+                        self.hasUnsavedSplat = false
+                        self.autosavedURL = dir
+                    }
+                    self.log(.success, "Autosaved finished splat (\(formatBytes(saved.fileSizeBytes))) to \(dir.path)")
+                    if prunedCount > 0 {
+                        self.log(.info, "Pruned \(prunedCount) older autosave\(prunedCount == 1 ? "" : "s") in \(autosaveRoot.path)")
+                    }
+                } else {
+                    let msg = "This splat couldn’t be autosaved: \(errMsg ?? "unknown error"). Export it to another folder before closing it."
+                    self.lastError = msg
+                    self.log(.error, msg)
+                }
+                let waiters = self.autosaveWaiters
+                self.autosaveWaiters = []
+                waiters.forEach { $0() }
+                if !self.quitConfirmed, let pending = self.pendingDiscardAction {
+                    self.pendingDiscardAction = nil
+                    self.requestDiscard(pending)
+                }
+            }
+        }
+    }
+
+    nonisolated static func pruneOldAutosaves(in autosaveRoot: URL, keeping keepCount: Int, preserving currentDir: URL) -> Int {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: autosaveRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        let regex = try? NSRegularExpression(pattern: #"^(\d{4}-\d{2}-\d{2} \d{2}\.\d{2}\.\d{2})(?:-(\d+))?$"#)
+        guard let regex else { return 0 }
+        var matched: [(url: URL, base: String, suffix: Int)] = []
+        for entry in entries {
+            let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard isDir else { continue }
+            let name = entry.lastPathComponent
+            let range = NSRange(name.startIndex..<name.endIndex, in: name)
+            guard let m = regex.firstMatch(in: name, options: [], range: range),
+                  let baseRange = Range(m.range(at: 1), in: name) else { continue }
+            let base = String(name[baseRange])
+            let suffix: Int
+            if m.range(at: 2).location != NSNotFound,
+               let sRange = Range(m.range(at: 2), in: name),
+               let parsed = Int(name[sRange]) {
+                suffix = parsed
+            } else {
+                suffix = 1
+            }
+            matched.append((entry, base, suffix))
+        }
+        matched.sort { a, b in
+            if a.base != b.base { return a.base > b.base }
+            return a.suffix > b.suffix
+        }
+        let preservePath = currentDir.standardizedFileURL.resolvingSymlinksInPath().path
+        let keep = max(1, keepCount)
+        var removed = 0
+        for (idx, item) in matched.enumerated() where idx >= keep {
+            let itemPath = item.url.standardizedFileURL.resolvingSymlinksInPath().path
+            if itemPath == preservePath { continue }
+            if (try? fm.removeItem(at: item.url)) != nil {
+                removed += 1
+            }
+        }
+        return removed
+    }
+
     func cancelWork() {
         if isPreprocessing {
             cancelPreprocess()
@@ -370,12 +599,7 @@ final class StudioViewModel: ObservableObject {
         isEvaluating = false
         showLiveExportSheet = false
         trainingEpoch &+= 1
-        let cancelEpoch = bumpSessionEpoch()
-        let eng = engine
-        workerQueue.async { [weak self] in
-            guard let self, cancelEpoch == self.currentLatestSessionEpoch() else { return }
-            eng.closeScene()
-        }
+        closeSceneOnWorker()
         trainPhotoPaths = []
         photoDiagnostics = []
         showNeedsAttentionOnly = false
@@ -389,8 +613,23 @@ final class StudioViewModel: ObservableObject {
         hasFinishedTraining = false
         snapshot = IGSTrainingSnapshot()
         stage = .configure
-        statusMessage = "Ready"
+        statusMessage = isPreprocessing ? "Stopping…" : "Ready"
+        exportStatusText = ""
+        exportHadFailures = false
+        artifacts = []
+        autosavedURL = nil
         bumpViewport()
+    }
+
+    /// Closing waits for the engine, which can be busy for seconds finishing an export, so keep it off the main thread.
+    private func closeSceneOnWorker() {
+        let closeEpoch = bumpSessionEpoch()
+        let eng = engine
+        workerQueue.async { [weak self] in
+            guard let self, closeEpoch == self.currentLatestSessionEpoch() else { return }
+            eng.closeScene()
+            Task { @MainActor [weak self] in self?.bumpViewport() }
+        }
     }
 
     func changeSettings() {
@@ -509,6 +748,11 @@ final class StudioViewModel: ObservableObject {
 
     func ingestMultiple(urls: [URL]) {
         guard !urls.isEmpty else { return }
+        requestDiscard(.open(urls))
+    }
+
+    private func openInputs(urls: [URL]) {
+        guard !urls.isEmpty else { return }
         if urls.count == 1 {
             ingest(url: urls[0])
             return
@@ -606,6 +850,10 @@ final class StudioViewModel: ObservableObject {
         inputEpoch &+= 1
         lastError = nil
         selectedURL = url
+        autosavedURL = nil
+        exportStatusText = ""
+        exportHadFailures = false
+        artifacts = []
         let pr = IGSStudioEngine.probeInput(atPath: url.path)
         probe = pr
         params.outputDir = pr.recommendedOutputDir
@@ -656,8 +904,7 @@ final class StudioViewModel: ObservableObject {
             if hasScene {
                 isRunningTraining = false
                 trainingEpoch &+= 1
-                bumpSessionEpoch()
-                engine.closeScene()
+                closeSceneOnWorker()
                 snapshot = IGSTrainingSnapshot()
             }
             splitGT = false
@@ -1009,6 +1256,7 @@ final class StudioViewModel: ObservableObject {
         if hasCoreML {
             let token = NativePipelineCancelToken()
             nativeCancelToken = token
+            preprocessCancelled = false
             lastError = nil
             isPreprocessing = true
             statusMessage = "Running CoreML DA3 depth estimation…"
@@ -1027,8 +1275,7 @@ final class StudioViewModel: ObservableObject {
                     )
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        self.isPreprocessing = false
-                        self.nativeCancelToken = nil
+                        self.finishNativePreparation(token)
                         if let u = depURL {
                             self.preprocessedDepthsDir = u.path
                             self.params.depthsDir = u.path
@@ -1041,11 +1288,12 @@ final class StudioViewModel: ObservableObject {
                 } catch {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        self.isPreprocessing = false
-                        self.nativeCancelToken = nil
-                        self.lastError = error.localizedDescription
-                        self.statusMessage = "CoreML DA3 failed"
-                        self.log(.error, error.localizedDescription)
+                        self.finishNativePreparation(token)
+                        self.lastError = token.isCancelled ? nil : error.localizedDescription
+                        self.statusMessage = token.isCancelled ? "CoreML DA3 cancelled" : "CoreML DA3 failed"
+                        if !token.isCancelled {
+                            self.log(.error, error.localizedDescription)
+                        }
                     }
                 }
             }
@@ -1060,6 +1308,7 @@ final class StudioViewModel: ObservableObject {
             )
             return
         }
+        preprocessCancelled = false
         isPreprocessing = true
         statusMessage = "Generating Depth Anything V3 disparity maps..."
         log(.info, "Starting DA3 mono depth on \(src.lastPathComponent)...")
@@ -1106,9 +1355,17 @@ final class StudioViewModel: ObservableObject {
                 let rc = proc.terminationStatus
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.isPreprocessing = false
-                    self.preprocessTask = nil
-                    if rc == 0 && !discoveredDir.isEmpty {
+                    let wasCancelled = self.preprocessCancelled
+                    if self.preprocessTask === proc {
+                        self.isPreprocessing = false
+                        self.preprocessTask = nil
+                        self.preprocessCancelled = false
+                        if self.statusMessage == "Stopping…" { self.statusMessage = "Ready" }
+                    }
+                    if wasCancelled {
+                        self.lastError = nil
+                        self.statusMessage = "DA3 cancelled"
+                    } else if rc == 0 && !discoveredDir.isEmpty {
                         self.preprocessedDepthsDir = discoveredDir
                         self.params.depthsDir = discoveredDir
                         self.params.useDepthSupervision = true
@@ -1124,10 +1381,21 @@ final class StudioViewModel: ObservableObject {
             } catch {
                 pipe.fileHandleForReading.readabilityHandler = nil
                 Task { @MainActor [weak self] in
-                    self?.isPreprocessing = false
-                    self?.preprocessTask = nil
-                    self?.lastError = error.localizedDescription
-                    self?.log(.error, error.localizedDescription)
+                    guard let self else { return }
+                    let wasCancelled = self.preprocessCancelled
+                    if self.preprocessTask === proc {
+                        self.isPreprocessing = false
+                        self.preprocessTask = nil
+                        self.preprocessCancelled = false
+                        if self.statusMessage == "Stopping…" { self.statusMessage = "Ready" }
+                    }
+                    if wasCancelled {
+                        self.lastError = nil
+                        self.statusMessage = "DA3 cancelled"
+                    } else {
+                        self.lastError = error.localizedDescription
+                        self.log(.error, error.localizedDescription)
+                    }
                 }
             }
         }
@@ -1148,6 +1416,7 @@ final class StudioViewModel: ObservableObject {
         let jobEpoch = inputEpoch
         let token = NativePipelineCancelToken()
         nativeCancelToken = token
+        preprocessCancelled = false
         lastError = nil
         isPreprocessing = true
         isMaskingPreview = !thenStartTraining
@@ -1291,10 +1560,13 @@ final class StudioViewModel: ObservableObject {
                 }
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.isPreprocessing = false
-                    self.isMaskingPreview = false
-                    self.preprocessingProgress = nil
-                    self.nativeCancelToken = nil
+                    if self.nativeCancelToken === token {
+                        self.isPreprocessing = false
+                        self.isMaskingPreview = false
+                        self.preprocessingProgress = nil
+                        self.nativeCancelToken = nil
+                        if self.statusMessage == "Stopping…" { self.statusMessage = "Ready" }
+                    }
                     guard jobEpoch == self.inputEpoch else {
                         self.log(.warning, "Discarded stale mask result for previous input")
                         return
@@ -1324,10 +1596,13 @@ final class StudioViewModel: ObservableObject {
             } catch {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.isPreprocessing = false
-                    self.isMaskingPreview = false
-                    self.preprocessingProgress = nil
-                    self.nativeCancelToken = nil
+                    if self.nativeCancelToken === token {
+                        self.isPreprocessing = false
+                        self.isMaskingPreview = false
+                        self.preprocessingProgress = nil
+                        self.nativeCancelToken = nil
+                        if self.statusMessage == "Stopping…" { self.statusMessage = "Ready" }
+                    }
                     guard jobEpoch == self.inputEpoch else { return }
                     if thenStartTraining {
                         self.stage = .configure
@@ -1401,7 +1676,10 @@ final class StudioViewModel: ObservableObject {
                         invertMasks: invMasks,
                         cancelToken: token,
                         onStatus: { [weak self] msg in
-                            Task { @MainActor [weak self] in self?.statusMessage = msg }
+                            Task { @MainActor [weak self] in
+                                guard let self, prepEpoch == self.trainingSessionEpoch else { return }
+                                self.statusMessage = msg
+                            }
                         },
                         onLog: { [weak self] line in
                             Task { @MainActor [weak self] in self?.log(.info, line) }
@@ -1444,9 +1722,8 @@ final class StudioViewModel: ObservableObject {
                     )
                     Task { @MainActor [weak self] in
                         guard let self else { return }
+                        self.finishNativePreparation(token)
                         guard prepEpoch == self.trainingSessionEpoch else { return }
-                        self.isPreprocessing = false
-                        if self.nativeCancelToken === token { self.nativeCancelToken = nil }
                         if token.isCancelled {
                             self.stage = .configure
                             self.statusMessage = "Pose estimation cancelled"
@@ -1500,9 +1777,8 @@ final class StudioViewModel: ObservableObject {
                 } catch {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
+                        self.finishNativePreparation(token)
                         guard prepEpoch == self.trainingSessionEpoch else { return }
-                        self.isPreprocessing = false
-                        if self.nativeCancelToken === token { self.nativeCancelToken = nil }
                         self.lastError = token.isCancelled ? nil : error.localizedDescription
                         self.stage = .configure
                         self.statusMessage = token.isCancelled ? "Pose estimation cancelled" : "Pose estimation failed"
@@ -1529,6 +1805,8 @@ final class StudioViewModel: ObservableObject {
             return
         }
         lastError = nil
+        preprocessCancelled = false
+        let prepEpoch = bumpSessionEpoch()
         isPreprocessing = true
         stage = .train
         statusMessage = preprocess.turntableMode
@@ -1603,7 +1881,10 @@ final class StudioViewModel: ObservableObject {
                         }
                         if !stg.isEmpty && !tot.isEmpty {
                             let label = "Metal SfM \(stg) \(comp)/\(tot)…"
-                            Task { @MainActor [weak self] in self?.statusMessage = label }
+                            Task { @MainActor [weak self] in
+                                guard let self, prepEpoch == self.trainingSessionEpoch else { return }
+                                self.statusMessage = label
+                            }
                         }
                     }
                     Task { @MainActor [weak self] in self?.log(.info, s) }
@@ -1616,9 +1897,19 @@ final class StudioViewModel: ObservableObject {
                 let rc = proc.terminationStatus
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.isPreprocessing = false
-                    self.preprocessTask = nil
-                    if rc == 0 {
+                    let wasCancelled = self.preprocessCancelled
+                    if self.preprocessTask === proc {
+                        self.isPreprocessing = false
+                        self.preprocessTask = nil
+                        self.preprocessCancelled = false
+                        if self.statusMessage == "Stopping…" { self.statusMessage = "Ready" }
+                    }
+                    guard prepEpoch == self.trainingSessionEpoch else { return }
+                    if wasCancelled {
+                        self.stage = .configure
+                        self.statusMessage = "Pose estimation cancelled"
+                        self.lastError = nil
+                    } else if rc == 0 {
                         let jsonURL = preparedJsonPath.isEmpty
                             ? URL(fileURLWithPath: outDir).appendingPathComponent("_prepared_dataset.json")
                             : URL(fileURLWithPath: preparedJsonPath)
@@ -1676,14 +1967,35 @@ final class StudioViewModel: ObservableObject {
             } catch {
                 pipe.fileHandleForReading.readabilityHandler = nil
                 Task { @MainActor [weak self] in
-                    self?.isPreprocessing = false
-                    self?.preprocessTask = nil
-                    self?.stage = .configure
-                    self?.lastError = error.localizedDescription
-                    self?.log(.error, error.localizedDescription)
+                    guard let self else { return }
+                    let wasCancelled = self.preprocessCancelled
+                    if self.preprocessTask === proc {
+                        self.isPreprocessing = false
+                        self.preprocessTask = nil
+                        self.preprocessCancelled = false
+                        if self.statusMessage == "Stopping…" { self.statusMessage = "Ready" }
+                    }
+                    guard prepEpoch == self.trainingSessionEpoch else { return }
+                    self.stage = .configure
+                    if wasCancelled {
+                        self.lastError = nil
+                        self.statusMessage = "Pose estimation cancelled"
+                    } else {
+                        self.lastError = error.localizedDescription
+                        self.log(.error, error.localizedDescription)
+                    }
                 }
             }
         }
+    }
+
+    /// Cancelling moves on to a new session before the pipeline has wound down, so the job that owns
+    /// `token` has to clear the working state even when its result is stale.
+    private func finishNativePreparation(_ token: NativePipelineCancelToken) {
+        guard nativeCancelToken === token else { return }
+        nativeCancelToken = nil
+        isPreprocessing = false
+        if statusMessage == "Stopping…" { statusMessage = "Ready" }
     }
 
     func cancelPreprocess() {
@@ -1694,6 +2006,7 @@ final class StudioViewModel: ObservableObject {
             return
         }
         guard let proc = preprocessTask else { return }
+        preprocessCancelled = true
         statusMessage = "Stopping pipeline subprocesses..."
         log(.warning, "Cancelling pipeline process group (PID \(proc.processIdentifier))...")
         let pid = proc.processIdentifier
@@ -1756,6 +2069,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     private func startLiveTraining(at src: URL) {
+        discardPrompt = nil
         lastError = nil
         isLoadingScene = true
         isRunningTraining = false
@@ -1774,6 +2088,8 @@ final class StudioViewModel: ObservableObject {
         let cfg = IGSTrainConfig()
         cfg.sourcePath = src.path
         cfg.outputDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
+        trainingOutputDir = cfg.outputDir
+        autosavedURL = nil
         cfg.iterations = UInt32(max(100, params.iterations))
         cfg.resolution = Int32(params.resolution)
         cfg.maxSHDegree = UInt32(min(3, max(0, params.maxSHDegree)))
@@ -1985,6 +2301,9 @@ final class StudioViewModel: ObservableObject {
                     self.statusMessage = String(format: "Finished %u iters in %.2fs (%.1f it/s)",
                                                 snap.iteration, snap.elapsedSec, snap.itersPerSec)
                     self.log(.success, self.statusMessage)
+                    // Any open "Stop training?" question no longer applies.
+                    self.discardPrompt = nil
+                    self.autosaveFinishedSplat()
                 } else if self.isRunningTraining && !self.isLoadingScene && !self.isEvaluating && !self.isProcessingEdit {
                     self.scheduleTrainingBatch()
                 }
@@ -2038,6 +2357,7 @@ final class StudioViewModel: ObservableObject {
             stage = .edit
             return
         }
+        let wasFinished = snapshot.isFinished
         isRunningTraining = false
         trainingEpoch &+= 1
         bumpSessionEpoch()
@@ -2058,6 +2378,7 @@ final class StudioViewModel: ObservableObject {
                 guard let self else { return }
                 self.isProcessingEdit = false
                 if errMsg == nil {
+                    if !wasFinished { self.markSplatChanged() }
                     self.snapshot = snap
                     self.compactFP16 = snap.compactFP16
                     self.splitGT = false
@@ -2154,6 +2475,7 @@ final class StudioViewModel: ObservableObject {
                 guard let self else { return }
                 self.isProcessingEdit = false
                 if errMsg == nil {
+                    self.markSplatChanged()
                     self.snapshot = snap
                     self.applyBounds(b)
                     self.statusMessage = "Decimated to \(formatCount(Int(snap.aliveCount))) splats"
@@ -2180,6 +2502,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     private func refreshAfterEdit(_ msg: String) {
+        markSplatChanged()
         snapshot = engine.currentSnapshot()
         applyBounds(engine.sceneBounds())
         statusMessage = "\(msg) · \(formatCount(Int(snapshot.aliveCount))) alive"
@@ -2229,9 +2552,13 @@ final class StudioViewModel: ObservableObject {
         let base = sel.baseName.isEmpty ? "scene" : sel.baseName
 
         isExporting = true
+        exportHadFailures = false
         lastError = nil
         exportStatusText = "Preparing export jobs..."
         let eng = engine
+        let revision = splatRevision
+        let cancelToken = NativePipelineCancelToken()
+        exportCancelToken = cancelToken
 
         workerQueue.async { [weak self] in
             var jobs: [(String, () throws -> IGSExportResult)] = []
@@ -2293,15 +2620,24 @@ final class StudioViewModel: ObservableObject {
                 }))
             }
 
-            var completed = 0
+            // Formats that keep the whole splat; meshes, videos and decimated copies don't count as saved.
+            let fullSplatLabels: Set<String> = dec == 0
+                ? ["SOG v3", "SPZ v2", "SPLAT", "PLY Checkpoint"]
+                : ["PLY Checkpoint"]
+            var attempted = 0
+            var savedFullSplat = false
+            var failures: [(label: String, reason: String)] = []
             for (label, work) in jobs {
-                let jobNum = completed + 1
+                if cancelToken.isCancelled { break }
+                let jobNum = attempted + 1
                 let totalJobs = jobs.count
                 Task { @MainActor [weak self] in
-                    self?.exportStatusText = "Exporting \(label) (\(jobNum)/\(totalJobs))..."
+                    guard let self, !cancelToken.isCancelled, self.exportCancelToken === cancelToken else { return }
+                    self.exportStatusText = "Exporting \(label) (\(jobNum)/\(totalJobs))..."
                 }
                 do {
                     let r = try work()
+                    if fullSplatLabels.contains(label) { savedFullSplat = true }
                     let art = ExportArtifact(
                         format: label,
                         url: URL(fileURLWithPath: r.outputPath),
@@ -2311,26 +2647,48 @@ final class StudioViewModel: ObservableObject {
                         timestamp: Date()
                     )
                     Task { @MainActor [weak self] in
-                        self?.artifacts.insert(art, at: 0)
-                        self?.log(.success, String(format: "Exported %@: %@ (%.2fs) — %@",
-                                                   label, formatBytes(r.fileSizeBytes), r.elapsedSec, r.summary))
+                        guard let self, !cancelToken.isCancelled, self.exportCancelToken === cancelToken else { return }
+                        self.artifacts.insert(art, at: 0)
+                        self.log(.success, String(format: "Exported %@: %@ (%.2fs) — %@",
+                                                  label, formatBytes(r.fileSizeBytes), r.elapsedSec, r.summary))
                     }
                 } catch {
+                    let reason = error.localizedDescription
+                    failures.append((label, reason))
                     Task { @MainActor [weak self] in
-                        self?.lastError = "\(label): \(error.localizedDescription)"
-                        self?.log(.error, "\(label) failed: \(error.localizedDescription)")
+                        self?.log(.error, "\(label) failed: \(reason)")
                     }
                 }
-                completed += 1
+                attempted += 1
             }
 
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.exportCancelToken === cancelToken else { return }
                 self.isExporting = false
-                self.exportStatusText = jobs.isEmpty ? "No formats selected" : "Completed \(completed) export job\(completed == 1 ? "" : "s")"
+                self.exportCancelToken = nil
+                // Stopped because the scene was closed or replaced; its results no longer apply here.
+                if cancelToken.isCancelled {
+                    self.exportStatusText = ""
+                    self.artifacts = []
+                    return
+                }
+                self.exportHadFailures = !failures.isEmpty
+                self.exportStatusText = Self.exportSummary(attempted: attempted, failed: failures.map(\.label))
                 self.statusMessage = self.exportStatusText
+                if !failures.isEmpty {
+                    self.lastError = failures.map { "\($0.label): \($0.reason)" }.joined(separator: "\n\n")
+                }
+                if savedFullSplat && revision == self.splatRevision { self.hasUnsavedSplat = false }
+                if failures.isEmpty && self.discardRisk == nil { self.discardPrompt = nil }
             }
         }
+    }
+
+    static func exportSummary(attempted: Int, failed: [String]) -> String {
+        if attempted == 0 { return "No formats selected" }
+        if failed.isEmpty { return "Completed \(attempted) export job\(attempted == 1 ? "" : "s")" }
+        if failed.count == attempted { return attempted == 1 ? "Export failed" : "All \(attempted) exports failed" }
+        return "Exported \(attempted - failed.count) of \(attempted). Failed: \(failed.joined(separator: ", "))"
     }
 
     func revealInFinder(_ url: URL) {
@@ -2400,7 +2758,14 @@ final class StudioViewModel: ObservableObject {
         exportUSDZ: Bool,
         exportMP4: Bool
     ) {
-        guard !isRunningBatch, !batchItems.isEmpty else { return }
+        // Finished captures stay finished; failed and cancelled ones are tried again.
+        let runnable = batchItems.indices.filter { batchItems[$0].status != .done }
+        guard !isRunningBatch, !runnable.isEmpty else { return }
+        for idx in runnable {
+            batchItems[idx].status = .pending
+            batchItems[idx].detail = "Queued"
+            batchItems[idx].elapsedSec = 0
+        }
         let token = NativePipelineCancelToken()
         batchCancelToken = token
         isRunningBatch = true
@@ -2408,7 +2773,7 @@ final class StudioViewModel: ObservableObject {
         let basePreprocess = preprocess
 
         workerQueue.async { [weak self] in
-            for idx in itemsSnapshot.indices {
+            for idx in runnable {
                 if token.isCancelled {
                     Task { @MainActor [weak self] in
                         guard let self, idx < self.batchItems.count else { return }

@@ -291,7 +291,7 @@ struct PhotoCard: View {
                 }
                 .labelStyle(.iconOnly)
                 .buttonStyle(PlinthIconButtonStyle(size: 22))
-                .keyboardShortcut(vm.isWorkingPhase ? nil : .cancelAction)
+                .keyboardShortcut(.cancelAction)
                 .help("Close")
             }
 
@@ -587,14 +587,16 @@ struct FastThumbnailTile: View {
         let url = URL(fileURLWithPath: imagePath)
         let stem = url.deletingPathExtension().lastPathComponent
         let name = url.lastPathComponent
+        let folders = url.deletingLastPathComponent().pathComponents.filter { $0 != "/" }
         let fm = FileManager.default
-        let cands = [
-            "\(masksDir)/\(stem).png",
-            "\(masksDir)/\(name).png",
-            "\(masksDir)/\(stem).jpg",
-            "\(masksDir)/\(name)",
-        ]
-        return cands.first(where: { fm.isReadableFile(atPath: $0) })
+        // Masks mirror the photo's path inside the dataset (images/IMG_0001.png), so try the most
+        // specific subfolder first and the flat layout last.
+        for depth in stride(from: min(4, folders.count), through: 0, by: -1) {
+            let dir = ([masksDir] + folders.suffix(depth)).joined(separator: "/")
+            let cands = ["\(dir)/\(stem).png", "\(dir)/\(name).png", "\(dir)/\(stem).jpg", "\(dir)/\(name)"]
+            if let hit = cands.first(where: { fm.isReadableFile(atPath: $0) }) { return hit }
+        }
+        return nil
     }
 
     private static func compositeCutout(image: CGImage, mask: CGImage) -> CGImage? {

@@ -1,9 +1,11 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 final class StudioAppDelegate: NSObject, NSApplicationDelegate {
     var onOpenURLs: (([URL]) -> Void)?
     var pendingURLs: [URL] = []
+    weak var viewModel: StudioViewModel?
 
     func application(_ application: NSApplication, open urls: [URL]) {
         if let handler = onOpenURLs {
@@ -15,6 +17,40 @@ final class StudioAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let vm = viewModel else { return .terminateNow }
+        guard askBeforeQuitting(vm) else { return .terminateCancel }
+        guard vm.isAutosaving else { return .terminateNow }
+        vm.afterAutosave { [weak self] in
+            // Asks again if the autosave failed, even when quitConfirmed was set earlier for a running batch queue.
+            let quit = vm.hasUnsavedSplat
+                ? (self?.askBeforeQuitting(vm, ignorePreviousConfirmation: true) ?? true)
+                : (self?.askBeforeQuitting(vm) ?? true)
+            if !quit {
+                vm.quitConfirmed = false
+            }
+            sender.reply(toApplicationShouldTerminate: quit)
+            if !quit {
+                // The window may already be closed; bring it back so the splat can be exported.
+                sender.windows.first { $0.identifier?.rawValue.hasPrefix("main") == true }?.makeKeyAndOrderFront(nil)
+            }
+        }
+        return .terminateLater
+    }
+
+    private func askBeforeQuitting(_ vm: StudioViewModel, ignorePreviousConfirmation: Bool = false) -> Bool {
+        guard (ignorePreviousConfirmation || !vm.quitConfirmed), let risk = vm.quitRisk else { return true }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = risk.title
+        alert.informativeText = risk.message
+        alert.addButton(withTitle: risk.keepLabel)
+        alert.addButton(withTitle: "Quit Anyway").hasDestructiveAction = true
+        guard alert.runModal() == .alertSecondButtonReturn else { return false }
+        vm.confirmQuit()
+        return true
     }
 }
 
@@ -28,6 +64,7 @@ struct InstantGSStudioApp: App {
             ContentView(vm: vm)
                 .tint(PlinthDesign.purple)
                 .onAppear {
+                    appDelegate.viewModel = vm
                     appDelegate.onOpenURLs = { urls in
                         Task { @MainActor in vm.ingestMultiple(urls: urls) }
                     }
@@ -85,7 +122,7 @@ struct InstantGSStudioApp: App {
                 Divider()
 
                 Button("Start Over") {
-                    vm.startOver()
+                    vm.requestDiscard(.startOver)
                 }
                 .disabled(vm.probe == nil && !vm.hasScene)
             }
@@ -139,7 +176,7 @@ struct InstantGSStudioApp: App {
 
             CommandMenu("Pipeline") {
                 Button("Make Splat") {
-                    vm.startTraining()
+                    vm.requestDiscard(.retrain)
                 }
                 .keyboardShortcut("r", modifiers: .command)
                 .disabled(vm.selectedURL == nil || vm.probe?.isTrainedScene == true || vm.isWorkingPhase)

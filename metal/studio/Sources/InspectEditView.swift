@@ -111,6 +111,11 @@ struct ReadySidebarView: View {
         }
         .font(.callout)
 
+        if let saved = vm.autosavedURL {
+            Button("Show Autosaved Splat in Finder") { vm.revealInFinder(saved) }
+                .buttonStyle(PlinthTextButtonStyle())
+        }
+
         Spacer()
 
         gossamerNote("Click a photo to look through it. Drag to orbit, pinch to zoom, scroll to pan.")
@@ -140,7 +145,7 @@ struct ReadySidebarView: View {
 
             if !isOpenedScene {
                 Button {
-                    vm.changeSettings()
+                    vm.requestDiscard(.changeSettings)
                 } label: {
                     Text("Change Settings and Redo")
                         .frame(maxWidth: .infinity)
@@ -149,7 +154,7 @@ struct ReadySidebarView: View {
             }
 
             Button {
-                vm.startOver()
+                vm.requestDiscard(.startOver)
             } label: {
                 Text("New Splat")
                     .frame(maxWidth: .infinity)
@@ -303,7 +308,10 @@ struct InspectEditInspectorView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Decimate")
                             .font(.headline)
-                        let maxT = max(1000, Int(vm.snapshot.aliveCount))
+                        // Slider traps on an empty range, so keep it valid (and disabled) at 1,000 splats or
+                        // fewer, including the moment a scene closes while this tab is still on screen.
+                        let alive = Int(vm.snapshot.aliveCount)
+                        let maxT = max(1001, alive)
                         HStack {
                             Text("Target splats")
                                 .font(.caption)
@@ -313,12 +321,13 @@ struct InspectEditInspectorView: View {
                         }
                         Slider(
                             value: Binding(
-                                get: { Double(min(vm.decimateEditTarget, maxT)) },
+                                get: { Double(min(max(1000, vm.decimateEditTarget), maxT)) },
                                 set: { vm.decimateEditTarget = Int($0) }
                             ),
                             in: 1000...Double(maxT),
-                            step: max(500, Double(maxT) / 100.0)
+                            step: min(max(500, Double(maxT) / 100.0), Double(maxT - 1000))
                         )
+                        .disabled(alive <= 1000)
                         Button("Decimate Scene (GPU)") { vm.decimateInPlace() }
                             .frame(maxWidth: .infinity)
                             .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
