@@ -2404,7 +2404,6 @@ final class StudioViewModel: ObservableObject {
                         if prep.recommendOptPoses { self.params.optPoses = true }
                         if prep.hasGravity { self.params.gravityReg = max(self.params.gravityReg, 0.02) }
                         if prep.captureKind.contains("Turntable") { self.params.visualHullCull = true }
-                        if prep.captureKind.contains("Refined") { self.preprocess.refineQuickScanPoses = false }
                         self.refreshDiagnostics(
                             forDatasetDir: prep.datasetDir,
                             sharpnessByName: prep.sharpnessByName.isEmpty ? nil : prep.sharpnessByName,
@@ -2605,9 +2604,6 @@ final class StudioViewModel: ObservableObject {
                             self.params.gravityReg = max(self.params.gravityReg, 0.02)
                         }
                         let kindStr = (obj["capture_kind"] as? String) ?? newProbe.kind
-                        if kindStr.contains("Refined") {
-                            self.preprocess.refineQuickScanPoses = false
-                        }
                         let reg = (obj["registered_views"] as? Int) ?? newProbe.viewCount
                         self.log(.success, "Pose estimation complete (\(kindStr), \(reg) views) -> handing off to Live Metal 4.1 training")
                         self.startLiveTraining(at: dsURL)
