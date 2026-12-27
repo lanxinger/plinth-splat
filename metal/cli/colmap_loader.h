@@ -11,11 +11,15 @@
 
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
+#include "metal/training/ppisp_state.h"
 
 namespace igs_metal {
 
 struct ColmapView {
     int id = 0;
+    int camera_id = 0;                  // Lens group ID (COLMAP camera_id or rig lens_id)
+    int source_frame_id = -1;           // Parent rig frame index (-1 = standalone photo)
+    PpispViewPart ppisp_part{};         // Optional fisheye sub-view mapping for whole-lens PPISP vignetting
     std::string name;
     std::string stem;                   // filename without extension (cameras.json img_name)
     std::string image_path;
@@ -202,7 +206,7 @@ struct ExifExposureResult {
     float min_gain = 1.0f;
     float max_gain = 1.0f;
 };
-ExifExposureResult apply_exif_exposure_normalization(ColmapScene& scene);
+ExifExposureResult apply_exif_exposure_normalization(ColmapScene& scene, bool mutate_pixels = true);
 
 // Writes InstantGS-compatible config.json, cameras.json, and optional input.ply.
 void save_instantgs_metadata(

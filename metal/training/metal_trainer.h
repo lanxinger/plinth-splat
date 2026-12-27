@@ -10,6 +10,7 @@
 #include "metal/cli/colmap_loader.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
+#include "metal/training/ppisp_state.h"
 
 namespace igs_metal {
 
@@ -51,6 +52,7 @@ struct AdamConfig {
     float appearance_reg = 1.0e-2f;
     float bilagrid_lr = 2.0e-3f;
     float bilagrid_tv = 1.0e-3f;
+    float ppisp_lr = 1.0e-2f;
 };
 
 struct BatchOptions {
@@ -167,6 +169,29 @@ public:
         float tv_weight,
         MetalBuffer& dL_draw_out,
         MetalBuffer& grid_grad_out);
+
+    // Wave 26: Physically-based per-photo/per-lens camera ISP (NVIDIA PPISP, Apache 2.0).
+    void init_ppisp(
+        const std::vector<uint32_t>& view_to_photo,
+        const std::vector<uint32_t>& view_to_lens,
+        const std::vector<std::array<float, 3>>& init_photo_gains = {},
+        const std::vector<PpispViewPart>& view_parts = {});
+    bool ppisp_enabled() const { return ppisp_.enabled(); }
+    const PpispState& ppisp_state() const { return ppisp_; }
+    PpispState& mutable_ppisp_state() { return ppisp_; }
+    void apply_ppisp_forward(
+        const MetalBuffer& pred_raw_chw,
+        uint32_t view_idx,
+        uint32_t width, uint32_t height,
+        MetalBuffer& pred_out);
+    void apply_ppisp_backward(
+        const MetalBuffer& pred_raw_chw,
+        const MetalBuffer& dL_dout_chw,
+        uint32_t view_idx,
+        uint32_t width, uint32_t height,
+        MetalBuffer& dL_draw_out,
+        MetalBuffer& sums_out,
+        uint32_t& out_num_groups);
 
     // Wave 8: Depth-normal consistency loss.
     void encode_normal_consistency_loss(
@@ -365,7 +390,10 @@ private:
         float compact_box_mult = 0.25f;
         bool use_app = false;
         bool use_bilagrid = false;
+        bool use_ppisp = false;
         bool use_depth = false;
+        uint32_t ppisp_groups = 0u;
+        float ppisp_lr = 0.01f;
         bool use_normal = false;
         bool use_distort = false;
         bool update_ema = false;
@@ -386,6 +414,11 @@ private:
                                   MetalBuffer& dL_draw);
     void encode_bilagrid_adam(void* encoder, uint32_t view_idx, const AdamConfig& cfg,
                               const MetalBuffer* indirect_state = nullptr, bool barrier_before = true);
+    void encode_ppisp_forward(void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
+                              const MetalBuffer& pred_raw, MetalBuffer& pred_out);
+    void encode_ppisp_backward(void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
+                               const MetalBuffer& pred_raw, const MetalBuffer& dL_dout,
+                               MetalBuffer& dL_draw, MetalBuffer& sums_buf, uint32_t& out_groups);
 
     void encode_appearance_forward(void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
                                    const MetalBuffer& pred_raw, MetalBuffer& pred_app);
@@ -451,6 +484,9 @@ private:
     MetalBuffer bilagrid_v_;
     MetalBuffer bilagrid_grad_;
     mutable std::vector<uint32_t> bilagrid_steps_;
+    mutable PpispState ppisp_;
+    mutable MetalBuffer ppisp_grad_sums_;
+    mutable MetalBuffer ppisp_grad_sums_async_;
     MetalBuffer pred_normal_;
     MetalBuffer dL_dnormal_;
     MetalBuffer grad_normal_proj_;
@@ -465,6 +501,9 @@ private:
     mutable bool pending_was_indirect_ = false;
     mutable uint32_t pending_app_view_ = 0xFFFFFFFFu;
     mutable uint32_t pending_bg_view_ = 0xFFFFFFFFu;
+    mutable uint32_t pending_ppisp_view_ = 0xFFFFFFFFu;
+    mutable uint32_t pending_ppisp_groups_ = 0u;
+    mutable float pending_ppisp_lr_ = 0.01f;
     mutable PendingIndirectStep pending_retry_{};
     mutable const MetalBuffer* active_indirect_state_ = nullptr;
     mutable std::vector<ViewImageCache::Handle> pending_handles_;

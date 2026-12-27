@@ -2,6 +2,7 @@
 #include <Accelerate/Accelerate.h>
 
 #include "metal/cli/sfm_refine.h"
+#include "metal/cli/wide_lens.h"
 
 #include <algorithm>
 #include <array>
@@ -1605,6 +1606,395 @@ void run_schur_ba(
     }
 }
 
+
+Mat3 mat3_transpose(const Mat3& m) {
+    return {m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8]};
+}
+
+double rot_angle_rad(const Mat3& a, const Mat3& b) {
+    const Mat3 d = mat3_mul(a, mat3_transpose(b));
+    const double tr = d[0] + d[4] + d[8];
+    return std::acos(std::clamp(0.5 * (tr - 1.0), -1.0, 1.0));
+}
+
+// Chordal L2 mean on SO(3) via 3x3 SVD (Accelerate dgesvd_).
+Mat3 chordal_so3_mean(const std::vector<Mat3>& rots) {
+    if (rots.empty()) return {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    if (rots.size() == 1u) return rots[0];
+    double S_col[9]{};  // column-major sum
+    for (const auto& R : rots) {
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                S_col[c * 3 + r] += R[r * 3 + c];
+    }
+    double s[3]{}, u[9]{}, vt[9]{}, work[64]{};
+    __LAPACK_int m = 3, n = 3, lda = 3, ldu = 3, ldvt = 3, lwork = 64, info = 0;
+    dgesvd_("A", "A", &m, &n, S_col, &lda, s, u, &ldu, vt, &ldvt, work, &lwork, &info);
+    if (info != 0) return rots[0];
+    Mat3 Um{}, VT{};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            Um[r * 3 + c] = u[c * 3 + r];
+            VT[r * 3 + c] = vt[c * 3 + r];
+        }
+    }
+    Mat3 Rm = mat3_mul(Um, VT);
+    const double det = Rm[0] * (Rm[4] * Rm[8] - Rm[5] * Rm[7])
+                     - Rm[1] * (Rm[3] * Rm[8] - Rm[5] * Rm[6])
+                     + Rm[2] * (Rm[3] * Rm[7] - Rm[4] * Rm[6]);
+    if (det < 0.0) {
+        Um[2] = -Um[2]; Um[5] = -Um[5]; Um[8] = -Um[8];
+        Rm = mat3_mul(Um, VT);
+    }
+    return Rm;
+}
+
+bool invert_sym3(const double A[9], double inv[9]) {
+    const double c00 = A[4] * A[8] - A[5] * A[7];
+    const double c01 = -(A[3] * A[8] - A[5] * A[6]);
+    const double c02 = A[3] * A[7] - A[4] * A[6];
+    const double det = A[0] * c00 + A[1] * c01 + A[2] * c02;
+    if (std::fabs(det) <= 1.0e-18 || !std::isfinite(det)) return false;
+    const double idet = 1.0 / det;
+    inv[0] = c00 * idet;
+    inv[1] = -(A[1] * A[8] - A[2] * A[7]) * idet;
+    inv[2] = (A[1] * A[5] - A[2] * A[4]) * idet;
+    inv[3] = c01 * idet;
+    inv[4] = (A[0] * A[8] - A[2] * A[6]) * idet;
+    inv[5] = -(A[0] * A[5] - A[2] * A[3]) * idet;
+    inv[6] = c02 * idet;
+    inv[7] = -(A[0] * A[7] - A[1] * A[6]) * idet;
+    inv[8] = (A[0] * A[4] - A[1] * A[3]) * idet;
+    return true;
+}
+
+bool project_cam_point_jac(const CameraRec& cam, const Vec3& pc, double& u, double& v, double J_proj[2][3]) {
+    if (!project_cam_point(cam, pc, u, v)) return false;
+    if (cam.model_id == 0 || cam.model_id == 1) {
+        const double fx = cam.params[0];
+        const double fy = (cam.model_id == 1) ? cam.params[1] : cam.params[0];
+        const double iz = 1.0 / pc[2];
+        const double iz2 = iz * iz;
+        J_proj[0][0] = fx * iz;  J_proj[0][1] = 0.0;      J_proj[0][2] = -fx * pc[0] * iz2;
+        J_proj[1][0] = 0.0;      J_proj[1][1] = fy * iz;  J_proj[1][2] = -fy * pc[1] * iz2;
+        return true;
+    }
+    const double eps = 1.0e-6 * std::max(1.0, pc[2]);
+    for (int k = 0; k < 3; ++k) {
+        Vec3 pp = pc, pm = pc;
+        pp[k] += eps;
+        pm[k] -= eps;
+        double up = 0.0, vp = 0.0, um = 0.0, vm = 0.0;
+        if (!project_cam_point(cam, pp, up, vp) || !project_cam_point(cam, pm, um, vm)) return false;
+        J_proj[0][k] = (up - um) / (2.0 * eps);
+        J_proj[1][k] = (vp - vm) / (2.0 * eps);
+    }
+    return true;
+}
+
+struct RigFaceLink {
+    int frame_idx = -1;
+    Mat3 R_face{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    RigViewEntry view_entry{};
+};
+
+struct RigFramePose {
+    int frame_idx = -1;
+    bool posed = false;
+    Mat3 R_f{1, 0, 0, 0, 1, 0, 0, 0, 1};  // parent world->frame rotation
+    Vec3 t_f{0, 0, 0};                    // parent world->frame translation = -R_f * C_f
+};
+
+// Coupled rigid-rig Schur-complement Huber-LM BA: 1 SE(3) pose per rig frame + 3D points (fixed intrinsics).
+void run_rig_schur_ba(
+    const std::vector<CameraRec>& cams,
+    std::vector<ImageRec>& imgs,
+    std::vector<Point3DRec>& pts,
+    std::vector<RigFramePose>& rig_poses,
+    const std::unordered_map<std::string, RigFaceLink>& name_to_rig,
+    const std::unordered_map<int, size_t>& frame_to_rig_idx,
+    const SfmRefineOptions& opts,
+    uint32_t max_iters) {
+    if (max_iters == 0u || rig_poses.empty() || pts.empty()) return;
+    std::unordered_map<uint32_t, size_t> img_map;
+    std::unordered_map<int32_t, size_t> cam_map;
+    std::unordered_map<uint64_t, size_t> pt_map;
+    img_map.reserve(imgs.size());
+    cam_map.reserve(cams.size());
+    pt_map.reserve(pts.size());
+    for (size_t i = 0; i < imgs.size(); ++i) img_map[static_cast<uint32_t>(imgs[i].image_id)] = i;
+    for (size_t i = 0; i < cams.size(); ++i) cam_map[cams[i].camera_id] = i;
+    for (size_t i = 0; i < pts.size(); ++i) pt_map[pts[i].point_id] = i;
+
+    const size_t F = rig_poses.size();
+    const size_t Np = pts.size();
+    const size_t nc = F * 6u;
+    std::vector<int> img_to_rig(imgs.size(), -1);
+    std::vector<Mat3> img_R_face(imgs.size(), {1, 0, 0, 0, 1, 0, 0, 0, 1});
+    for (size_t i = 0; i < imgs.size(); ++i) {
+        auto rit = name_to_rig.find(imgs[i].name);
+        if (rit == name_to_rig.end()) continue;
+        auto fit = frame_to_rig_idx.find(rit->second.frame_idx);
+        if (fit == frame_to_rig_idx.end()) continue;
+        img_to_rig[i] = static_cast<int>(fit->second);
+        img_R_face[i] = rit->second.R_face;
+    }
+
+    struct RigObs {
+        size_t f_idx;
+        size_t img_idx;
+        size_t cam_idx;
+        size_t pt_idx;
+        double ox, oy;
+    };
+    std::vector<RigObs> obs;
+    for (size_t pi = 0; pi < Np; ++pi) {
+        for (const auto& te : pts[pi].track) {
+            auto iit = img_map.find(te.image_id);
+            if (iit == img_map.end()) continue;
+            const size_t im_i = iit->second;
+            if (img_to_rig[im_i] < 0 || !rig_poses[img_to_rig[im_i]].posed) continue;
+            if (te.point2d_idx >= imgs[im_i].pts2d.size()) continue;
+            auto cit = cam_map.find(imgs[im_i].camera_id);
+            if (cit == cam_map.end()) continue;
+            obs.push_back({static_cast<size_t>(img_to_rig[im_i]), im_i, cit->second, pi,
+                           imgs[im_i].pts2d[te.point2d_idx].x, imgs[im_i].pts2d[te.point2d_idx].y});
+        }
+    }
+    if (obs.size() < 6u) return;
+
+    auto eval_cost = [&](const std::vector<RigFramePose>& rps, const std::vector<Point3DRec>& ps) {
+        double cost = 0.0;
+        for (const auto& o : obs) {
+            const auto& rp = rps[o.f_idx];
+            const Vec3 pf = v_add(mat3_vec(rp.R_f, {ps[o.pt_idx].x, ps[o.pt_idx].y, ps[o.pt_idx].z}), rp.t_f);
+            const Vec3 pc = mat3_vec(img_R_face[o.img_idx], pf);
+            double u = 0.0, v = 0.0;
+            if (!project_cam_point(cams[o.cam_idx], pc, u, v)) {
+                cost += 100.0;
+                continue;
+            }
+            const double e = std::hypot(u - o.ox, v - o.oy);
+            cost += huber_cost(e, opts.huber_delta_px);
+        }
+        return cost;
+    };
+
+    double cur_cost = eval_cost(rig_poses, pts);
+    double lambda = 1.0e-3;
+    std::vector<double> S(nc * nc), gc(nc), H_pp(Np * 9u), g_p(Np * 3u);
+
+    for (uint32_t it = 0; it < max_iters; ++it) {
+        if (is_refine_cancelled(opts)) break;
+        std::fill(S.begin(), S.end(), 0.0);
+        std::fill(gc.begin(), gc.end(), 0.0);
+        std::fill(H_pp.begin(), H_pp.end(), 0.0);
+        std::fill(g_p.begin(), g_p.end(), 0.0);
+
+        struct ObsJ {
+            size_t f_idx, pt_idx;
+            double Jc[2][6];
+            double Jp[2][3];
+            double rx, ry, w;
+        };
+        std::vector<ObsJ> ojs;
+        ojs.reserve(obs.size());
+        std::vector<std::vector<size_t>> pt_obs(Np);
+
+        for (const auto& o : obs) {
+            const auto& rp = rig_poses[o.f_idx];
+            const auto& Rf = img_R_face[o.img_idx];
+            const Vec3 q = mat3_vec(rp.R_f, {pts[o.pt_idx].x, pts[o.pt_idx].y, pts[o.pt_idx].z});
+            const Vec3 pf = v_add(q, rp.t_f);
+            const Vec3 pc = mat3_vec(Rf, pf);
+            double u = 0.0, v = 0.0;
+            double J_proj[2][3]{};
+            if (!project_cam_point_jac(cams[o.cam_idx], pc, u, v, J_proj)) continue;
+            const double rx = u - o.ox, ry = v - o.oy;
+            const double e = std::hypot(rx, ry);
+            const double w = huber_weight(e, opts.huber_delta_px);
+
+            // Pose update rotates R_f only (R_f' = exp(dtheta) * R_f, t_f' = t_f + dt), so d(pf)/d(dtheta) = -[R_f * X]_x.
+            const double skew[3][3] = {
+                {0.0,   q[2], -q[1]},
+                {-q[2], 0.0,   q[0]},
+                {q[1], -q[0],  0.0},
+            };
+            double Jpf[2][3]{};
+            for (int r = 0; r < 2; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    Jpf[r][c] = J_proj[r][0] * Rf[0 * 3 + c]
+                              + J_proj[r][1] * Rf[1 * 3 + c]
+                              + J_proj[r][2] * Rf[2 * 3 + c];
+                }
+            }
+            const Mat3 R_tot = mat3_mul(Rf, rp.R_f);
+            ObsJ oj{};
+            oj.f_idx = o.f_idx;
+            oj.pt_idx = o.pt_idx;
+            oj.rx = rx; oj.ry = ry; oj.w = w;
+            for (int r = 0; r < 2; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    oj.Jc[r][c] = Jpf[r][0] * skew[0][c] + Jpf[r][1] * skew[1][c] + Jpf[r][2] * skew[2][c];
+                    oj.Jc[r][3 + c] = Jpf[r][c];
+                    oj.Jp[r][c] = J_proj[r][0] * R_tot[0 * 3 + c]
+                                + J_proj[r][1] * R_tot[1 * 3 + c]
+                                + J_proj[r][2] * R_tot[2 * 3 + c];
+                }
+            }
+            const size_t idx = ojs.size();
+            ojs.push_back(oj);
+            pt_obs[o.pt_idx].push_back(idx);
+
+            const size_t cb = o.f_idx * 6u;
+            for (int a = 0; a < 6; ++a) {
+                gc[cb + a] -= w * (oj.Jc[0][a] * rx + oj.Jc[1][a] * ry);
+                for (int b = 0; b < 6; ++b) {
+                    S[(cb + a) * nc + (cb + b)] += w * (oj.Jc[0][a] * oj.Jc[0][b] + oj.Jc[1][a] * oj.Jc[1][b]);
+                }
+            }
+            double* Hpp = H_pp.data() + o.pt_idx * 9u;
+            double* gp = g_p.data() + o.pt_idx * 3u;
+            for (int a = 0; a < 3; ++a) {
+                gp[a] -= w * (oj.Jp[0][a] * rx + oj.Jp[1][a] * ry);
+                for (int b = 0; b < 3; ++b) {
+                    Hpp[a * 3 + b] += w * (oj.Jp[0][a] * oj.Jp[0][b] + oj.Jp[1][a] * oj.Jp[1][b]);
+                }
+            }
+        }
+
+        for (size_t a = 0; a < nc; ++a) {
+            S[a * nc + a] += lambda * std::max(1.0, S[a * nc + a]);
+        }
+        for (size_t a = 0; a < std::min<size_t>(6u, nc); ++a) S[a * nc + a] += 1.0e6;
+
+        std::vector<double> Hpp_inv(Np * 9u, 0.0);
+        for (size_t pi = 0; pi < Np; ++pi) {
+            const auto& plist = pt_obs[pi];
+            if (plist.empty()) continue;
+            double A[9], invA[9];
+            std::memcpy(A, H_pp.data() + pi * 9u, sizeof(A));
+            for (int a = 0; a < 3; ++a) A[a * 3 + a] += lambda * std::max(1.0, A[a * 3 + a]);
+            if (!invert_sym3(A, invA)) continue;
+            std::memcpy(Hpp_inv.data() + pi * 9u, invA, sizeof(invA));
+
+            std::vector<size_t> fids;
+            std::vector<std::array<double, 18>> Wis;
+            for (size_t oi : plist) {
+                const auto& oj = ojs[oi];
+                auto itf = std::find(fids.begin(), fids.end(), oj.f_idx);
+                size_t k = 0;
+                if (itf == fids.end()) {
+                    k = fids.size();
+                    fids.push_back(oj.f_idx);
+                    Wis.emplace_back();
+                    Wis.back().fill(0.0);
+                } else {
+                    k = static_cast<size_t>(std::distance(fids.begin(), itf));
+                }
+                for (int a = 0; a < 6; ++a)
+                    for (int b = 0; b < 3; ++b)
+                        Wis[k][a * 3 + b] += oj.w * (oj.Jc[0][a] * oj.Jp[0][b] + oj.Jc[1][a] * oj.Jp[1][b]);
+            }
+            const double* gp = g_p.data() + pi * 3u;
+            double inv_gp[3] = {
+                invA[0] * gp[0] + invA[1] * gp[1] + invA[2] * gp[2],
+                invA[3] * gp[0] + invA[4] * gp[1] + invA[5] * gp[2],
+                invA[6] * gp[0] + invA[7] * gp[1] + invA[8] * gp[2],
+            };
+            for (size_t ki = 0; ki < fids.size(); ++ki) {
+                const size_t fa = fids[ki] * 6u;
+                for (int a = 0; a < 6; ++a) {
+                    gc[fa + a] -= Wis[ki][a * 3 + 0] * inv_gp[0]
+                                + Wis[ki][a * 3 + 1] * inv_gp[1]
+                                + Wis[ki][a * 3 + 2] * inv_gp[2];
+                }
+                double Winv[18]{};
+                for (int a = 0; a < 6; ++a)
+                    for (int b = 0; b < 3; ++b)
+                        Winv[a * 3 + b] = Wis[ki][a * 3 + 0] * invA[0 * 3 + b]
+                                        + Wis[ki][a * 3 + 1] * invA[1 * 3 + b]
+                                        + Wis[ki][a * 3 + 2] * invA[2 * 3 + b];
+                for (size_t kj = 0; kj < fids.size(); ++kj) {
+                    const size_t fb = fids[kj] * 6u;
+                    for (int a = 0; a < 6; ++a)
+                        for (int b = 0; b < 6; ++b)
+                            S[(fa + a) * nc + (fb + b)] -= Winv[a * 3 + 0] * Wis[kj][b * 3 + 0]
+                                                         + Winv[a * 3 + 1] * Wis[kj][b * 3 + 1]
+                                                         + Winv[a * 3 + 2] * Wis[kj][b * 3 + 2];
+                }
+            }
+        }
+
+        std::vector<double> A_col(nc * nc), dc(nc);
+        for (size_t r = 0; r < nc; ++r) {
+            dc[r] = gc[r];
+            for (size_t c = 0; c < nc; ++c) A_col[c * nc + r] = S[r * nc + c];
+        }
+        std::vector<__LAPACK_int> ipiv(nc);
+        __LAPACK_int n_l = static_cast<__LAPACK_int>(nc), nrhs = 1, info = 0;
+        dgesv_(&n_l, &nrhs, A_col.data(), &n_l, ipiv.data(), dc.data(), &n_l, &info);
+        if (info != 0) {
+            lambda *= 10.0;
+            continue;
+        }
+
+        std::vector<Point3DRec> new_pts = pts;
+        for (size_t pi = 0; pi < Np; ++pi) {
+            const auto& plist = pt_obs[pi];
+            if (plist.empty()) continue;
+            const double* invA = Hpp_inv.data() + pi * 9u;
+            double rhs[3] = {g_p[pi * 3 + 0], g_p[pi * 3 + 1], g_p[pi * 3 + 2]};
+            for (size_t oi : plist) {
+                const auto& oj = ojs[oi];
+                const double* dcf = dc.data() + oj.f_idx * 6u;
+                for (int b = 0; b < 3; ++b) {
+                    double acc = 0.0;
+                    for (int a = 0; a < 6; ++a) {
+                        acc += oj.w * (oj.Jc[0][a] * oj.Jp[0][b] + oj.Jc[1][a] * oj.Jp[1][b]) * dcf[a];
+                    }
+                    rhs[b] -= acc;
+                }
+            }
+            new_pts[pi].x += invA[0] * rhs[0] + invA[1] * rhs[1] + invA[2] * rhs[2];
+            new_pts[pi].y += invA[3] * rhs[0] + invA[4] * rhs[1] + invA[5] * rhs[2];
+            new_pts[pi].z += invA[6] * rhs[0] + invA[7] * rhs[1] + invA[8] * rhs[2];
+        }
+
+        std::vector<RigFramePose> new_rps = rig_poses;
+        for (size_t fi = 0; fi < F; ++fi) {
+            if (!new_rps[fi].posed) continue;
+            const double* dcf = dc.data() + fi * 6u;
+            new_rps[fi].R_f = mat3_mul(so3_exp({dcf[0], dcf[1], dcf[2]}), rig_poses[fi].R_f);
+            new_rps[fi].t_f = v_add(rig_poses[fi].t_f, {dcf[3], dcf[4], dcf[5]});
+        }
+
+        const double new_cost = eval_cost(new_rps, new_pts);
+        if (new_cost < cur_cost && std::isfinite(new_cost)) {
+            const double rel = (cur_cost - new_cost) / std::max(1.0e-9, cur_cost);
+            rig_poses = std::move(new_rps);
+            pts = std::move(new_pts);
+            cur_cost = new_cost;
+            lambda = std::max(1.0e-6, lambda * 0.3);
+            if (rel < 1.0e-6) break;
+        } else {
+            lambda = std::min(1.0e6, lambda * 5.0);
+        }
+    }
+
+    for (size_t i = 0; i < imgs.size(); ++i) {
+        if (img_to_rig[i] < 0) continue;
+        const auto& rp = rig_poses[img_to_rig[i]];
+        if (!rp.posed) continue;
+        const Mat3 Ri = mat3_mul(img_R_face[i], rp.R_f);
+        const Vec3 ti = mat3_vec(img_R_face[i], rp.t_f);
+        mat3_to_quat(Ri, imgs[i].qw, imgs[i].qx, imgs[i].qy, imgs[i].qz);
+        imgs[i].tx = ti[0];
+        imgs[i].ty = ti[1];
+        imgs[i].tz = ti[2];
+    }
+}
+
 }  // namespace
 
 SfmRefineResult refine_colmap_sparse_model(
@@ -1897,6 +2287,168 @@ SfmRefineResult refine_colmap_sparse_model(
         }
         pts = std::move(kept_pts);
         rebuild_maps(img_map, cam_map, pt_map);
+    }
+
+    // --- Wave 26: Rigid-Rig Consensus Completion & Coupled BA (360° / Fisheye) ---
+    if (!opts.rig_manifest_path.empty() && fs::is_regular_file(opts.rig_manifest_path)) {
+        RigManifest manifest{};
+        if (load_rig_manifest(opts.rig_manifest_path, manifest) && !manifest.frames.empty()) {
+            std::unordered_map<std::string, RigFaceLink> name_to_rig;
+            for (const auto& fr : manifest.frames) {
+                for (const auto& v : fr.views) {
+                    name_to_rig[v.name] = RigFaceLink{fr.frame_idx, v.R_face_from_frame, v};
+                }
+            }
+            // Ensure a known PINHOLE CameraRec exists for fixed-intrinsics rig frames.
+            auto find_or_add_pinhole_cam = [&](const RigViewEntry& rv) -> int32_t {
+                for (const auto& c : cams) {
+                    if (c.model_id == 1 && c.width == rv.width && c.height == rv.height &&
+                        std::abs(c.params[0] - rv.fx) < 1e-2 && std::abs(c.params[1] - rv.fy) < 1e-2) {
+                        return c.camera_id;
+                    }
+                }
+                int32_t max_cid = 0;
+                for (const auto& c : cams) max_cid = std::max(max_cid, c.camera_id);
+                CameraRec nc{};
+                nc.camera_id = max_cid + 1;
+                nc.model_id = 1;  // PINHOLE
+                nc.width = rv.width;
+                nc.height = rv.height;
+                nc.params = {rv.fx, rv.fy, rv.cx, rv.cy};
+                cams.push_back(std::move(nc));
+                return cams.back().camera_id;
+            };
+
+            if (manifest.fixed_intrinsics) {
+                for (const auto& fr : manifest.frames) {
+                    for (const auto& rv : fr.views) {
+                        find_or_add_pinhole_cam(rv);
+                    }
+                }
+            }
+
+            std::vector<RigFramePose> rig_poses;
+            std::unordered_map<int, size_t> frame_to_rig_idx;
+            std::unordered_set<std::string> present_names;
+            uint32_t next_img_id = 1u;
+            for (const auto& im : imgs) {
+                present_names.insert(im.name);
+                next_img_id = std::max(next_img_id, static_cast<uint32_t>(im.image_id) + 1u);
+            }
+
+            for (const auto& fr : manifest.frames) {
+                std::vector<Mat3> cand_R;
+                std::vector<Vec3> cand_C;
+                for (const auto& im : imgs) {
+                    auto rit = name_to_rig.find(im.name);
+                    if (rit == name_to_rig.end() || rit->second.frame_idx != fr.frame_idx) continue;
+                    const Mat3 R_i = quat_to_mat3(im.qw, im.qx, im.qy, im.qz);
+                    const Mat3 R_f = mat3_mul(mat3_transpose(rit->second.R_face), R_i);
+                    const Vec3 C_f = v_scale(mat3t_vec(R_i, {im.tx, im.ty, im.tz}), -1.0);
+                    cand_R.push_back(R_f);
+                    cand_C.push_back(C_f);
+                }
+                if (cand_R.empty()) continue;
+
+                // Reject outlier faces via MAD on center & angular distance > 15 deg from consensus.
+                std::vector<size_t> inliers;
+                if (cand_R.size() >= 3u) {
+                    auto median_of = [](std::vector<double> vals) {
+                        std::nth_element(vals.begin(), vals.begin() + vals.size() / 2, vals.end());
+                        return vals[vals.size() / 2];
+                    };
+                    std::vector<double> xs, ys, zs;
+                    for (const auto& c : cand_C) { xs.push_back(c[0]); ys.push_back(c[1]); zs.push_back(c[2]); }
+                    const Vec3 med_C{median_of(xs), median_of(ys), median_of(zs)};
+                    std::vector<double> dists;
+                    for (const auto& c : cand_C) dists.push_back(v_norm(v_sub(c, med_C)));
+                    const double mad = std::max(1.0e-3, median_of(dists));
+                    const Mat3 ref_R = chordal_so3_mean(cand_R);
+                    constexpr double kMaxAng = 15.0 * 3.14159265358979323846 / 180.0;
+                    for (size_t k = 0; k < cand_R.size(); ++k) {
+                        if (dists[k] <= 3.5 * mad && rot_angle_rad(cand_R[k], ref_R) <= kMaxAng) {
+                            inliers.push_back(k);
+                        }
+                    }
+                }
+                if (inliers.empty()) {
+                    for (size_t k = 0; k < cand_R.size(); ++k) inliers.push_back(k);
+                }
+
+                std::vector<Mat3> in_R;
+                Vec3 mean_C{0, 0, 0};
+                for (size_t k : inliers) {
+                    in_R.push_back(cand_R[k]);
+                    mean_C = v_add(mean_C, cand_C[k]);
+                }
+                mean_C = v_scale(mean_C, 1.0 / double(inliers.size()));
+                const Mat3 consensus_R = chordal_so3_mean(in_R);
+                const Vec3 consensus_t = v_scale(mat3_vec(consensus_R, mean_C), -1.0);
+
+                frame_to_rig_idx[fr.frame_idx] = rig_poses.size();
+                rig_poses.push_back(RigFramePose{fr.frame_idx, true, consensus_R, consensus_t});
+
+                // Snap existing faces to consensus and synthesize any unregistered faces (e.g. featureless sky).
+                for (const auto& rv : fr.views) {
+                    const int32_t cam_id = find_or_add_pinhole_cam(rv);
+                    const Mat3 Ri = mat3_mul(rv.R_face_from_frame, consensus_R);
+                    const Vec3 ti = mat3_vec(rv.R_face_from_frame, consensus_t);
+                    if (present_names.count(rv.name)) {
+                        for (auto& im : imgs) {
+                            if (im.name == rv.name) {
+                                mat3_to_quat(Ri, im.qw, im.qx, im.qy, im.qz);
+                                im.tx = ti[0]; im.ty = ti[1]; im.tz = ti[2];
+                                if (manifest.fixed_intrinsics) im.camera_id = cam_id;
+                                break;
+                            }
+                        }
+                    } else {
+                        ImageRec nim{};
+                        nim.image_id = static_cast<int32_t>(next_img_id++);
+                        mat3_to_quat(Ri, nim.qw, nim.qx, nim.qy, nim.qz);
+                        nim.tx = ti[0]; nim.ty = ti[1]; nim.tz = ti[2];
+                        nim.camera_id = cam_id;
+                        nim.name = rv.name;
+                        imgs.push_back(std::move(nim));
+                        present_names.insert(rv.name);
+                        ++res.rig_completed_views;
+                    }
+                }
+            }
+
+            rebuild_maps(img_map, cam_map, pt_map);
+            if (opts.max_ba_iters > 0 && !rig_poses.empty() && pts.size() >= 6) {
+                run_rig_schur_ba(cams, imgs, pts, rig_poses, name_to_rig, frame_to_rig_idx, opts, opts.max_ba_iters);
+            }
+            // Refresh per-point errors & write out.
+            for (auto& pt : pts) {
+                double sum_e = 0.0;
+                size_t cnt = 0;
+                for (const auto& te : pt.track) {
+                    auto iit = img_map.find(te.image_id);
+                    if (iit == img_map.end()) continue;
+                    const auto& im = imgs[iit->second];
+                    if (te.point2d_idx >= im.pts2d.size()) continue;
+                    auto cit = cam_map.find(im.camera_id);
+                    if (cit == cam_map.end()) continue;
+                    const Mat3 R = quat_to_mat3(im.qw, im.qx, im.qy, im.qz);
+                    const Vec3 pc = v_add(mat3_vec(R, {pt.x, pt.y, pt.z}), {im.tx, im.ty, im.tz});
+                    double u = 0, v = 0;
+                    if (!project_cam_point(cams[cit->second], pc, u, v)) continue;
+                    sum_e += std::hypot(u - im.pts2d[te.point2d_idx].x, v - im.pts2d[te.point2d_idx].y);
+                    ++cnt;
+                }
+                pt.error = (cnt > 0) ? (sum_e / double(cnt)) : 0.0;
+            }
+            res.num_cameras = cams.size();
+            res.num_images = imgs.size();
+            res.num_points = pts.size();
+            res.mean_reproj_after = compute_mean_reproj(cams, imgs, pts, cam_map, pt_map, nullptr);
+            const bool wrote = is_bin ? write_model_bin(dir, cams, imgs, pts) : write_model_txt(dir, cams, imgs, pts);
+            res.ok = wrote;
+            res.modified = wrote;
+            return res;
+        }
     }
 
     // --- Pass B: Schur-Complement Huber-LM BA with (cx, cy) Optimization ---

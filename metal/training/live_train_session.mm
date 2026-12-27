@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <unordered_map>
 #include <stdexcept>
 
 namespace igs_metal {
@@ -42,11 +43,13 @@ LiveTrainSession::LiveTrainSession(
     if (scene_.train_views.empty()) {
         throw std::runtime_error("Scene must have at least 1 training view");
     }
-    if (cfg_.exif_exposure) {
-        apply_exif_exposure_normalization(scene_);
-    }
-    if (cfg_.color_match) {
-        apply_linear_color_match(scene_);
+    if (!cfg_.use_ppisp) {
+        if (cfg_.exif_exposure) {
+            apply_exif_exposure_normalization(scene_);
+        }
+        if (cfg_.color_match) {
+            apply_linear_color_match(scene_);
+        }
     }
 
     rast_.set_filter_2d_var(cfg_.filter_2d_var);
@@ -118,7 +121,50 @@ LiveTrainSession::LiveTrainSession(
 
     trainer_ = std::make_unique<MetalTrainer>(ctx_, rast_);
     trainer_->set_fp16_sh_moments(fp16_sh_moments);
-    if (cfg_.use_bilagrid) {
+    if (cfg_.use_ppisp) {
+        const size_t V = scene_.train_views.size();
+        std::vector<uint32_t> v2p(V), v2l(V);
+        std::vector<PpispViewPart> vparts(V);
+        std::unordered_map<int, uint32_t> frame_map, lens_map;
+        uint32_t next_p = 0u, next_l = 0u;
+        for (size_t i = 0; i < V; ++i) {
+            const auto& tv = scene_.train_views[i];
+            if (tv.source_frame_id >= 0) {
+                auto [it, ins] = frame_map.emplace(tv.source_frame_id, next_p);
+                if (ins) ++next_p;
+                v2p[i] = it->second;
+            } else {
+                v2p[i] = next_p++;
+            }
+            auto [lit, lins] = lens_map.emplace(tv.camera_id, next_l);
+            if (lins) ++next_l;
+            v2l[i] = lit->second;
+            vparts[i] = tv.ppisp_part;
+        }
+        std::vector<std::array<float, 3>> init_gains(next_p, {1.0f, 1.0f, 1.0f});
+        bool seeded_from_exif = false;
+        if (cfg_.exif_exposure) {
+            const auto ex = apply_exif_exposure_normalization(scene_, false);
+            if (ex.applied) {
+                for (size_t i = 0; i < V; ++i) {
+                    const float g = scene_.train_views[i].exif_exposure_gain;
+                    if (std::abs(g - 1.0f) > 1.0e-4f) {
+                        init_gains[v2p[i]] = {g, g, g};
+                    }
+                }
+                seeded_from_exif = true;
+            }
+        }
+        if (!seeded_from_exif) {
+            std::vector<std::array<float, 3>> cm_gains;
+            if (estimate_linear_color_match_gains(scene_, cm_gains).applied) {
+                for (size_t i = 0; i < V && i < cm_gains.size(); ++i) {
+                    init_gains[v2p[i]] = cm_gains[i];
+                }
+            }
+        }
+        trainer_->init_ppisp(v2p, v2l, init_gains, vparts);
+    } else if (cfg_.use_bilagrid) {
         trainer_->init_bilagrid(static_cast<uint32_t>(scene_.train_views.size()));
     } else if (cfg_.use_appearance) {
         trainer_->init_appearance(static_cast<uint32_t>(scene_.train_views.size()));
@@ -282,6 +328,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         ac.appearance_reg = cfg_.appearance_reg;
         ac.bilagrid_lr = cfg_.bilagrid_lr;
         ac.bilagrid_tv = cfg_.bilagrid_tv;
+        ac.ppisp_lr = ppisp_lr_at_iter(iter, cfg_);
 
         std::vector<size_t> batch_ids;
         std::vector<uint32_t> view_ids_u32;
@@ -345,7 +392,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
             opts.depth_cfg.min_depth = cfg_.depth_min;
         }
         opts.valid_pixels = &batch_vp;
-        opts.view_ids = (cfg_.use_bilagrid || cfg_.use_appearance) ? &view_ids_u32 : nullptr;
+        opts.view_ids = (cfg_.use_ppisp || cfg_.use_bilagrid || cfg_.use_appearance) ? &view_ids_u32 : nullptr;
         opts.lambda_normal = (cfg_.lambda_normal > 0.0f && iter >= cfg_.normal_from_iter) ? cfg_.lambda_normal : 0.0f;
         opts.lambda_distort = (cfg_.lambda_distort > 0.0f && iter >= cfg_.distort_from_iter) ? cfg_.lambda_distort : 0.0f;
         const bool use_pose_iter = (cfg_.opt_poses || cfg_.opt_pp) && pose_opt_.initialized() && iter >= cfg_.pose_from_iter;

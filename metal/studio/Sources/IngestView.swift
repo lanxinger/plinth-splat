@@ -610,7 +610,7 @@ struct FastThumbnailTile: View {
             height: h,
             bitsPerComponent: 8,
             bytesPerRow: w * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         ) else { return nil }
         imgCtx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))

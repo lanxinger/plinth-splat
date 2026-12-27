@@ -775,3 +775,70 @@ struct ImageDownsampleUniforms {
     uint32_t pad2;
 };
 IGS_STATIC_ASSERT(sizeof(ImageDownsampleUniforms) == 32, "ImageDownsampleUniforms size");
+
+// --- Wave 26: PPISP Photometric ISP (NVIDIA PPISP, Apache 2.0) ---
+
+IGS_CONST uint32_t IGS_PPISP_PHOTO_PARAMS = 9;
+IGS_CONST uint32_t IGS_PPISP_LENS_PARAMS = 27;
+IGS_CONST uint32_t IGS_PPISP_SUMS = 36;
+IGS_CONST uint32_t IGS_PPISP_GROUP = 256;
+
+struct PpispUniforms {
+    float exposure;       // linear multiplier = exp2(stops)
+    float vignette[15];   // 3 channels x (cx, cy, a1, a2, a3)
+    float color[8];       // blue(x,y), red(x,y), green(x,y), w_red, w_green
+    float curve[12];      // 3 channels x (toe, shoulder, gamma, center)
+    uint32_t width;
+    uint32_t height;
+    uint32_t is_fisheye;
+    uint32_t pad0;
+    float turn[9];        // row-major 3x3 face->fisheye rotation
+    float focal[2];
+    float center[2];
+    float lens_focal[2];
+    float lens_center[2];
+    float distortion[2];  // k1, k2
+    float lens_size[2];   // orig fisheye (W, H)
+    float pad1;
+    float pad2;
+    float pad3;
+};
+IGS_STATIC_ASSERT(sizeof(PpispUniforms) == 256, "PpispUniforms size");
+
+// --- Wave 26: 360 Equirectangular & Multi-View Fisheye GPU Decomposition ---
+
+struct EquirectCutUniforms {
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t dst_w;
+    uint32_t dst_h;
+    float focal;
+    float cx;
+    float cy;
+    float pad0;
+    float turn_t[9];      // row-major 3x3 transposed face->pano rotation
+    float pad1[3];
+};
+IGS_STATIC_ASSERT(sizeof(EquirectCutUniforms) == 80, "EquirectCutUniforms size");
+
+struct FisheyeCutUniforms {
+    uint32_t src_w;
+    uint32_t src_h;
+    uint32_t dst_w;
+    uint32_t dst_h;
+    float focal;
+    float cx;
+    float cy;
+    float lens_fx;
+    float lens_fy;
+    float lens_cx;
+    float lens_cy;
+    float k1;
+    float k2;
+    float circle_cx;
+    float circle_cy;
+    float circle_r;
+    float turn_t[9];      // row-major 3x3 transposed tangent->fisheye rotation
+    float pad[3];
+};
+IGS_STATIC_ASSERT(sizeof(FisheyeCutUniforms) == 112, "FisheyeCutUniforms size");

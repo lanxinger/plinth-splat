@@ -380,3 +380,113 @@ kernel void image_prep_downsample_2x_depth(
         if (sa > 0u) atomic_fetch_add_explicit(&counters[1], sa, memory_order_relaxed);
     }
 }
+
+static inline uchar4 sample_rgba_bilinear_wrap_x(
+    device const uchar4* src, uint sw, uint sh, float u, float v, bool wrap_x) {
+    const float vc = clamp(v - 0.5f, 0.0f, float(sh - 1u));
+    const int y0 = int(floor(vc));
+    const int y1 = min(y0 + 1, int(sh - 1u));
+    const float fy = vc - float(y0);
+
+    float uc = u - 0.5f;
+    int x0 = 0, x1 = 0;
+    float fx = 0.0f;
+    if (wrap_x) {
+        const float fw = float(sw);
+        uc = uc - floor(uc / fw) * fw;
+        x0 = int(floor(uc)) % int(sw);
+        x1 = (x0 + 1) % int(sw);
+        fx = uc - floor(uc);
+    } else {
+        uc = clamp(uc, 0.0f, float(sw - 1u));
+        x0 = int(floor(uc));
+        x1 = min(x0 + 1, int(sw - 1u));
+        fx = uc - float(x0);
+    }
+
+    const float4 c00 = float4(src[uint(y0) * sw + uint(x0)]);
+    const float4 c01 = float4(src[uint(y0) * sw + uint(x1)]);
+    const float4 c10 = float4(src[uint(y1) * sw + uint(x0)]);
+    const float4 c11 = float4(src[uint(y1) * sw + uint(x1)]);
+    const float4 c = mix(mix(c00, c01, fx), mix(c10, c11, fx), fy);
+    return uchar4(clamp(int4(rint(c)), 0, 255));
+}
+
+// Kernel 5: Equirectangular 360 image -> rectilinear cube face on GPU (wraps longitude seamlessly).
+kernel void image_prep_equirect_to_cube(
+    device const uchar4* src_rgba       [[buffer(0)]],
+    device uchar4* dst_rgba             [[buffer(1)]],
+    constant EquirectCutUniforms& u     [[buffer(2)]],
+    uint2 gid                           [[thread_position_in_grid]]) {
+    if (gid.x >= u.dst_w || gid.y >= u.dst_h) return;
+    const float nx = (float(gid.x) + 0.5f - u.cx) / u.focal;
+    const float ny = (float(gid.y) + 0.5f - u.cy) / u.focal;
+    constant float* m = u.turn_t;
+    const float3 d = float3(
+        m[0] * nx + m[1] * ny + m[2],
+        m[3] * nx + m[4] * ny + m[5],
+        m[6] * nx + m[7] * ny + m[8]);
+    const float inv_2pi = 0.15915494309189535f;
+    const float inv_pi  = 0.3183098861837907f;
+    const float su = (atan2(d.x, d.z) * inv_2pi + 0.5f) * float(u.src_w);
+    const float sv = (atan2(d.y, length(float2(d.x, d.z))) * inv_pi + 0.5f) * float(u.src_h);
+    dst_rgba[gid.y * u.dst_w + gid.x] = sample_rgba_bilinear_wrap_x(src_rgba, u.src_w, u.src_h, su, sv, true);
+}
+
+// Kernel 6: Fisheye image -> rectilinear tangent view + binary validity mask on GPU (divergence-free simd_sum).
+kernel void image_prep_fisheye_to_tangent(
+    device const uchar4* src_rgba       [[buffer(0)]],
+    device uchar4* dst_rgba             [[buffer(1)]],
+    device uchar* dst_mask              [[buffer(2)]],
+    device atomic_uint* valid_counter   [[buffer(3)]],
+    constant FisheyeCutUniforms& u      [[buffer(4)]],
+    uint2 gid                           [[thread_position_in_grid]],
+    uint lane                           [[thread_index_in_simdgroup]]) {
+    const bool in_bounds = (gid.x < u.dst_w && gid.y < u.dst_h);
+    uint local_valid = 0u;
+
+    if (in_bounds) {
+        const float nx = (float(gid.x) + 0.5f - u.cx) / u.focal;
+        const float ny = (float(gid.y) + 0.5f - u.cy) / u.focal;
+        constant float* m = u.turn_t;
+        const float3 d = float3(
+            m[0] * nx + m[1] * ny + m[2],
+            m[3] * nx + m[4] * ny + m[5],
+            m[6] * nx + m[7] * ny + m[8]);
+        const float across = length(d.xy);
+        const float angle = atan2(across, d.z);
+        const float r2 = angle * angle;
+        const float mono = 1.0f + r2 * (3.0f * u.k1 + r2 * 5.0f * u.k2);
+        const uint p = gid.y * u.dst_w + gid.x;
+        bool valid = (angle < 2.6f && mono > 0.1f);
+        float su = -1.0f, sv = -1.0f;
+        if (valid) {
+            const float radial = (across > 1.0e-9f)
+                ? (angle / across) * (1.0f + r2 * (u.k1 + r2 * u.k2))
+                : 1.0f;
+            su = u.lens_cx + u.lens_fx * d.x * radial;
+            sv = u.lens_cy + u.lens_fy * d.y * radial;
+            const bool inside_img = (su >= 1.0f && sv >= 1.0f &&
+                                     su <= float(u.src_w) - 1.0f && sv <= float(u.src_h) - 1.0f);
+            bool inside_circle = true;
+            if (u.circle_r > 0.0f && isfinite(u.circle_r)) {
+                const float cd = length(float2(su - u.circle_cx, sv - u.circle_cy));
+                inside_circle = (cd <= u.circle_r - 1.0f);
+            }
+            valid = inside_img && inside_circle;
+        }
+        if (valid) {
+            dst_rgba[p] = sample_rgba_bilinear_wrap_x(src_rgba, u.src_w, u.src_h, su, sv, false);
+            dst_mask[p] = 255u;
+            local_valid = 1u;
+        } else {
+            dst_rgba[p] = uchar4(0u, 0u, 0u, 255u);
+            dst_mask[p] = 0u;
+        }
+    }
+
+    const uint sv = simd_sum(local_valid);
+    if (lane == 0u && sv > 0u) {
+        atomic_fetch_add_explicit(&valid_counter[0], sv, memory_order_relaxed);
+    }
+}

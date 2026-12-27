@@ -190,7 +190,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
 }
 
 enum NativeCoreMLRunner {
-    static let imageExts: Set<String> = ["jpg", "jpeg", "png", "tif", "tiff", "webp", "heic", "heif"]
+    static let imageExts: Set<String> = ["jpg", "jpeg", "png", "tif", "tiff", "webp", "heic", "heif", "exr"]
     private static let imagenetMean: [Float] = [0.485, 0.456, 0.406]
     private static let imagenetStd: [Float] = [0.229, 0.224, 0.225]
 
@@ -947,7 +947,7 @@ enum NativeCoreMLRunner {
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: CVPixelBufferGetBytesPerRow(out),
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         ) else { return nil }
         ctx.interpolationQuality = .medium
@@ -963,7 +963,7 @@ enum NativeCoreMLRunner {
             height: height,
             bitsPerComponent: 8,
             bytesPerRow: width * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         ) else {
             throw NativeCoreMLError.message("Failed creating bitmap context for CoreML input")

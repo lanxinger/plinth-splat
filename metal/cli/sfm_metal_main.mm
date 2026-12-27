@@ -7,6 +7,7 @@
 #include "ColmapSparse.h"
 #include "metal/cli/heic_capture.h"
 #include "metal/cli/sfm_refine.h"
+#include "metal/cli/wide_lens.h"
 
 #include <algorithm>
 #include <atomic>
@@ -107,7 +108,7 @@ bool is_colmap_sparse_native_ext(const std::string& ext) {
 }
 
 bool is_input_photo_ext(const std::string& ext) {
-    return is_colmap_sparse_native_ext(ext) || ext == ".heif" || ext == ".tif" || ext == ".tiff" || ext == ".webp";
+    return is_colmap_sparse_native_ext(ext) || ext == ".heif" || ext == ".tif" || ext == ".tiff" || ext == ".webp" || ext == ".exr";
 }
 
 cm_sparse_camera_model parse_camera_model(const std::string& name) {
@@ -525,6 +526,7 @@ int run_sparse_reconstruct(
     const std::string& name_map_path,
     const std::string& plinth_meta_path,
     const std::string& pairs_file_path,
+    const std::string& rig_manifest_path,
     const std::string& rough_poses_path,
     const std::string& matcher,
     cm_sparse_camera_model model,
@@ -890,22 +892,62 @@ int run_sparse_reconstruct(
     }
     emit_sfm_snapshot(sparse0, out_imgs);
 
+    // Remap rig_manifest.json view names & intrinsics into published numeric names before refinement and training.
+    std::string effective_rig_manifest = rig_manifest_path;
+    if (!rig_manifest_path.empty() && fs::is_regular_file(rig_manifest_path)) {
+        igs_metal::RigManifest rm{};
+        if (igs_metal::load_rig_manifest(rig_manifest_path, rm)) {
+            std::unordered_map<std::string, const PrepItem*> by_orig_name;
+            by_orig_name.reserve(items.size());
+            for (const auto& it : items) {
+                by_orig_name[it.orig_path.filename().string()] = &it;
+            }
+            for (auto& fr : rm.frames) {
+                for (auto& v : fr.views) {
+                    auto mit = by_orig_name.find(v.name);
+                    if (mit == by_orig_name.end()) continue;
+                    const PrepItem* it = mit->second;
+                    v.name = it->pub_name;
+                    v.width = it->w;
+                    v.height = it->h;
+                    v.fx *= it->scale_x;
+                    v.fy *= it->scale_y;
+                    v.cx *= it->scale_x;
+                    v.cy *= it->scale_y;
+                    if (v.fisheye_part.is_fisheye) {
+                        v.fisheye_part.focal[0] *= static_cast<float>(it->scale_x);
+                        v.fisheye_part.focal[1] *= static_cast<float>(it->scale_y);
+                        v.fisheye_part.center[0] *= static_cast<float>(it->scale_x);
+                        v.fisheye_part.center[1] *= static_cast<float>(it->scale_y);
+                        v.fisheye_part.cut_size[0] = static_cast<float>(it->w);
+                        v.fisheye_part.cut_size[1] = static_cast<float>(it->h);
+                    }
+                }
+            }
+            const fs::path remapped_rm = out_p / "rig_manifest.json";
+            if (igs_metal::write_rig_manifest(remapped_rm.string(), rm)) {
+                effective_rig_manifest = remapped_rm.string();
+            }
+        }
+    }
+
     // Optional in-SfM (cx, cy) optimization + outlier pose retry loop.
-    if (refine_pp || pose_retry) {
+    if (refine_pp || pose_retry || !effective_rig_manifest.empty()) {
         std::printf("SFM_PROGRESS stage=refining completed=0 total=1\n");
         std::fflush(stdout);
         igs_metal::SfmRefineOptions ropts;
         ropts.refine_principal_point = refine_pp;
         ropts.per_image_principal_point = refine_pp_per_image;
         ropts.pose_retry = pose_retry;
+        ropts.rig_manifest_path = effective_rig_manifest;
         ropts.cancel_flag = &g_cancel_requested;
         const auto rr = igs_metal::refine_colmap_sparse_model(sparse0.string(), ropts);
         if (g_cancel_requested.load(std::memory_order_relaxed)) {
             std::cerr << "instantgs-sfm-metal: reconstruction cancelled\n";
             return 130;
         }
-        std::printf("SFM_REFINE retried=%zu recovered=%zu pruned_obs=%zu retriangulated=%zu reproj_before=%.4f reproj_after=%.4f max_pp_shift=%.3f\n",
-                    rr.retried_cameras, rr.recovered_cameras, rr.pruned_observations,
+        std::printf("SFM_REFINE retried=%zu recovered=%zu rig_completed=%zu pruned_obs=%zu retriangulated=%zu reproj_before=%.4f reproj_after=%.4f max_pp_shift=%.3f\n",
+                    rr.retried_cameras, rr.recovered_cameras, rr.rig_completed_views, rr.pruned_observations,
                     rr.retriangulated_points, rr.mean_reproj_before, rr.mean_reproj_after,
                     rr.max_pp_shift_px);
         std::printf("SFM_PROGRESS stage=refining completed=1 total=1\n");
@@ -1136,7 +1178,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_signal);
 
     std::string images_dir, out_dir, metallib_arg, name_map_path, plinth_meta_path, refine_qs_dir;
-    std::string pairs_file_path, rough_poses_path;
+    std::string pairs_file_path, rig_manifest_path, rough_poses_path;
     std::string camera_model = "SIMPLE_RADIAL";
     std::string matcher = "auto";
     bool shared_intrinsics = true;
@@ -1166,6 +1208,7 @@ int main(int argc, char** argv) {
         else if (a == "--name-map") name_map_path = next();
         else if (a == "--plinth-meta") plinth_meta_path = next();
         else if (a == "--pairs-file") pairs_file_path = next();
+        else if (a == "--rig-manifest") rig_manifest_path = next();
         else if (a == "--rough-poses") rough_poses_path = next();
         else if (a == "--camera-model") camera_model = next();
         else if (a == "--matcher") matcher = next();
@@ -1208,7 +1251,7 @@ int main(int argc, char** argv) {
     }
     return run_sparse_reconstruct(
         images_dir, out_dir, metallib, name_map_path, plinth_meta_path,
-        pairs_file_path, rough_poses_path, matcher,
+        pairs_file_path, rig_manifest_path, rough_poses_path, matcher,
         parse_camera_model(camera_model), shared_intrinsics, multi_lens,
         refine_pp, refine_pp_per_image, pose_retry,
         max_image_size, max_features, overlap, stride, min_reg_frac, threads);

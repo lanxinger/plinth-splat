@@ -79,6 +79,9 @@ struct TrainConfig {
     bool use_bilagrid = false;
     float bilagrid_lr = 2.0e-3f;
     float bilagrid_tv = 1.0e-3f;
+    // Wave 26: PPISP per-photo / per-lens physically-based ISP.
+    bool use_ppisp = false;
+    float ppisp_lr = 1.0e-2f;
     bool use_2dgs = false;
     float lambda_normal = 0.0f;
     uint32_t normal_from_iter = 300;
@@ -283,6 +286,11 @@ inline float exp_lr_decay(uint32_t step, uint32_t max_steps, float lr_init, floa
     if (lr_init <= 0.0f || lr_final <= 0.0f || max_steps == 0u) return lr_init;
     const float t = std::clamp(static_cast<float>(step) / static_cast<float>(max_steps), 0.0f, 1.0f);
     return std::exp(std::log(lr_init) * (1.0f - t) + std::log(lr_final) * t);
+}
+
+inline float ppisp_lr_at_iter(uint32_t iter, const TrainConfig& cfg) {
+    const double t = std::clamp(double(iter) / double(std::max(1u, cfg.iterations)), 0.0, 1.0);
+    return static_cast<float>(double(cfg.ppisp_lr) * std::min(1.0, 0.01 + 60.0 * t) * std::pow(0.01, t));
 }
 
 inline uint32_t sh_degree_at_iter(uint32_t iter, const TrainConfig& cfg) {

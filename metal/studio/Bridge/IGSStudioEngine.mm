@@ -29,7 +29,9 @@
 #include "metal/cli/colmap_loader.h"
 #include "metal/cli/heic_capture.h"
 #include "metal/cli/plinth_align.h"
+#include "metal/cli/projection_meta.h"
 #include "metal/cli/sfm_refine.h"
+#include "metal/cli/wide_lens.h"
 #include "metal/common/exporters.h"
 #include "metal/common/mesh_export.h"
 #include "metal/rasterizer/metal_rasterizer.h"
@@ -51,6 +53,8 @@ namespace fs = std::filesystem;
         _previewImagePaths = @[];
         _recommendedOutputDir = @"";
         _detailSummary = @"";
+        _projectionKind = @"flat";
+        _projectionNote = @"";
     }
     return self;
 }
@@ -480,7 +484,8 @@ std::array<double, 9> compute_auto_level_rot(
 void write_png_bgra(const std::string& path, const std::vector<uint8_t>& bgra, uint32_t w, uint32_t h) {
     const auto parent = fs::path(path).parent_path();
     if (!parent.empty()) fs::create_directories(parent);
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef ctx = CGBitmapContextCreate(
         const_cast<uint8_t*>(bgra.data()), w, h, 8, size_t(w) * 4u, cs,
         static_cast<uint32_t>(kCGImageAlphaPremultipliedFirst) | static_cast<uint32_t>(kCGBitmapByteOrder32Little));
@@ -510,23 +515,31 @@ void write_ply_file(const std::string& path, const igs_metal::ExportGaussianData
     std::ofstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Failed to open PLY for writing: " + path);
 
+    const uint32_t eff_deg = (d.sh_rest_f != nullptr) ? std::min(d.sh_degree, 3u) : 0u;
+    const uint32_t sh_dim = (eff_deg == 0u) ? 0u : (eff_deg == 1u ? 3u : (eff_deg == 2u ? 8u : 15u));
+    const uint32_t rest_vals = 3u * sh_dim;
+
     f << "ply\n"
       << "format binary_little_endian 1.0\n"
       << "element vertex " << P << "\n"
       << "property float x\nproperty float y\nproperty float z\n"
       << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
-    for (int i = 0; i < IGS_SH_REST_VALUES; ++i) f << "property float f_rest_" << i << "\n";
+    for (uint32_t i = 0; i < rest_vals; ++i) f << "property float f_rest_" << i << "\n";
     f << "property float opacity\n"
       << "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
       << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
       << "end_header\n";
 
-    const float zeros[IGS_SH_REST_VALUES] = {};
     for (uint32_t i = 0; i < P; ++i) {
         f.write(reinterpret_cast<const char*>(d.means3D + 3u * i), 3u * sizeof(float));
         f.write(reinterpret_cast<const char*>(d.sh_dc + 3u * i), 3u * sizeof(float));
-        f.write(reinterpret_cast<const char*>(d.sh_rest_f ? (d.sh_rest_f + size_t(IGS_SH_REST_VALUES) * i) : zeros),
-                IGS_SH_REST_VALUES * sizeof(float));
+        if (sh_dim > 0u) {
+            const float* g_rest = d.sh_rest_f + size_t(IGS_SH_REST_VALUES) * i;
+            for (uint32_t ch = 0u; ch < 3u; ++ch) {
+                f.write(reinterpret_cast<const char*>(g_rest + ch * IGS_SH_REST_COEFFS),
+                        sh_dim * sizeof(float));
+            }
+        }
         f.write(reinterpret_cast<const char*>(d.opacities + i), sizeof(float));
         f.write(reinterpret_cast<const char*>(d.scales_raw + 3u * i), 3u * sizeof(float));
         f.write(reinterpret_cast<const char*>(d.rotations + 4u * i), 4u * sizeof(float));
@@ -536,7 +549,7 @@ void write_ply_file(const std::string& path, const igs_metal::ExportGaussianData
 
 bool is_image_ext(const std::string& ext) {
     return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" ||
-           ext == ".tif" || ext == ".tiff" || ext == ".heic" || ext == ".heif";
+           ext == ".tif" || ext == ".tiff" || ext == ".heic" || ext == ".heif" || ext == ".exr";
 }
 
 bool tool_available(const char* name) {
@@ -827,7 +840,8 @@ struct CompactRestoreGuard {
     }
 };
 
-igs_metal::OwnedGaussianData read_rasterizer_owned(igs_metal::MetalRasterizer& rast, bool is_2dgs) {
+igs_metal::OwnedGaussianData read_rasterizer_owned(
+    igs_metal::MetalRasterizer& rast, bool is_2dgs, const igs_metal::PpispState* ppisp = nullptr) {
     igs_metal::OwnedGaussianData out;
     const uint32_t P = rast.gaussian_count();
     out.count = P;
@@ -877,6 +891,19 @@ igs_metal::OwnedGaussianData read_rasterizer_owned(igs_metal::MetalRasterizer& r
     if (out.sh_degree > 0 && rast.sh_rest_is_float() && rast.sh_rest_f_buf().valid()) {
         const float* rf = rast.sh_rest_f_buf().data_as<float>();
         out.sh_rest_f.assign(rf, rf + size_t(P) * IGS_SH_REST_VALUES);
+    }
+    if (ppisp && ppisp->enabled() && P > 0u) {
+        const igs_metal::PpispLook look = ppisp->average_look();
+        const uint32_t sh_dim = (!out.sh_rest_f.empty() && out.sh_degree > 0u)
+            ? (out.sh_degree == 1u ? 3u : (out.sh_degree == 2u ? 8u : 15u))
+            : 0u;
+        for (uint32_t i = 0u; i < P; ++i) {
+            look.bake_gaussian_sh(
+                out.sh_dc.data() + size_t(i) * 3u,
+                sh_dim > 0u ? (out.sh_rest_f.data() + size_t(i) * IGS_SH_REST_VALUES) : nullptr,
+                IGS_SH_REST_COEFFS,
+                sh_dim);
+        }
     }
     return out;
 }
@@ -1539,6 +1566,20 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
                                                           poseRetry:(BOOL)poseRetry
                                                        shouldCancel:(BOOL (^ _Nullable)(void))shouldCancel
                                                               error:(NSError * _Nullable * _Nullable)error {
+    return [self refineColmapSparseAtPath:workDir
+                     refinePrincipalPoint:refinePP
+                                poseRetry:poseRetry
+                          rigManifestPath:nil
+                             shouldCancel:shouldCancel
+                                    error:error];
+}
+
++ (nullable NSDictionary<NSString *, id> *)refineColmapSparseAtPath:(NSString *)workDir
+                                               refinePrincipalPoint:(BOOL)refinePP
+                                                          poseRetry:(BOOL)poseRetry
+                                                    rigManifestPath:(nullable NSString *)rigManifestPath
+                                                       shouldCancel:(BOOL (^ _Nullable)(void))shouldCancel
+                                                              error:(NSError * _Nullable * _Nullable)error {
     try {
         if (!workDir || workDir.length == 0) {
             set_error(error, 32, "Empty work directory for SfM refinement.");
@@ -1558,6 +1599,9 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         igs_metal::SfmRefineOptions ropts;
         ropts.refine_principal_point = (refinePP == YES);
         ropts.pose_retry = (poseRetry == YES);
+        if (rigManifestPath && rigManifestPath.length > 0) {
+            ropts.rig_manifest_path = [rigManifestPath UTF8String];
+        }
         if (shouldCancel) {
             BOOL (^cancelBlock)(void) = [shouldCancel copy];
             ropts.should_cancel = [cancelBlock]() { return cancelBlock() == YES; };
@@ -1571,6 +1615,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
             @"modified": @(rr.modified),
             @"retried_cameras": @(rr.retried_cameras),
             @"recovered_cameras": @(rr.recovered_cameras),
+            @"rig_completed_views": @(rr.rig_completed_views),
             @"pruned_observations": @(rr.pruned_observations),
             @"retriangulated_points": @(rr.retriangulated_points),
             @"mean_reproj_before": @(rr.mean_reproj_before),
@@ -1579,6 +1624,54 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         };
     } catch (const std::exception& e) {
         set_error(error, 35, e.what());
+        return nil;
+    }
+}
+
++ (nullable NSDictionary<NSString *, id> *)prepareWideLensDatasetFromImagesDir:(NSString *)srcImagesDir
+                                                                  outImagesDir:(NSString *)outImagesDir
+                                                                   outMasksDir:(NSString *)outMasksDir
+                                                                       workDir:(NSString *)workDir
+                                                                          kind:(NSString *)kind
+                                                                   maxFaceEdge:(uint32_t)maxFaceEdge
+                                                                       ordered:(BOOL)ordered
+                                                                      circleCx:(float)circleCx
+                                                                      circleCy:(float)circleCy
+                                                                  circleRadius:(float)circleRadius
+                                                                       focal35:(double)focal35
+                                                                         error:(NSError * _Nullable * _Nullable)error {
+    try {
+        igs_metal::MetalContext ctx;
+        igs_metal::WideLensPrepareOptions opts{};
+        const std::string k = kind ? to_lower([kind UTF8String]) : "equirectangular";
+        opts.kind = (k == "fisheye") ? igs_metal::ProjectionKind::Fisheye : igs_metal::ProjectionKind::Equirectangular;
+        opts.max_face_edge = maxFaceEdge > 0u ? maxFaceEdge : 1600u;
+        opts.ordered_frames = (ordered == YES);
+        opts.circle_cx_norm = circleCx;
+        opts.circle_cy_norm = circleCy;
+        opts.circle_r_norm = circleRadius;
+        opts.focal35_override = focal35;
+        const auto res = igs_metal::prepare_wide_lens_dataset(
+            ctx,
+            srcImagesDir ? [srcImagesDir UTF8String] : "",
+            outImagesDir ? [outImagesDir UTF8String] : "",
+            outMasksDir ? [outMasksDir UTF8String] : "",
+            workDir ? [workDir UTF8String] : "",
+            opts);
+        if (!res.ok) {
+            set_error(error, 36, res.message.empty() ? "Wide-lens dataset preparation failed." : res.message);
+            return nil;
+        }
+        return @{
+            @"source_frames": @(res.source_frames),
+            @"output_views": @(res.output_views),
+            @"output_masks": @(res.output_masks),
+            @"rig_manifest_path": [NSString stringWithUTF8String:res.rig_manifest_path.c_str()],
+            @"pairs_file_path": [NSString stringWithUTF8String:res.pairs_file_path.c_str()],
+            @"message": [NSString stringWithUTF8String:res.message.c_str()],
+        };
+    } catch (const std::exception& e) {
+        set_error(error, 37, e.what());
         return nil;
     }
 }
@@ -1627,6 +1720,17 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
             res.kind = @"Video";
             res.isVideo = YES;
             res.detailSummary = @"Video file (frame extraction + COLMAP / DA3 ready)";
+            const auto proj = igs_metal::probe_video_projection(p.string(), true);
+            res.projectionKind = [NSString stringWithUTF8String:igs_metal::projection_kind_name(proj.kind)];
+            if (proj.kind == igs_metal::ProjectionKind::Equirectangular) {
+                res.projectionNote = proj.from_tag ? @"360° equirectangular video (tagged)" : @"360° equirectangular video (detected)";
+                res.detailSummary = @"360° equirectangular video (cube-face rig SfM ready)";
+            } else if (proj.kind == igs_metal::ProjectionKind::Fisheye) {
+                res.projectionNote = proj.is_circular_fisheye ? @"Circular fisheye video detected" : @"Fisheye video detected";
+            } else if (proj.kind == igs_metal::ProjectionKind::Unsupported) {
+                res.projectionNote = [NSString stringWithUTF8String:proj.reject_reason.c_str()];
+                res.detailSummary = res.projectionNote;
+            }
         } else if (ext == ".sog" || fname == "meta.json") {
             res.kind = @"SOG";
             res.isTrainedScene = YES;
@@ -1767,7 +1871,36 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         [nsPrev addObject:[NSString stringWithUTF8String:s.c_str()]];
     }
     res.previewImagePaths = nsPrev;
+    if (res.isUnposedImages && !previews.empty()) {
+        const auto proj = igs_metal::probe_photo_projection(previews.front(), true);
+        res.projectionKind = [NSString stringWithUTF8String:igs_metal::projection_kind_name(proj.kind)];
+        if (proj.kind == igs_metal::ProjectionKind::Equirectangular) {
+            res.projectionNote = proj.from_tag ? @"360° equirectangular photos (tagged)" : @"360° equirectangular photos (detected)";
+        } else if (proj.kind == igs_metal::ProjectionKind::Fisheye) {
+            res.projectionNote = proj.is_circular_fisheye ? @"Circular fisheye photos detected" : @"Fisheye photos detected";
+        } else if (proj.kind == igs_metal::ProjectionKind::Unsupported) {
+            res.projectionNote = [NSString stringWithUTF8String:proj.reject_reason.c_str()];
+        }
+    }
     return res;
+}
+
++ (NSDictionary<NSString *, id> *)probeProjectionAtPath:(NSString *)path allowHeuristic:(BOOL)allowHeuristic {
+    if (!path || path.length == 0) {
+        return @{@"kind": @"flat", @"fromTag": @NO, @"isCircular": @NO, @"circleCx": @0.5, @"circleCy": @0.5, @"circleRadius": @0.0, @"focal35": @0.0, @"lensName": @"", @"rejectReason": @""};
+    }
+    const auto proj = igs_metal::probe_media_projection([path UTF8String], allowHeuristic == YES);
+    return @{
+        @"kind": [NSString stringWithUTF8String:igs_metal::projection_kind_name(proj.kind)],
+        @"fromTag": @(proj.from_tag),
+        @"isCircular": @(proj.is_circular_fisheye),
+        @"circleCx": @(proj.circle_cx),
+        @"circleCy": @(proj.circle_cy),
+        @"circleRadius": @(proj.circle_radius),
+        @"focal35": @(proj.focal35_mm),
+        @"lensName": [NSString stringWithUTF8String:proj.lens_name.c_str()],
+        @"rejectReason": [NSString stringWithUTF8String:proj.reject_reason.c_str()],
+    };
 }
 
 - (void)_resetOrbitTargetFromEditBounds {
@@ -1966,6 +2099,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         tc.lambda_normal = config.lambdaNormal;
         tc.lambda_distort = config.lambdaDistort;
         tc.use_bilagrid = config.useBilaGrid;
+        tc.use_ppisp = config.usePPISP;
         tc.use_appearance = config.useAppearance;
         tc.use_mcmc = config.useMCMC;
         tc.mcmc_cap = std::max(1000u, config.mcmcCap);
@@ -2200,7 +2334,8 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
                 _trainPPs[i] = {tv[i].camera.cx_offset_frac, tv[i].camera.cy_offset_frac};
             }
         }
-        igs_metal::OwnedGaussianData owned = read_rasterizer_owned(*_rast, is_2d);
+        igs_metal::OwnedGaussianData owned = read_rasterizer_owned(
+            *_rast, is_2d, _live->trainer().ppisp_enabled() ? &_live->trainer().ppisp_state() : nullptr);
         _live.reset();
         _cachedGTTex = nil;
         _cachedGTCamIndex = -1;
@@ -2358,7 +2493,8 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         const uint8_t* uploadPtr = srcBGRA.data();
         std::vector<uint8_t> resampledBGRA;
         if (dstW != w || dstH != hh) {
-            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (!cs) cs = CGColorSpaceCreateDeviceRGB();
             const CGBitmapInfo bmpInfo = static_cast<uint32_t>(kCGImageAlphaPremultipliedFirst) |
                                          static_cast<uint32_t>(kCGBitmapByteOrder32Little);
             CGContextRef srcCtx = CGBitmapContextCreate(
@@ -2766,7 +2902,8 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     if (_live) {
         _live->trainer().flush_async();
         _rast->flush_pending_texture();
-        src = read_rasterizer_owned(*_rast, _rast->is_2dgs());
+        src = read_rasterizer_owned(
+            *_rast, _rast->is_2dgs(), _live->trainer().ppisp_enabled() ? &_live->trainer().ppisp_state() : nullptr);
     } else if (_edit.has_base) {
         _edit.build_transformed(src);
     } else {

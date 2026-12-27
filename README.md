@@ -243,6 +243,7 @@ Additional upstream projects, papers, and inspirations integrated or referenced 
 - [**PlayCanvas SOG v3**](https://github.com/playcanvas/splat-transform) — Compressed Gaussian scene format & over-unity opacity profile
 - [**Niantic Scaniverse SPZ**](https://github.com/nianticlabs/spz) — Compact `.spz` v2 format
 - [**Brush**](https://github.com/ArthurBrussee/brush) & [**Gossamer**](https://github.com/Fabric-Project/Gossamer) — Quality schedule, parallel tile slicing, UI & calibration inspirations
+- [**NVIDIA PPISP**](https://github.com/nv-tlabs/ppisp) (Apache-2.0) — Physically-based per-photo/per-lens exposure, vignetting, color homography & tone curve ISP model
 - **3D Gaussian Splatting**, **Mip-Splatting**, **2DGS**, **3DGS-MCMC**, **BilaGrid**, **Depth Anything V3**, **VGGT-1B**, **BiRefNet**, and **SAD-GS**
 
 ## License

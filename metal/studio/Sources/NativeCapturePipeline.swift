@@ -393,6 +393,7 @@ enum NativeCapturePipeline {
         outDir: URL,
         fps: Double,
         maxFrames: Int,
+        isEquirectangular: Bool = false,
         cancelToken: NativePipelineCancelToken,
         onStatus: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void
@@ -411,11 +412,13 @@ enum NativeCapturePipeline {
         var durCM = CMTime.zero
         var videoTrack: AVAssetTrack?
         var natSize = CGSize.zero
+        var canUseCursors = false
         Task {
             durCM = (try? await asset.load(.duration)) ?? .zero
             if let t = try? await asset.loadTracks(withMediaType: .video).first {
                 videoTrack = t
                 natSize = (try? await t.load(.naturalSize)) ?? .zero
+                canUseCursors = (try? await t.load(.canProvideSampleCursors)) ?? false
             }
             metaSem.signal()
         }
@@ -425,11 +428,113 @@ enum NativeCapturePipeline {
             throw NativePipelineError.message("Video duration could not be read from \(videoURL.lastPathComponent)")
         }
 
-        // Fast single-pass Y-plane motion & sharpness scan (640 px max) via AVAssetReader.
+        // Fast single-pass Y-plane motion & sharpness scan:
+        // Use keyframe sample-cursor fast scan for 4K+/360° long videos (avoids decoding every frame).
         var selectedTimes: [CMTime] = []
         var totalWay: Float = 0.0
         var scannedCount = 0
-        if let track = videoTrack, natSize.width > 0, natSize.height > 0,
+        let useKeyframeScan = (max(natSize.width, natSize.height) >= 3840 || isEquirectangular) && durSec >= 8.0
+        if useKeyframeScan, let track = videoTrack {
+            onStatus("Scanning video keyframes…")
+            var syncTimes: [CMTime] = []
+            if canUseCursors, let cursor = track.makeSampleCursorAtFirstSampleInDecodeOrder() {
+                repeat {
+                    if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
+                    if cursor.currentSampleSyncInfo.sampleIsFullSync.boolValue {
+                        syncTimes.append(cursor.presentationTimeStamp)
+                    }
+                } while cursor.stepInDecodeOrder(byCount: 1) == 1
+            }
+            let minNeeded = min(Int(durSec * 2.0), maxFrames * 2)
+            if syncTimes.count < max(2, minNeeded) {
+                let nEven = min(400, max(2, max(maxFrames * 2, Int(durSec * 2.0))))
+                syncTimes = (0..<nEven).map { idx in
+                    CMTime(seconds: (Double(idx) + 0.5) * durSec / Double(nEven), preferredTimescale: 600)
+                }
+            }
+            let maxCandidates = 400
+            let candCount = min(syncTimes.count, maxCandidates)
+            let candTimes: [CMTime] = (0..<candCount).map { syncTimes[$0 * syncTimes.count / candCount] }
+            onLog(String(format: "[native] Keyframe fast scan: %d candidate frames (%.0fx%.0f, %.1fs, equirect=%@)",
+                         candTimes.count, natSize.width, natSize.height, durSec, isEquirectangular ? "yes" : "no"))
+
+            // Decode candidates downscaled to 640px across 4 concurrent generators in chunks of 32.
+            var decoded: [CGImage?] = Array(repeating: nil, count: candTimes.count)
+            let decodeLock = NSLock()
+            let chunkSize = 32
+            for start in stride(from: 0, to: candTimes.count, by: chunkSize) {
+                if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
+                let end = min(candTimes.count, start + chunkSize)
+                let pct = Int((Double(start) / Double(max(1, candTimes.count))) * 100.0)
+                onStatus("Scanning keyframes (\(pct)%)…")
+                let workers = min(4, end - start)
+                let group = DispatchGroup()
+                let sliceCount = end - start
+                for wIdx in 0..<workers {
+                    group.enter()
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        defer { group.leave() }
+                        let g = AVAssetImageGenerator(asset: asset)
+                        g.appliesPreferredTrackTransform = true
+                        g.maximumSize = CGSize(width: 640, height: 640)
+                        g.requestedTimeToleranceBefore = CMTime(seconds: 0.25, preferredTimescale: 600)
+                        g.requestedTimeToleranceAfter = CMTime(seconds: 0.25, preferredTimescale: 600)
+                        var idx = wIdx
+                        while idx < sliceCount {
+                            if cancelToken.isCancelled { break }
+                            let gIdx = start + idx
+                            let sem = DispatchSemaphore(value: 0)
+                            var got: CGImage?
+                            g.generateCGImageAsynchronously(for: candTimes[gIdx]) { cg, _, _ in
+                                got = cg
+                                sem.signal()
+                            }
+                            sem.wait()
+                            decodeLock.lock()
+                            decoded[gIdx] = got
+                            decodeLock.unlock()
+                            idx += workers
+                        }
+                    }
+                }
+                group.wait()
+            }
+            if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
+
+            var scanned: [(time: CMTime, way: Float, sharpness: Float)] = []
+            var prevGrid: [Int32]?
+            var way: Float = 0.0
+            let graySpace = CGColorSpaceCreateDeviceGray()
+            let travelFloor: Float = isEquirectangular ? 0.0005 : 0.0
+            for (idx, optCG) in decoded.enumerated() {
+                guard let cg = optCG else { continue }
+                let iw = max(16, min(640, cg.width))
+                let ih = max(16, min(640, cg.height))
+                var gray = [UInt8](repeating: 0, count: iw * ih)
+                if let gCtx = CGContext(data: &gray, width: iw, height: ih, bitsPerComponent: 8,
+                                        bytesPerRow: iw, space: graySpace,
+                                        bitmapInfo: CGImageAlphaInfo.none.rawValue) {
+                    gCtx.interpolationQuality = .low
+                    gCtx.draw(cg, in: CGRect(x: 0, y: 0, width: iw, height: ih))
+                    gray.withUnsafeBufferPointer { bp in
+                        guard let base = bp.baseAddress else { return }
+                        let grid = yPlaneMotionGrid(base: base, width: iw, height: ih, stride: iw)
+                        let sharp = yPlaneLaplacianVariance(base: base, width: iw, height: ih, stride: iw)
+                        if let prev = prevGrid {
+                            way += max(travelFloor, estimateGridTravel(prev: prev, cur: grid))
+                        }
+                        prevGrid = grid
+                        scanned.append((time: candTimes[idx], way: way, sharpness: sharp))
+                    }
+                }
+            }
+            scannedCount = scanned.count
+            totalWay = way
+            if scanned.count >= 2 && totalWay >= 0.03 {
+                let idxs = selectMotionSpacedFrames(frames: scanned, maxFrames: maxFrames, minFrames: min(maxFrames, isEquirectangular ? 24 : 60))
+                selectedTimes = idxs.map { scanned[$0].time }
+            }
+        } else if let track = videoTrack, natSize.width > 0, natSize.height > 0,
            let reader = try? AVAssetReader(asset: asset) {
             let scale = min(1.0, 640.0 / max(natSize.width, natSize.height))
             let rw = max(16, Int(natSize.width * scale / 2.0) * 2)
@@ -878,7 +983,7 @@ enum NativeCapturePipeline {
             if let rCtx = CGContext(
                 data: &rgba, width: w, height: h,
                 bitsPerComponent: 8, bytesPerRow: w * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
+                space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
             ), let mCtx = CGContext(
                 data: &mask, width: w, height: h,
@@ -928,7 +1033,7 @@ enum NativeCapturePipeline {
                 if let ctx = CGContext(
                     data: nil, width: w, height: h,
                     bitsPerComponent: 8, bytesPerRow: 0,
-                    space: CGColorSpaceCreateDeviceRGB(),
+                    space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
                     bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
                 ) {
                     ctx.interpolationQuality = .high
@@ -1015,6 +1120,7 @@ enum NativeCapturePipeline {
         minRegFrac: Double,
         sfmImagesDir: URL?,
         pairsFile: URL? = nil,
+        rigManifestURL: URL? = nil,
         roughPosesJSON: URL? = nil,
         cancelToken: NativePipelineCancelToken,
         onStatus: @escaping (String) -> Void,
@@ -1050,6 +1156,7 @@ enum NativeCapturePipeline {
         let meta = workDir.appendingPathComponent("plinth_meta.json")
         if fm.fileExists(atPath: meta.path) { args += ["--plinth-meta", meta.path] }
         if let pf = pairsFile, fm.fileExists(atPath: pf.path) { args += ["--pairs-file", pf.path] }
+        if let rm = rigManifestURL, fm.fileExists(atPath: rm.path) { args += ["--rig-manifest", rm.path] }
         if let rp = roughPosesJSON, fm.fileExists(atPath: rp.path) { args += ["--rough-poses", rp.path] }
 
         let rc = try runSubprocess(executable: sfmBin, arguments: args, cancelToken: cancelToken) { line in
@@ -1088,6 +1195,12 @@ enum NativeCapturePipeline {
         try? fm.removeItem(at: oldImgs)
         try fm.moveItem(at: imgDir, to: oldImgs)
         try fm.moveItem(at: csOut.appendingPathComponent("images"), to: imgDir)
+        let remappedRig = csOut.appendingPathComponent("rig_manifest.json")
+        if fm.fileExists(atPath: remappedRig.path) {
+            let dstRig = workDir.appendingPathComponent("rig_manifest.json")
+            try? fm.removeItem(at: dstRig)
+            try? fm.moveItem(at: remappedRig, to: dstRig)
+        }
         if sfmImagesDir != nil {
             restoreUnmaskedImages(workDir: workDir, origImgDir: oldImgs, nameMapURL: nameMap)
         }
@@ -1130,6 +1243,8 @@ enum NativeCapturePipeline {
         matcher: String,
         ordered: Bool,
         maskPath: URL?,
+        rigManifestURL: URL? = nil,
+        pairsFileURL: URL? = nil,
         cancelToken: NativePipelineCancelToken,
         onStatus: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void,
@@ -1173,7 +1288,22 @@ enum NativeCapturePipeline {
         var minDistByName: [String: Double] = [:]
         var usedVisionPairs = false
         onProgress?("matching", 0, 1)
-        let wantDesktopVision = (matcher == "vision-pairs" && nFrames >= 3) || (matcher == "auto" && !ordered && nFrames > 32)
+        if let rpf = pairsFileURL, fm.fileExists(atPath: rpf.path) {
+            onStatus("Matching rig-guided pairs (\(caps.isMetal ? "Metal" : "CPU"))…")
+            let miArgs = [
+                "matches_importer",
+                "--database_path", dbURL.path,
+                "--match_list_path", rpf.path,
+                "--match_type", "pairs",
+            ] + (caps.isMetal ? ["--FeatureMatching.use_gpu", "1", "--FeatureMatching.guided_matching", "1"] : [])
+            let miRC = try runSubprocess(executable: colmapBin, arguments: miArgs, cancelToken: cancelToken, onLine: onLog)
+            if miRC == 0 {
+                usedVisionPairs = true
+            } else {
+                onLog("[native] WARNING: rig pairs matches_importer exited \(miRC); falling back to default matcher")
+            }
+        }
+        let wantDesktopVision = !usedVisionPairs && ((matcher == "vision-pairs" && nFrames >= 3) || (matcher == "auto" && !ordered && nFrames > 32))
         if wantDesktopVision {
             let urls = NativeCoreMLRunner.discoverImages(in: imgDir).map { $0.url }
             if urls.count >= 3 && (matcher == "vision-pairs" || urls.count > 32) {
@@ -1293,19 +1423,20 @@ enum NativeCapturePipeline {
         let sparse0 = sparseDir.appendingPathComponent("0")
         onSparseSnapshot?(sparse0, imgDir, false)
 
-        if refinePP || poseRetry {
+        if refinePP || poseRetry || rigManifestURL != nil {
             if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
-            onStatus("Refining (cx, cy) & outlier poses…")
+            onStatus(rigManifestURL != nil ? "Refining rigid rig poses & coupled BA…" : "Refining (cx, cy) & outlier poses…")
             onProgress?("refining", 0, 1)
             if let rr = try? IGSStudioEngine.refineColmapSparse(
                 atPath: workDir.path,
                 refinePrincipalPoint: refinePP,
                 poseRetry: poseRetry,
+                rigManifestPath: rigManifestURL?.path,
                 shouldCancel: { cancelToken.isCancelled }
             ) {
-                onLog(String(format: "[native] SfM refine: retried=%@ recovered=%@ pruned=%@ reproj=%.3f->%.3f max_pp=%.2fpx",
+                onLog(String(format: "[native] SfM refine: retried=%@ recovered=%@ rig_completed=%@ pruned=%@ reproj=%.3f->%.3f max_pp=%.2fpx",
                              "\(rr["retried_cameras"] ?? 0)", "\(rr["recovered_cameras"] ?? 0)",
-                             "\(rr["pruned_observations"] ?? 0)",
+                             "\(rr["rig_completed_views"] ?? 0)", "\(rr["pruned_observations"] ?? 0)",
                              (rr["mean_reproj_before"] as? Double) ?? 0.0,
                              (rr["mean_reproj_after"] as? Double) ?? 0.0,
                              (rr["max_pp_shift_px"] as? Double) ?? 0.0))
@@ -1404,22 +1535,89 @@ enum NativeCapturePipeline {
             )
         }
 
-        // 2. Stage video frames or unposed photos (+ Plinth HEIC depth/gravity extraction)
+        // 2. Stage video frames or unposed photos (+ projection check & Plinth HEIC depth/gravity extraction)
+        let sfmMetal = findBundledBinary("instantgs-sfm-metal")
+        let colmapBin = findColmapBinary()
+        var effectiveLensKind = "flat"
+        var circleCx: Float = 0.5, circleCy: Float = 0.5, circleR: Float = 0.0
+        var focal35: Double = 0.0
+        switch preprocess.lensMode {
+        case .normal:
+            effectiveLensKind = "flat"
+        case .fisheye:
+            effectiveLensKind = "fisheye"
+        case .equirectangular:
+            effectiveLensKind = "equirectangular"
+        case .auto:
+            let samplePath: String? = isVideo
+                ? src.path
+                : NativeCoreMLRunner.discoverImages(in: src).first?.url.path
+            if let sp = samplePath {
+                let info = IGSStudioEngine.probeProjection(atPath: sp, allowHeuristic: true)
+                let pk = (info["kind"] as? String) ?? "flat"
+                if pk == "unsupported" {
+                    let reason = (info["rejectReason"] as? String) ?? "Unsupported projection/stereo media format."
+                    throw NativePipelineError.message(reason)
+                }
+                effectiveLensKind = pk
+                if (info["isCircular"] as? Bool) == true {
+                    circleCx = Float((info["circleCx"] as? NSNumber)?.doubleValue ?? 0.5)
+                    circleCy = Float((info["circleCy"] as? NSNumber)?.doubleValue ?? 0.5)
+                    circleR = Float((info["circleRadius"] as? NSNumber)?.doubleValue ?? 0.0)
+                }
+                focal35 = (info["focal35"] as? NSNumber)?.doubleValue ?? 0.0
+            }
+        }
+        let isWideRig = (effectiveLensKind == "equirectangular" || effectiveLensKind == "fisheye")
+        let isEquirect = (effectiveLensKind == "equirectangular")
+        if isWideRig {
+            onLog("[native] Wide-lens mode: \(effectiveLensKind) (mode=\(preprocess.lensMode.rawValue))")
+        }
+
         let workDir: URL
-        let nImgs: Int
+        var nImgs: Int
         let ordered: Bool
         var sharpnessByName: [String: Double] = [:]
         var minFeatureDistByName: [String: Double] = [:]
+        let viewsPerFrame = isEquirect ? 6 : (isWideRig ? 5 : 1)
+        let willUseColmapSparseLimit: Bool
+        switch preprocess.poseBackend {
+        case .colmapMetal, .glomap, .colmap:
+            willUseColmapSparseLimit = false
+        case .colmapSparse, .vggtmuHybrid, .da3, .vggt:
+            willUseColmapSparseLimit = true
+        case .auto:
+            willUseColmapSparseLimit = (colmapBin == nil)
+        }
+        let maxSourceFramesForBackend = isWideRig
+            ? (willUseColmapSparseLimit ? max(2, 256 / viewsPerFrame) : (isEquirect ? 80 : 120))
+            : preprocess.maxFrames
+
         if isVideo {
+            let capFrames = isWideRig ? min(preprocess.maxFrames, maxSourceFramesForBackend) : preprocess.maxFrames
+            if isWideRig && capFrames < preprocess.maxFrames {
+                onLog("[native] Capping \(effectiveLensKind) video frames to \(capFrames) (<= \(capFrames * viewsPerFrame) views for selected backend)")
+            }
             let res = try extractSharpVideoFrames(
                 videoURL: src, outDir: outDir, fps: preprocess.videoFPS,
-                maxFrames: preprocess.maxFrames, cancelToken: cancelToken,
+                maxFrames: capFrames, isEquirectangular: isEquirect, cancelToken: cancelToken,
                 onStatus: onStatus, onLog: onLog
             )
             workDir = res.workDir; nImgs = res.frameCount; ordered = true
         } else {
+            let effectivePhotoMax: Int
+            if isWideRig && willUseColmapSparseLimit {
+                effectivePhotoMax = preprocess.photoMaxFrames > 0
+                    ? min(preprocess.photoMaxFrames, maxSourceFramesForBackend)
+                    : maxSourceFramesForBackend
+                if effectivePhotoMax < preprocess.photoMaxFrames || preprocess.photoMaxFrames == 0 {
+                    onLog("[native] Capping \(effectiveLensKind) source photos to \(effectivePhotoMax) (<= \(effectivePhotoMax * viewsPerFrame) views for ColmapSparse)")
+                }
+            } else {
+                effectivePhotoMax = preprocess.photoMaxFrames
+            }
             let res = try prepareUnposedImages(
-                srcDir: src, outDir: outDir, maxFrames: preprocess.photoMaxFrames,
+                srcDir: src, outDir: outDir, maxFrames: effectivePhotoMax,
                 blurFilter: preprocess.sfmBlurFilter, cancelToken: cancelToken,
                 onStatus: onStatus, onLog: onLog
             )
@@ -1427,9 +1625,50 @@ enum NativeCapturePipeline {
             sharpnessByName = res.sharpnessByName
         }
 
+        // 2b. Wide-lens GPU decomposition (360° -> 6 cube faces, fisheye -> up to 5 tangent views + masks)
+        var rigManifestURL: URL? = nil
+        var rigPairsURL: URL? = nil
+        var rigMasksDir: URL? = nil
+        if isWideRig {
+            let rawStage = workDir.appendingPathComponent("_wide_raw_images", isDirectory: true)
+            let imgDir = workDir.appendingPathComponent("images", isDirectory: true)
+            let masksOut = workDir.appendingPathComponent("masks", isDirectory: true)
+            try? fm.removeItem(at: rawStage)
+            try fm.moveItem(at: imgDir, to: rawStage)
+            try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
+            onStatus(isEquirect ? "Slicing 360° frames into cube faces on GPU…" : "Projecting fisheye frames into tangent views on GPU…")
+            let wRes = try IGSStudioEngine.prepareWideLensDataset(
+                fromImagesDir: rawStage.path,
+                outImagesDir: imgDir.path,
+                outMasksDir: masksOut.path,
+                workDir: workDir.path,
+                kind: effectiveLensKind,
+                maxFaceEdge: isEquirect ? 1280 : 1440,
+                ordered: ordered,
+                circleCx: circleCx,
+                circleCy: circleCy,
+                circleRadius: circleR,
+                focal35: focal35
+            )
+            try? fm.removeItem(at: rawStage)
+            if let rm = wRes["rig_manifest_path"] as? String, !rm.isEmpty {
+                rigManifestURL = URL(fileURLWithPath: rm)
+            }
+            if let rp = wRes["pairs_file_path"] as? String, !rp.isEmpty {
+                rigPairsURL = URL(fileURLWithPath: rp)
+            }
+            if let mc = (wRes["output_masks"] as? NSNumber)?.intValue, mc > 0 {
+                rigMasksDir = masksOut
+            }
+            if let ov = (wRes["output_views"] as? NSNumber)?.intValue, ov > 0 {
+                nImgs = ov
+            }
+            onLog("[native] \(wRes["message"] as? String ?? "Wide-lens decomposition complete")")
+        }
+
         // 3. Turntable mode: mask BEFORE posing (CoreML BiRefNet or built-in Apple Vision)
-        var prePoseMasks: URL?
-        if preprocess.turntableMode {
+        var prePoseMasks: URL? = rigMasksDir
+        if preprocess.turntableMode && !isWideRig {
             let trimmed = explicitMasksDir.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty && trimmed != "none" && fm.fileExists(atPath: trimmed) {
                 prePoseMasks = URL(fileURLWithPath: trimmed)
@@ -1451,9 +1690,8 @@ enum NativeCapturePipeline {
         }
 
         // 4. Pose estimation (ColmapSparse-Metal / desktop colmap-metal / GLOMAP / COLMAP)
-        let sfmMetal = findBundledBinary("instantgs-sfm-metal")
-        let colmapBin = findColmapBinary()
-        let camModel = preprocess.sfmCameraModel.rawValue
+        let camModel = isWideRig ? "PINHOLE" : preprocess.sfmCameraModel.rawValue
+        let effectiveSharedIntrinsics = isWideRig ? true : preprocess.sfmSharedIntrinsics
         let minRequired = max(2, Int(ceil(Double(nImgs) * preprocess.minRegFrac)))
         var finalMasksDir: URL? = prePoseMasks
         var regViews = 0
@@ -1607,6 +1845,14 @@ enum NativeCapturePipeline {
                             combinedPairs.append("\(imgURLs[lo].lastPathComponent) \(imgURLs[hi].lastPathComponent)")
                         }
                     }
+                    if let rp = rigPairsURL, let rpText = try? String(contentsOf: rp, encoding: .utf8) {
+                        for line in rpText.split(separator: "\n") {
+                            let cols = line.split(whereSeparator: { $0.isWhitespace })
+                            if cols.count >= 2 && !cols[0].hasPrefix("#") {
+                                appendPair(String(cols[0]), String(cols[1]))
+                            }
+                        }
+                    }
                     for p in rawPairs { appendPair(p.0, p.1) }
                     for p in visionPairs { appendPair(p.0, p.1) }
                     let effectivePairsFile: URL?
@@ -1620,14 +1866,15 @@ enum NativeCapturePipeline {
 
                     let res = try runColmapSparse(
                         workDir: workDir, cameraModel: camModel,
-                        sharedIntrinsics: preprocess.sfmSharedIntrinsics,
-                        multiLensGrouping: preprocess.sfmMultiLensGrouping,
-                        refinePP: preprocess.sfmRefinePrincipalPoint,
+                        sharedIntrinsics: effectiveSharedIntrinsics,
+                        multiLensGrouping: isWideRig ? false : preprocess.sfmMultiLensGrouping,
+                        refinePP: isWideRig ? false : preprocess.sfmRefinePrincipalPoint,
                         poseRetry: preprocess.sfmPoseRetry,
                         matcher: preprocess.sfmMatcher.rawValue,
                         minRegFrac: preprocess.minRegFrac,
                         sfmImagesDir: sfmDir,
                         pairsFile: effectivePairsFile,
+                        rigManifestURL: rigManifestURL,
                         roughPosesJSON: roughJSON,
                         cancelToken: cancelToken, onStatus: onStatus, onLog: onLog,
                         onProgress: onProgress, onSparseSnapshot: onSparseSnapshot
@@ -1672,14 +1919,15 @@ enum NativeCapturePipeline {
                     defer { if let pf = visionPairsURL { try? fm.removeItem(at: pf) } }
                     let res = try runColmapSparse(
                         workDir: workDir, cameraModel: camModel,
-                        sharedIntrinsics: preprocess.sfmSharedIntrinsics,
-                        multiLensGrouping: preprocess.sfmMultiLensGrouping,
-                        refinePP: preprocess.sfmRefinePrincipalPoint,
+                        sharedIntrinsics: effectiveSharedIntrinsics,
+                        multiLensGrouping: isWideRig ? false : preprocess.sfmMultiLensGrouping,
+                        refinePP: isWideRig ? false : preprocess.sfmRefinePrincipalPoint,
                         poseRetry: preprocess.sfmPoseRetry,
                         matcher: preprocess.sfmMatcher.rawValue,
                         minRegFrac: preprocess.minRegFrac,
                         sfmImagesDir: sfmDir,
-                        pairsFile: visionPairsURL,
+                        pairsFile: rigPairsURL ?? visionPairsURL,
+                        rigManifestURL: rigManifestURL,
                         cancelToken: cancelToken, onStatus: onStatus, onLog: onLog,
                         onProgress: onProgress, onSparseSnapshot: onSparseSnapshot
                     )
@@ -1705,12 +1953,14 @@ enum NativeCapturePipeline {
                         colmapBin: cm, workDir: workDir, nFrames: nImgs,
                         backend: preprocess.poseBackend.rawValue,
                         cameraModel: camModel,
-                        sharedIntrinsics: preprocess.sfmSharedIntrinsics,
-                        multiLensGrouping: preprocess.sfmMultiLensGrouping,
-                        refinePP: preprocess.sfmRefinePrincipalPoint,
+                        sharedIntrinsics: effectiveSharedIntrinsics,
+                        multiLensGrouping: isWideRig ? false : preprocess.sfmMultiLensGrouping,
+                        refinePP: isWideRig ? false : preprocess.sfmRefinePrincipalPoint,
                         poseRetry: preprocess.sfmPoseRetry,
                         matcher: preprocess.sfmMatcher.rawValue,
                         ordered: ordered, maskPath: mPath,
+                        rigManifestURL: rigManifestURL,
+                        pairsFileURL: rigPairsURL,
                         cancelToken: cancelToken, onStatus: onStatus, onLog: onLog,
                         onProgress: onProgress, onSparseSnapshot: onSparseSnapshot
                     )

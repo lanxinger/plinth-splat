@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Optional
 
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mkv", ".avi"}
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff"}
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff", ".exr"}
 SFM_CAMERA_MODELS = ("OPENCV", "OPENCV_FISHEYE", "SIMPLE_RADIAL", "RADIAL", "PINHOLE")
 
 
@@ -300,7 +300,7 @@ def discover_unposed_images(src: Path) -> list[Path]:
 def _convert_image_to_jpeg(src: Path, dst: Path) -> None:
     """Converts HEIC/HEIF/WebP/TIFF to JPEG, preferring macOS sips (preserves EXIF)."""
     sips = _find_tool("sips")
-    if sips and src.suffix.lower() in {".heic", ".heif", ".tif", ".tiff", ".webp"}:
+    if sips and src.suffix.lower() in {".heic", ".heif", ".tif", ".tiff", ".webp", ".exr"}:
         res = subprocess.run(
             [sips, "-s", "format", "jpeg", "-s", "formatOptions", "95", str(src), "--out", str(dst)],
             stdout=subprocess.DEVNULL,
@@ -772,7 +772,7 @@ def _stage_colmap_mask_dir(
         shutil.rmtree(out_mask_dir)
     out_mask_dir.mkdir(parents=True, exist_ok=True)
     manifest_map, by_stem = _build_mask_lookup(mask_dir)
-    exts = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff"}
+    exts = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff", ".exr"}
     matched = 0
     unmatched = 0
     for img_p in sorted(img_dir.iterdir(), key=lambda p: p.name):
@@ -815,7 +815,7 @@ def _create_masked_sfm_images(
         shutil.rmtree(out_img_dir)
     out_img_dir.mkdir(parents=True, exist_ok=True)
     manifest_map, by_stem = _build_mask_lookup(mask_dir)
-    exts = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff"}
+    exts = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff", ".exr"}
     resolved_masks: list[Optional[Path]] = []
     for img_p in sorted(img_dir.iterdir(), key=lambda p: p.name):
         if not img_p.is_file() or img_p.suffix.lower() not in exts:
@@ -2414,7 +2414,7 @@ def _discover_dataset_images(dataset_dir: Path) -> list[tuple[str, Path]]:
         img_dir = dataset_dir / cand_name
         if img_dir.is_dir():
             for p in sorted(img_dir.rglob("*")):
-                if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff"}:
+                if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".exr"}:
                     rel = p.relative_to(img_dir).with_suffix("").as_posix()
                     results.append((rel, p))
             if results:

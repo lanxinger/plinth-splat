@@ -259,9 +259,27 @@ enum SfMMatcher: String, CaseIterable, Identifiable {
     }
 }
 
+enum LensMode: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case normal = "normal"
+    case fisheye = "fisheye"
+    case equirectangular = "equirectangular"
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .auto: return "Auto"
+        case .normal: return "Normal"
+        case .fisheye: return "Fisheye"
+        case .equirectangular: return "360° Equirect"
+        }
+    }
+}
+
 struct PreprocessOptions {
     var videoFPS: Double = 2.0
     var maxFrames: Int = 150
+    var lensMode: LensMode = .auto
     var photoMaxFrames: Int = 0
     var poseBackend: PoseBackend = .auto
     var sfmCameraModel: SfMCameraModel = .opencv
@@ -302,6 +320,7 @@ struct TrainingParams {
     var lowVramMB: Int = 0
     var useMipSplatting: Bool = true
     var useBilaGrid: Bool = true
+    var usePPISP: Bool = false
     var useAppearance: Bool = false
     var use2DGS: Bool = false
     var lambdaNormal: Double = 0.0
