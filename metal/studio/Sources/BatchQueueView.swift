@@ -239,7 +239,7 @@ struct BatchQueueView: View {
                         )
                     }
                     .buttonStyle(PlinthPrimaryButtonStyle(compact: true))
-                    .disabled(vm.batchItems.isEmpty || (!batchExportSOG && !batchExportUSDZ && !batchExportMP4))
+                    .disabled(!vm.batchItems.contains { $0.status != .done } || (!batchExportSOG && !batchExportUSDZ && !batchExportMP4))
                 }
             }
         }

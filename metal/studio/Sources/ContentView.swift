@@ -49,16 +49,15 @@ struct ContentView: View {
             }
             return true
         }
-        .alert(
-            "Plinth Splat",
-            isPresented: Binding(
-                get: { vm.lastError != nil },
-                set: { if !$0 { vm.lastError = nil } }
-            )
+        .modifier(StudioAlertsModifier(vm: vm, active: !vm.hasModalSheet))
+        .dismissalConfirmationDialog(
+            vm.quitRisk?.title ?? "",
+            shouldPresent: vm.quitRisk != nil && !vm.quitConfirmed
         ) {
-            Button("OK", role: .cancel) { vm.lastError = nil }
+            Button("Quit Anyway", role: .destructive) { vm.confirmQuit() }
+            Button(vm.quitRisk?.keepLabel ?? "Cancel", role: .cancel) {}
         } message: {
-            Text(vm.lastError ?? "")
+            Text(vm.quitRisk?.message ?? "")
         }
         .sheet(isPresented: $vm.showLiveExportSheet) {
             VStack(alignment: .leading, spacing: 12) {
@@ -76,13 +75,49 @@ struct ContentView: View {
             }
             .padding(18)
             .frame(width: 340, height: 560)
+            .modifier(StudioAlertsModifier(vm: vm, active: true))
         }
         .sheet(isPresented: $vm.showBatchQueue) {
             BatchQueueView(vm: vm)
+                .modifier(StudioAlertsModifier(vm: vm, active: true))
         }
         .sheet(isPresented: $vm.showModelsSheet) {
             ModelsManagerView(vm: vm)
+                .modifier(StudioAlertsModifier(vm: vm, active: true))
         }
+    }
+}
+
+private struct StudioAlertsModifier: ViewModifier {
+    @ObservedObject var vm: StudioViewModel
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .alert(
+                "Plinth Splat",
+                isPresented: Binding(
+                    get: { active && vm.lastError != nil },
+                    set: { if !$0 { vm.lastError = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { vm.lastError = nil }
+            } message: {
+                Text(vm.lastError ?? "")
+            }
+            .alert(
+                vm.discardPrompt?.risk.title ?? "",
+                isPresented: Binding(
+                    get: { active && vm.discardPrompt != nil },
+                    set: { if !$0 { vm.discardPrompt = nil } }
+                ),
+                presenting: vm.discardPrompt
+            ) { prompt in
+                Button(prompt.risk.confirmLabel, role: .destructive) { vm.performDiscard(prompt.action) }
+                Button(prompt.risk.keepLabel, role: .cancel) {}
+            } message: { prompt in
+                Text(prompt.risk.message)
+            }
     }
 }
 

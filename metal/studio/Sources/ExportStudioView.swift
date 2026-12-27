@@ -191,7 +191,7 @@ struct ExportStudioInspectorView: View {
                         if vm.isExporting { ProgressView().controlSize(.small).tint(PlinthDesign.purple) }
                         Text(vm.exportStatusText)
                             .font(PlinthDesign.bodyFont(11))
-                            .foregroundStyle(PlinthDesign.secondaryText)
+                            .foregroundStyle(vm.exportHadFailures ? PlinthDesign.coral : PlinthDesign.secondaryText)
                         Spacer()
                     }
                 }

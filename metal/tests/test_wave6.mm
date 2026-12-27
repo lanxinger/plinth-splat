@@ -169,20 +169,30 @@ void read_instantgs_ply(
     if (!f) throw std::runtime_error("Failed to open PLY: " + path);
     std::string line;
     size_t count = 0;
+    size_t f_rest_cnt = 0;
     while (std::getline(f, line)) {
         if (line.rfind("element vertex ", 0) == 0) count = std::stoull(line.substr(15));
+        if (line.rfind("property float f_rest_", 0) == 0) ++f_rest_cnt;
         if (line == "end_header") break;
     }
-    xyz.resize(count * 3); dc.resize(count * 3); rest.resize(count * 45);
+    check(f_rest_cnt <= 45u && (f_rest_cnt % 3u) == 0u, "unexpected f_rest property count in PLY");
+    const size_t sh_dim = f_rest_cnt / 3u;
+    xyz.resize(count * 3); dc.resize(count * 3); rest.assign(count * 45, 0.0f);
     op.resize(count); sc.resize(count * 3); rot.resize(count * 4);
     for (size_t i = 0; i < count; ++i) {
         f.read(reinterpret_cast<char*>(xyz.data() + 3 * i), 12);
         f.read(reinterpret_cast<char*>(dc.data() + 3 * i), 12);
-        f.read(reinterpret_cast<char*>(rest.data() + 45 * i), 180);
+        if (sh_dim > 0u) {
+            for (size_t ch = 0u; ch < 3u; ++ch) {
+                f.read(reinterpret_cast<char*>(rest.data() + 45 * i + ch * 15),
+                       static_cast<std::streamsize>(sh_dim * sizeof(float)));
+            }
+        }
         f.read(reinterpret_cast<char*>(op.data() + i), 4);
         f.read(reinterpret_cast<char*>(sc.data() + 3 * i), 12);
         f.read(reinterpret_cast<char*>(rot.data() + 4 * i), 16);
     }
+    check(bool(f), "failed reading PLY vertex data");
 }
 
 void test_1_mip_splatting_filter_fd_and_baked_ply(MetalContext& ctx) {
