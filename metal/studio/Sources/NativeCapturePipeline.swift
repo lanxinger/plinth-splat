@@ -1845,6 +1845,14 @@ enum NativeCapturePipeline {
                             combinedPairs.append("\(imgURLs[lo].lastPathComponent) \(imgURLs[hi].lastPathComponent)")
                         }
                     }
+                    if let rp = rigPairsURL, let rpText = try? String(contentsOf: rp, encoding: .utf8) {
+                        for line in rpText.split(separator: "\n") {
+                            let cols = line.split(whereSeparator: { $0.isWhitespace })
+                            if cols.count >= 2 && !cols[0].hasPrefix("#") {
+                                appendPair(String(cols[0]), String(cols[1]))
+                            }
+                        }
+                    }
                     for p in rawPairs { appendPair(p.0, p.1) }
                     for p in visionPairs { appendPair(p.0, p.1) }
                     let effectivePairsFile: URL?
@@ -1858,14 +1866,15 @@ enum NativeCapturePipeline {
 
                     let res = try runColmapSparse(
                         workDir: workDir, cameraModel: camModel,
-                        sharedIntrinsics: preprocess.sfmSharedIntrinsics,
-                        multiLensGrouping: preprocess.sfmMultiLensGrouping,
-                        refinePP: preprocess.sfmRefinePrincipalPoint,
+                        sharedIntrinsics: effectiveSharedIntrinsics,
+                        multiLensGrouping: isWideRig ? false : preprocess.sfmMultiLensGrouping,
+                        refinePP: isWideRig ? false : preprocess.sfmRefinePrincipalPoint,
                         poseRetry: preprocess.sfmPoseRetry,
                         matcher: preprocess.sfmMatcher.rawValue,
                         minRegFrac: preprocess.minRegFrac,
                         sfmImagesDir: sfmDir,
                         pairsFile: effectivePairsFile,
+                        rigManifestURL: rigManifestURL,
                         roughPosesJSON: roughJSON,
                         cancelToken: cancelToken, onStatus: onStatus, onLog: onLog,
                         onProgress: onProgress, onSparseSnapshot: onSparseSnapshot

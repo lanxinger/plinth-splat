@@ -9,9 +9,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -446,6 +448,18 @@ bool probe_mp4_moov_boxes(const std::string& path, ProjectionProbeResult& out) {
     return false;
 }
 
+bool parse_gpano_dim(const std::string& s, double& out) {
+    if (s.empty()) return false;
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || errno == ERANGE || !std::isfinite(v)) return false;
+    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (*end != '\0' || v <= 0.0) return false;
+    out = v;
+    return true;
+}
+
 }  // namespace
 
 const char* projection_kind_name(ProjectionKind kind) {
@@ -493,17 +507,27 @@ ProjectionProbeResult probe_photo_projection(const std::string& path, bool allow
                 res.from_tag = true;
                 if (gp_proj == "equirectangular") {
                     bool partial = false;
+                    bool invalid_dims = false;
                     if (!gp_crop_w.empty() && !gp_full_w.empty()) {
-                        const double cw = std::stod(gp_crop_w);
-                        const double fw = std::stod(gp_full_w);
-                        if (fw > 0.0 && cw < fw * 0.99) partial = true;
+                        double cw = 0.0, fw = 0.0;
+                        if (!parse_gpano_dim(gp_crop_w, cw) || !parse_gpano_dim(gp_full_w, fw)) {
+                            invalid_dims = true;
+                        } else if (cw < fw * 0.99) {
+                            partial = true;
+                        }
                     }
-                    if (!gp_crop_h.empty() && !gp_full_h.empty()) {
-                        const double ch = std::stod(gp_crop_h);
-                        const double fh = std::stod(gp_full_h);
-                        if (fh > 0.0 && ch < fh * 0.99) partial = true;
+                    if (!invalid_dims && !gp_crop_h.empty() && !gp_full_h.empty()) {
+                        double ch = 0.0, fh = 0.0;
+                        if (!parse_gpano_dim(gp_crop_h, ch) || !parse_gpano_dim(gp_full_h, fh)) {
+                            invalid_dims = true;
+                        } else if (ch < fh * 0.99) {
+                            partial = true;
+                        }
                     }
-                    if (partial) {
+                    if (invalid_dims) {
+                        res.kind = ProjectionKind::Unsupported;
+                        res.reject_reason = "Invalid GPano dimension metadata.";
+                    } else if (partial) {
                         res.kind = ProjectionKind::Unsupported;
                         res.reject_reason = "Partial equirectangular panorama (GPano crop < full sphere) is not supported.";
                     } else {

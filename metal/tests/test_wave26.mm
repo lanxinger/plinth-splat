@@ -13,6 +13,7 @@
 #include "metal/shaders/shader_types.h"
 #include "metal/training/metal_trainer.h"
 #include "metal/training/ppisp_state.h"
+#include "viewer/model.h"
 
 #include <algorithm>
 #include <array>
@@ -215,6 +216,26 @@ void test_sh_trimmed_ply(MetalContext& ctx, const fs::path& tmp) {
             }
         }
         check(max_err < 1.0e-6, "PLY channel-major SH round-trip error too large: " + std::to_string(max_err));
+
+        // Regression: viewer/model.cpp (igs::load_ply) must reopen SH-trimmed PLYs and expand to [P, 3, 15].
+        const igs::PlyGaussians vply = igs::load_ply(ply_path.string());
+        check(vply.count == int64_t(P), "viewer load_ply count mismatch for deg=" + std::to_string(deg));
+        check(vply.sh_degree == int(deg), "viewer load_ply sh_degree mismatch for deg=" + std::to_string(deg));
+        check(vply.f_rest.size() == size_t(P) * 45u,
+              "viewer load_ply f_rest size mismatch for deg=" + std::to_string(deg));
+        double v_max_err = 0.0;
+        for (uint32_t i = 0; i < P; ++i) {
+            for (uint32_t ch = 0; ch < 3u; ++ch) {
+                for (uint32_t c = 0; c < 15u; ++c) {
+                    const float got = vply.f_rest[size_t(i) * 45u + ch * 15u + c];
+                    const float exp_v = (c < dim) ? rest[size_t(i) * 45u + ch * 15u + c] : 0.0f;
+                    v_max_err = std::max(v_max_err, std::fabs(double(got - exp_v)));
+                }
+            }
+        }
+        check(v_max_err < 1.0e-6,
+              "viewer load_ply channel-major SH round-trip error too large for deg=" + std::to_string(deg) +
+              ": " + std::to_string(v_max_err));
     }
     std::printf("  OK (last size=%llu bytes)\n", static_cast<unsigned long long>(prev_sz));
 }
@@ -437,6 +458,38 @@ void test_projection_detection(const fs::path& tmp) {
             auto r = probe_photo_projection(gp_p.string(), false);
             if (partial) check(r.kind == ProjectionKind::Unsupported && r.from_tag, "GPano partial reject failed");
             else check(r.kind == ProjectionKind::Equirectangular && r.from_tag, "GPano full accept failed");
+        }
+
+        // Regression: malformed GPano dimension strings must return Unsupported without throwing.
+        struct BadGpanoCase {
+            const char* name;
+            CFStringRef full_w;
+            CFStringRef crop_w;
+            CFStringRef full_h;
+            CFStringRef crop_h;
+        };
+        const BadGpanoCase bad_cases[] = {
+            {"gpano_bad_nan_w.jpg", CFSTR("not_a_number"), CFSTR("4000"), CFSTR("2000"), CFSTR("2000")},
+            {"gpano_bad_overflow_h.jpg", CFSTR("4000"), CFSTR("4000"), CFSTR("1e9999"), CFSTR("2000")},
+        };
+        for (const auto& bc : bad_cases) {
+            CGMutableImageMetadataRef mm = CGImageMetadataCreateMutable();
+            CGImageMetadataRegisterNamespaceForPrefix(mm, CFSTR("http://ns.google.com/photos/1.0/panorama/"), CFSTR("GPano"), nullptr);
+            CGImageMetadataSetValueWithPath(mm, nullptr, CFSTR("GPano:ProjectionType"), CFSTR("equirectangular"));
+            CGImageMetadataSetValueWithPath(mm, nullptr, CFSTR("GPano:FullPanoWidthPixels"), bc.full_w);
+            CGImageMetadataSetValueWithPath(mm, nullptr, CFSTR("GPano:CroppedAreaImageWidthPixels"), bc.crop_w);
+            CGImageMetadataSetValueWithPath(mm, nullptr, CFSTR("GPano:FullPanoHeightPixels"), bc.full_h);
+            CGImageMetadataSetValueWithPath(mm, nullptr, CFSTR("GPano:CroppedAreaImageHeightPixels"), bc.crop_h);
+            const fs::path gp_p = tmp / bc.name;
+            CFURLRef url = (__bridge CFURLRef)[NSURL fileURLWithPath:[NSString stringWithUTF8String:gp_p.c_str()]];
+            CGImageDestinationRef dst = CGImageDestinationCreateWithURL(url, (__bridge CFStringRef)UTTypeJPEG.identifier, 1, nullptr);
+            CGImageDestinationAddImageAndMetadata(dst, img, mm, nullptr);
+            CGImageDestinationFinalize(dst);
+            CFRelease(dst);
+            CFRelease(mm);
+            auto r = probe_photo_projection(gp_p.string(), false);
+            check(r.kind == ProjectionKind::Unsupported && r.from_tag && !r.reject_reason.empty(),
+                  std::string("Malformed GPano failed to return Unsupported: ") + bc.name);
         }
         CGImageRelease(img);
     }

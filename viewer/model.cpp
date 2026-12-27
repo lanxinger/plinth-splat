@@ -21,7 +21,7 @@ namespace fs = std::filesystem;
 namespace igs {
 namespace {
 
-// GaussianModel.max_sh_degree: load_ply reads degree 3 only.
+// GaussianModel.max_sh_degree: load_ply reads trimmed SH degrees 0..3.
 constexpr int kShDegree = 3;
 // readColmapSceneInfo's llffhold with --eval.
 constexpr int kLlffHold = 8;
@@ -133,6 +133,7 @@ struct PlyFile {
     std::map<std::string, Column> columns;
     size_t stride = 0;
     int64_t count = -1, exponent_count = -1;
+    int exponent_props = 0;
 
     explicit PlyFile(const std::string& name) : path(name), file(name, std::ios::binary) {
         if (!file) fail_file(errno, path);
@@ -140,7 +141,6 @@ struct PlyFile {
         if (!std::getline(file, line) || line != "ply") fail_value(path, "first line", "ply", line);
         if (!std::getline(file, line) || line != "format binary_little_endian 1.0")
             fail_value(path, "second line", "format binary_little_endian 1.0", line);
-        int exponent_props = 0;
         while (std::getline(file, line)) {
             std::istringstream ls(line);
             std::string kind, a, b, extra;
@@ -166,7 +166,7 @@ struct PlyFile {
             if (!type) fail_value(path, "property type", "float, char or uchar", a);
             if (exponent_count >= 0) {
                 if (type != 'c' || b != "f_rest_" + std::to_string(exponent_props++))
-                    fail_value(path, "f_rest_exponent properties", "char f_rest_0..44 in order", a + " " + b);
+                    fail_value(path, "f_rest_exponent properties", "char f_rest_0..N-1 in order", a + " " + b);
             } else {
                 if (!columns.emplace(b, Column{type, stride}).second)
                     fail_value(path, "property names", "unique", b + " twice");
@@ -175,8 +175,8 @@ struct PlyFile {
         }
         if (!file || file.eof()) fail_value(path, "header", "closed by end_header", "the end of the file");
         if (!stride) fail_value(path, "vertex property count", "at least 1", "0");
-        if (exponent_count >= 0 && exponent_props != 45)
-            fail_value(path, "f_rest_exponent property count", "45", std::to_string(exponent_props));
+        if (exponent_count >= 0 && exponent_props != 9 && exponent_props != 24 && exponent_props != 45)
+            fail_value(path, "f_rest_exponent property count", "9, 24, or 45", std::to_string(exponent_props));
     }
 
     Column need(const std::string& name) const {
@@ -185,10 +185,21 @@ struct PlyFile {
         return it->second;
     }
 
-    int sh_degree() const {
+    int rest_count() const {
         int rest = 0;
         for (const auto& [name, column] : columns) rest += name.rfind("f_rest_", 0) == 0;
-        if (rest != 45) fail_value(path, "f_rest property count", "45", std::to_string(rest));
+        return rest;
+    }
+
+    int sh_degree() const {
+        const int rest = rest_count();
+        if (rest != 0 && rest != 9 && rest != 24 && rest != 45)
+            fail_value(path, "f_rest property count", "0, 9, 24, or 45", std::to_string(rest));
+        if (exponent_count >= 0 && exponent_props != rest)
+            fail_value(path, "f_rest_exponent property count", std::to_string(rest), std::to_string(exponent_props));
+        if (rest == 0) return 0;
+        if (rest == 9) return 1;
+        if (rest == 24) return 2;
         return kShDegree;
     }
 
@@ -199,12 +210,14 @@ struct PlyFile {
         if (remaining < 0 || size_t(count) > size_t(remaining) / stride)
             fail_value(path, "vertex data", std::to_string(count) + " rows of " + std::to_string(stride) + " bytes",
                        std::to_string(remaining) + " bytes");
-        const size_t bytes = count * stride;
-        const size_t blocks = exponent_count < 0 ? 0 : exponent_count;
-        if (blocks > (remaining - bytes) / 45)
-            fail_value(path, "f_rest_exponent data", std::to_string(blocks) + " rows of 45 bytes",
-                       std::to_string(remaining - bytes) + " bytes");
-        std::vector<unsigned char> data(bytes + blocks * 45);
+        const size_t bytes = size_t(count) * stride;
+        const size_t blocks = exponent_count < 0 ? 0 : size_t(exponent_count);
+        const size_t exp_stride = blocks > 0 ? size_t(exponent_props) : 0;
+        if (exp_stride > 0 && blocks > (size_t(remaining) - bytes) / exp_stride)
+            fail_value(path, "f_rest_exponent data",
+                       std::to_string(blocks) + " rows of " + std::to_string(exp_stride) + " bytes",
+                       std::to_string(size_t(remaining) - bytes) + " bytes");
+        std::vector<unsigned char> data(bytes + blocks * exp_stride);
         file.seekg(start);
         if (!file.read(reinterpret_cast<char*>(data.data()), data.size())) fail_file(errno, path);
         return data;
@@ -261,16 +274,38 @@ PlyGaussians load_ply(const std::string& path) {
                 if (type == 'f') {
                     std::memcpy(&v, p, sizeof(float));
                 } else {
-                    const auto exponent = data[h.count * h.stride + (r / 32) * 45 + k];
+                    const auto exponent = data[size_t(h.count) * h.stride + (r / 32) * offsets.size() + k];
                     v = std::ldexp((float)(signed char)*p, (signed char)exponent);
                 }
             }
     };
     gather({"x", "y", "z"}, g.xyz);
     gather({"f_dc_0", "f_dc_1", "f_dc_2"}, g.f_dc);
-    std::vector<std::string> rest;
-    for (int i = 0; i < 45; ++i) rest.push_back("f_rest_" + std::to_string(i));
-    gather(rest, g.f_rest, true);
+    const int rest_n = h.rest_count();
+    if (rest_n == 0) {
+        g.f_rest.assign(size_t(h.count) * 45, 0.f);
+    } else if (rest_n == 45) {
+        std::vector<std::string> rest;
+        rest.reserve(45);
+        for (int i = 0; i < 45; ++i) rest.push_back("f_rest_" + std::to_string(i));
+        gather(rest, g.f_rest, true);
+    } else {
+        std::vector<std::string> rest;
+        rest.reserve(size_t(rest_n));
+        for (int i = 0; i < rest_n; ++i) rest.push_back("f_rest_" + std::to_string(i));
+        std::vector<float> compact;
+        gather(rest, compact, true);
+        g.f_rest.assign(size_t(h.count) * 45, 0.f);
+        const size_t rest_k = size_t(rest_n) / 3;
+        for (size_t r = 0; r < size_t(h.count); ++r) {
+            for (size_t ch = 0; ch < 3; ++ch) {
+                for (size_t c = 0; c < rest_k; ++c) {
+                    g.f_rest[r * 45 + ch * 15 + c] =
+                        compact[r * size_t(rest_n) + ch * rest_k + c];
+                }
+            }
+        }
+    }
     gather({"opacity"}, g.opacity);
     gather({"scale_0", "scale_1", "scale_2"}, g.scale);
     gather({"rot_0", "rot_1", "rot_2", "rot_3"}, g.rotation);
