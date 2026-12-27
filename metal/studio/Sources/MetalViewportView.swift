@@ -39,13 +39,13 @@ struct MetalViewportView: View {
                     )
 
                     HStack {
-                        Text("Ground Truth")
+                        Text("Original Photo")
                             .font(PlinthDesign.bodyMediumFont(10.5))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(.regularMaterial, in: Capsule())
                         Spacer()
-                        Text("Render")
+                        Text("Splat")
                             .font(PlinthDesign.bodyMediumFont(10.5))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
@@ -90,9 +90,9 @@ struct MetalViewportView: View {
                     .onChange(of: vm.renderMode) { _, _ in vm.bumpViewport() }
 
                     if vm.snapshot.splitGTAvailable {
-                        Toggle("Split GT", isOn: $vm.splitGT)
+                        Toggle("Compare Photo", isOn: $vm.splitGT)
                             .toggleStyle(PlinthToolbarToggleStyle())
-                            .help("Compare against Ground Truth (⌘G)")
+                            .help("Compare splat against original photo (⌘G)")
                             .onChange(of: vm.splitGT) { _, _ in vm.bumpViewport() }
                     }
 
@@ -105,15 +105,17 @@ struct MetalViewportView: View {
                     }
 
                     if !vm.snapshot.isLiveTraining {
-                        Button(vm.compactFP16 ? "FP16" : "FP32") {
+                        Button(vm.compactFP16 ? "Compact" : "Full") {
                             vm.toggleFP16()
                         }
                         .buttonStyle(PlinthToolbarButtonStyle(isActive: vm.compactFP16))
-                        .accessibilityLabel("Compact FP16 Layout")
-                        .accessibilityValue(vm.compactFP16 ? "On" : "Off")
+                        .accessibilityLabel("Compact Memory Mode")
+                        .accessibilityValue(vm.compactFP16 ? "On (FP16)" : "Off (FP32)")
                         .accessibilityAddTraits(vm.compactFP16 ? .isSelected : [])
                         .accessibilityRemoveTraits(vm.compactFP16 ? [] : .isSelected)
-                        .help("Toggle compact 24B FP16 inference layout")
+                        .help(vm.compactFP16
+                            ? "Compact 16-bit memory layout (half RAM). Click for full 32-bit precision."
+                            : "Full 32-bit precision layout. Click for compact 16-bit memory.")
                     }
 
                     Toggle("Auto-Orbit", systemImage: "arrow.trianglehead.2.clockwise.rotate.90", isOn: $vm.turntable)
@@ -362,14 +364,16 @@ struct MetalViewportRepresentable: NSViewRepresentable {
             }
 
             blit.endEncoding()
-            if vm.showCameras && vm.snapshot.cameraCount > 0 {
+            let drawCams = vm.showCameras && vm.snapshot.cameraCount > 0
+            let drawCrop = vm.isCropOverlayVisible
+            if drawCams || drawCrop {
                 vm.engine.renderOverlays(
                     to: cb,
                     texture: dstTex,
                     width: UInt32(w),
                     height: UInt32(h),
                     clearBackground: false,
-                    showCameras: true,
+                    showCameras: drawCams,
                     showSparsePoints: false,
                     selectedCamera: vm.selectedCameraIndexForOverlay
                 )
@@ -387,12 +391,50 @@ struct MetalViewportRepresentable: NSViewRepresentable {
 }
 
 final class InteractiveMTKView: MTKView {
+    private static let flyKeyCodes: Set<UInt16> = [0, 1, 2, 12, 13, 14] // A, S, D, Q, W, E
     weak var vm: StudioViewModel?
     private var lastMouse: NSPoint = .zero
     private var mouseDownPoint: NSPoint?
     private var heldKeys = Set<UInt16>()
+    private var keyClearObservers: [NSObjectProtocol] = []
+
+    override init(frame frameRect: NSRect, device: MTLDevice?) {
+        super.init(frame: frameRect, device: device)
+        registerKeyClearObservers()
+    }
+
+    required init(coder: NSCoder) {
+        super.init(coder: coder)
+        registerKeyClearObservers()
+    }
+
+    deinit {
+        for obs in keyClearObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    private func registerKeyClearObservers() {
+        let nc = NotificationCenter.default
+        keyClearObservers.append(
+            nc.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] note in
+                guard let self, note.object as AnyObject? === self.window || self.window == nil else { return }
+                self.heldKeys.removeAll()
+            }
+        )
+        keyClearObservers.append(
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.heldKeys.removeAll()
+            }
+        )
+    }
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func resignFirstResponder() -> Bool {
+        heldKeys.removeAll()
+        return super.resignFirstResponder()
+    }
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
@@ -474,7 +516,14 @@ final class InteractiveMTKView: MTKView {
     }
 
     override func keyDown(with event: NSEvent) {
-        heldKeys.insert(event.keyCode)
+        if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            heldKeys.removeAll()
+            super.keyDown(with: event)
+            return
+        }
+        if Self.flyKeyCodes.contains(event.keyCode) {
+            heldKeys.insert(event.keyCode)
+        }
         guard let vm else { return }
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "r":
@@ -486,7 +535,9 @@ final class InteractiveMTKView: MTKView {
         case " ":
             vm.togglePauseTraining()
         default:
-            super.keyDown(with: event)
+            if !Self.flyKeyCodes.contains(event.keyCode) {
+                super.keyDown(with: event)
+            }
         }
     }
 
@@ -494,8 +545,21 @@ final class InteractiveMTKView: MTKView {
         heldKeys.remove(event.keyCode)
     }
 
+    override func flagsChanged(with event: NSEvent) {
+        if !event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            heldKeys.removeAll()
+        }
+        super.flagsChanged(with: event)
+    }
+
     func stepKeyboardFly(dt: Float) {
         guard let vm, !heldKeys.isEmpty else { return }
+        guard window?.isKeyWindow == true,
+              window?.firstResponder === self,
+              NSEvent.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+            heldKeys.removeAll()
+            return
+        }
         var fwd: Float = 0, right: Float = 0, up: Float = 0
         if heldKeys.contains(13) { fwd += 1 }    // W
         if heldKeys.contains(1)  { fwd -= 1 }    // S

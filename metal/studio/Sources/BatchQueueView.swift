@@ -6,12 +6,6 @@ struct BatchQueueView: View {
     @ObservedObject var vm: StudioViewModel
     @State private var dropTargeted = false
     @State private var showLocalModelsSheet = false
-    @State private var batchCaptureMode: CaptureMode = .object
-    @State private var batchPreset: TrainingPreset = .standard
-    @State private var batchTurntable = false
-    @State private var batchExportSOG = true
-    @State private var batchExportUSDZ = true
-    @State private var batchExportMP4 = true
 
     var body: some View {
         let installedCount = CoreMLModelKind.allCases.filter { vm.installedModels[$0] != nil }.count
@@ -39,10 +33,9 @@ struct BatchQueueView: View {
                 .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                 .disabled(vm.isRunningBatch)
 
-                Button("Done") { vm.showBatchQueue = false }
+                Button(vm.isRunningBatch ? "Run in Background" : "Done") { vm.showBatchQueue = false }
                     .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                     .keyboardShortcut(.cancelAction)
-                    .disabled(vm.isRunningBatch)
             }
 
             Divider()
@@ -53,18 +46,18 @@ struct BatchQueueView: View {
                         .font(PlinthDesign.bodyMediumFont(11))
                         .foregroundStyle(PlinthDesign.secondaryText)
                     PlinthSegmentedPicker(
-                        selection: $batchCaptureMode,
+                        selection: $vm.batchCaptureMode,
                         items: Array(CaptureMode.allCases),
                         label: { $0.title },
                         compact: true
                     )
                     .frame(width: 190)
-                    .onChange(of: batchCaptureMode) { _, mode in
-                        if mode == .environment { batchTurntable = false }
+                    .onChange(of: vm.batchCaptureMode) { _, mode in
+                        if mode == .environment { vm.batchTurntable = false }
                     }
 
                     PlinthSegmentedPicker(
-                        selection: $batchPreset,
+                        selection: $vm.batchPreset,
                         items: Array(TrainingPreset.allCases),
                         label: { $0.title },
                         compact: true
@@ -73,28 +66,28 @@ struct BatchQueueView: View {
 
                     Spacer()
 
-                    if batchCaptureMode == .object {
-                        Toggle("Turntable", isOn: $batchTurntable)
-                            .font(.caption)
+                    if vm.batchCaptureMode == .object {
+                        Toggle("Turntable", isOn: $vm.batchTurntable)
+                            .font(PlinthDesign.bodyFont(11))
                     }
                 }
 
                 HStack(spacing: 14) {
-                    Toggle("SOG v3", isOn: $batchExportSOG)
-                    Toggle("USDZ", isOn: $batchExportUSDZ)
-                    Toggle("360° MP4", isOn: $batchExportMP4)
+                    Toggle("SOG v3", isOn: $vm.batchExportSOG)
+                    Toggle("USDZ", isOn: $vm.batchExportUSDZ)
+                    Toggle("360° MP4", isOn: $vm.batchExportMP4)
                     Spacer()
                     if !vm.batchItems.isEmpty && !vm.isRunningBatch {
                         Button("Apply Defaults to Pending") {
                             for i in vm.batchItems.indices where vm.batchItems[i].status == .pending {
-                                vm.batchItems[i].captureMode = batchCaptureMode
-                                vm.batchItems[i].turntable = (batchCaptureMode == .object) && batchTurntable
+                                vm.batchItems[i].captureMode = vm.batchCaptureMode
+                                vm.batchItems[i].turntable = (vm.batchCaptureMode == .object) && vm.batchTurntable
                             }
                         }
                         .buttonStyle(PlinthToolbarButtonStyle())
                     }
                 }
-                .font(.caption)
+                .font(PlinthDesign.bodyFont(11))
             }
             .disabled(vm.isRunningBatch)
 
@@ -103,10 +96,10 @@ struct BatchQueueView: View {
                     VStack(spacing: 8) {
                         Image(systemName: "tray.and.arrow.down")
                             .font(.title2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(PlinthDesign.secondaryText)
                         Text("Drop capture folders or videos here, or click Add Captures…")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .font(PlinthDesign.bodyFont(12))
+                            .foregroundStyle(PlinthDesign.secondaryText)
                     }
                     .frame(maxWidth: .infinity, minHeight: 160)
                 } else {
@@ -115,12 +108,12 @@ struct BatchQueueView: View {
                             statusIcon(item.status)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.name)
-                                    .font(.callout.weight(.medium))
+                                    .font(PlinthDesign.bodyMediumFont(12))
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                 Text(item.detail)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .font(PlinthDesign.bodyFont(11))
+                                    .foregroundStyle(PlinthDesign.secondaryText)
                                     .lineLimit(1)
                             }
                             Spacer()
@@ -139,7 +132,7 @@ struct BatchQueueView: View {
 
                                 Toggle("TT", isOn: $item.turntable)
                                     .toggleStyle(.checkbox)
-                                    .font(.caption)
+                                    .font(PlinthDesign.bodyFont(11))
                                     .help("Turntable capture (mask before posing)")
                                     .disabled(item.captureMode != .object)
                                     .opacity(item.captureMode == .object ? 1.0 : 0.35)
@@ -147,13 +140,13 @@ struct BatchQueueView: View {
                                 let tag = item.captureMode == .object
                                     ? (item.turntable ? "Object · TT" : "Object")
                                     : "Environment"
-                                PlinthBadge(text: tag, color: PlinthDesign.purple)
+                                PlinthBadge(text: tag, color: PlinthDesign.accentText)
                             }
 
                             if item.elapsedSec > 0 {
                                 Text(String(format: "%.1fs", item.elapsedSec))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.tertiary)
+                                    .font(PlinthDesign.monoFont(11))
+                                    .foregroundStyle(PlinthDesign.tertiaryText)
                             }
                             if item.status == .done {
                                 Button("Finder") {
@@ -204,7 +197,7 @@ struct BatchQueueView: View {
                 group.notify(queue: .main) {
                     let sorted = urls.sorted { $0.lastPathComponent < $1.lastPathComponent }
                     Task { @MainActor in
-                        vm.addBatchItems(urls: sorted, captureMode: batchCaptureMode, turntable: batchTurntable)
+                        vm.addBatchItems(urls: sorted, captureMode: vm.batchCaptureMode, turntable: vm.batchTurntable)
                     }
                 }
                 return true
@@ -212,7 +205,7 @@ struct BatchQueueView: View {
 
             HStack {
                 Button("Add Captures…") {
-                    vm.pickBatchCaptures(captureMode: batchCaptureMode, turntable: batchTurntable)
+                    vm.pickBatchCaptures(captureMode: vm.batchCaptureMode, turntable: vm.batchTurntable)
                 }
                 .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
                 .disabled(vm.isRunningBatch)
@@ -231,20 +224,19 @@ struct BatchQueueView: View {
                     .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
                 } else {
                     Button("Run Queue") {
-                        vm.runBatchQueue(
-                            preset: batchPreset,
-                            exportSOG: batchExportSOG,
-                            exportUSDZ: batchExportUSDZ,
-                            exportMP4: batchExportMP4
-                        )
+                        vm.runBatchQueue()
                     }
                     .buttonStyle(PlinthPrimaryButtonStyle(compact: true))
-                    .disabled(!vm.batchItems.contains { $0.status != .done } || (!batchExportSOG && !batchExportUSDZ && !batchExportMP4))
+                    .disabled(!vm.batchItems.contains { $0.status != .done } || (!vm.batchExportSOG && !vm.batchExportUSDZ && !vm.batchExportMP4))
                 }
             }
         }
         .padding(18)
         .frame(width: 700, height: 450)
+        .overlay(alignment: .bottom) {
+            StudioToastOverlay(vm: vm)
+                .padding(.bottom, 16)
+        }
         .sheet(isPresented: $showLocalModelsSheet) {
             ModelsManagerView(vm: vm)
         }

@@ -4,6 +4,7 @@ import Foundation
 import Metal
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 
 // All IGSStudioEngine methods synchronize through std::recursive_mutex.
 extension IGSStudioEngine: @unchecked Sendable {}
@@ -38,6 +39,7 @@ private final class SessionEpochBox: @unchecked Sendable {
 final class StudioViewModel: ObservableObject {
     let engine: IGSStudioEngine
     let workerQueue = DispatchQueue(label: "com.instantgs.studio.worker", qos: .userInitiated)
+    let batchQueue = DispatchQueue(label: "com.instantgs.studio.batch", qos: .utility)
 
     // Navigation & layout
     @Published var stage: PipelineStage = .ingest
@@ -47,16 +49,30 @@ final class StudioViewModel: ObservableObject {
     @Published var showChartsStrip: Bool = false
     @Published var statusMessage: String = "Ready"
     @Published var lastError: String?
+    @Published var toastMessage: String?
+    @Published var toastIsError: Bool = false
+    private var toastTask: Task<Void, Never>?
+    @Published var isEditingTextField: Bool = false
+    private var notificationObservers: [NSObjectProtocol] = []
+    private var prefsCancellable: AnyCancellable?
+    private var isLoadingPreferences: Bool = false
+    @Published var recentItems: [RecentItem] = []
 
     // Input & preprocessing
     @Published var selectedURL: URL?
     @Published var probe: IGSProbeResult?
+    private var originalInputURL: URL?
+    private var originalProbe: IGSProbeResult?
+    private var preparedDatasetURL: URL?
+    private var preparedAlignmentSignature: AlignmentSignature?
     @Published var selectedPhotoIndex: Int? = nil
     @Published var maskPreviewMode: MaskPreviewMode = .cutout
     @Published var trainPhotoPaths: [String] = []
     @Published var localSamples: [LocalDatasetItem] = []
     @Published var preprocess = PreprocessOptions()
-    @Published var isPreprocessing: Bool = false
+    @Published var isPreprocessing: Bool = false {
+        didSet { updateWorkSleepAssertion() }
+    }
     @Published var preprocessingProgress: Double? = nil
     @Published var isMaskingPreview: Bool = false
     @Published var preprocessedDepthsDir: String = ""
@@ -109,7 +125,24 @@ final class StudioViewModel: ObservableObject {
     @Published var showBatchQueue: Bool = false
     @Published var batchItems: [BatchQueueItem] = []
     @Published var isRunningBatch: Bool = false
+    @Published var batchCaptureMode: CaptureMode = .object
+    @Published var batchPreset: TrainingPreset = .standard
+    @Published var batchTurntable: Bool = false
+    @Published var batchExportSOG: Bool = true
+    @Published var batchExportUSDZ: Bool = true
+    @Published var batchExportMP4: Bool = true
     private var batchCancelToken: NativePipelineCancelToken?
+    private var batchSleepActivity: NSObjectProtocol?
+    private var workSleepActivity: NSObjectProtocol?
+
+    var batchProgressSummary: String {
+        let total = batchItems.count
+        guard total > 0 else { return "Batch running" }
+        let completed = batchItems.filter { $0.status == .done || $0.status == .failed || $0.status == .cancelled }.count
+        let runningIdx = batchItems.firstIndex(where: { $0.status == .running })
+        let current = runningIdx.map { $0 + 1 } ?? min(completed + 1, total)
+        return "Batch: \(current)/\(total) running"
+    }
 
     // Training config & telemetry
     @Published var captureMode: CaptureMode = .object
@@ -152,7 +185,9 @@ final class StudioViewModel: ObservableObject {
     @Published var evalCurveHistory: [EvalCurveSample] = []
     private var lastRecordedEvalIter: UInt32 = 0
     @Published var isLoadingScene: Bool = false
-    @Published var isRunningTraining: Bool = false
+    @Published var isRunningTraining: Bool = false {
+        didSet { updateWorkSleepAssertion() }
+    }
     @Published var isEvaluating: Bool = false
     @Published var hasFinishedTraining: Bool = false
     private var sampleCounter: Int = 0
@@ -202,12 +237,20 @@ final class StudioViewModel: ObservableObject {
     @Published var keepInsideBox: Bool = true
     @Published var sphereRadius: Float = 1.0
     @Published var keepInsideSphere: Bool = true
+    @Published var activeCropPreview: CropPreviewMode = .none
     @Published var decimateEditTarget: Int = 100_000
     @Published var isProcessingEdit: Bool = false
 
+    var isCropOverlayVisible: Bool {
+        activeCropPreview != .none && snapshot.isEditing && readyTab == .edit
+    }
+
     // Export state
     @Published var exportSelection = ExportJobSelection()
-    @Published var isExporting: Bool = false
+    @Published var exportOverwritePrompt: ExportOverwritePrompt?
+    @Published var isExporting: Bool = false {
+        didSet { updateWorkSleepAssertion() }
+    }
     @Published var exportStatusText: String = ""
     @Published var artifacts: [ExportArtifact] = []
     @Published var exportHadFailures: Bool = false
@@ -242,11 +285,414 @@ final class StudioViewModel: ObservableObject {
             for (k, v) in rawTools { tools[k] = v.boolValue }
             self.localTools = tools
             self.refreshModelAvailability()
+            self.loadRecents()
+            self.loadPreferences()
+            self.setupObservers()
             self.log(.info, "Initialized Metal 4.1 engine on \(eng.deviceName)")
             self.discoverLocalDatasets()
         } catch {
             fatalError("Failed to initialize Metal 4.1 studio engine: \(error.localizedDescription)")
         }
+    }
+
+    deinit {
+        for tok in notificationObservers {
+            NotificationCenter.default.removeObserver(tok)
+        }
+        if let a = batchSleepActivity { ProcessInfo.processInfo.endActivity(a) }
+        if let a = workSleepActivity { ProcessInfo.processInfo.endActivity(a) }
+    }
+
+    private func setupObservers() {
+        let nc = NotificationCenter.default
+        notificationObservers.append(
+            nc.addObserver(forName: NSText.didBeginEditingNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.isEditingTextField = true }
+            }
+        )
+        notificationObservers.append(
+            nc.addObserver(forName: NSText.didEndEditingNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.isEditingTextField = false }
+            }
+        )
+        notificationObservers.append(
+            nc.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in self?.isEditingTextField = false }
+            }
+        )
+        prefsCancellable = objectWillChange
+            .debounce(for: .milliseconds(300), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, !self.isLoadingPreferences else { return }
+                self.savePreferences()
+            }
+    }
+
+    func showToast(_ message: String, isError: Bool = false, duration: Double = 3.0) {
+        toastTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.18)) {
+            toastMessage = message
+            toastIsError = isError
+        }
+        toastTask = Task { @MainActor [weak self] in
+            let ns = UInt64(max(0.5, duration) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled, let self else { return }
+            withAnimation(.easeInOut(duration: 0.22)) {
+                self.toastMessage = nil
+            }
+        }
+    }
+
+    private func updateWorkSleepAssertion() {
+        let busy = isRunningTraining || isPreprocessing || isExporting
+        if busy && workSleepActivity == nil {
+            workSleepActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled, .automaticTerminationDisabled],
+                reason: "Plinth Splat is processing a capture"
+            )
+        } else if !busy, let act = workSleepActivity {
+            ProcessInfo.processInfo.endActivity(act)
+            workSleepActivity = nil
+        }
+    }
+
+    nonisolated static func safeBaseName(for url: URL) -> String {
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            return url.lastPathComponent
+        }
+        let ext = url.pathExtension
+        if !ext.isEmpty && ext.unicodeScalars.contains(where: { CharacterSet.letters.contains($0) }) {
+            return url.deletingPathExtension().lastPathComponent
+        }
+        return url.lastPathComponent
+    }
+
+    private func currentAlignmentSignature() -> AlignmentSignature {
+        AlignmentSignature(preprocess: preprocess, invertMasks: params.invertMasks)
+    }
+
+    var hasReusableAlignment: Bool {
+        guard let dir = preparedDatasetURL,
+              let sig = preparedAlignmentSignature,
+              sig == currentAlignmentSignature(),
+              FileManager.default.fileExists(atPath: dir.path) else {
+            return false
+        }
+        return true
+    }
+
+    // MARK: - Recents & Remembered Settings
+
+    private static let recentsKey = "plinth.recentItems"
+    private static let prefsKey = "plinth.studioPreferences.v1"
+
+    private func loadRecents() {
+        guard let data = UserDefaults.standard.data(forKey: Self.recentsKey),
+              let decoded = try? JSONDecoder().decode([RecentItem].self, from: data) else {
+            recentItems = []
+            return
+        }
+        let fm = FileManager.default
+        let filtered = decoded.filter { fm.fileExists(atPath: $0.path) }
+        recentItems = filtered
+        if filtered.count != decoded.count {
+            persistRecents()
+        }
+    }
+
+    private func persistRecents() {
+        if let data = try? JSONEncoder().encode(recentItems) {
+            UserDefaults.standard.set(data, forKey: Self.recentsKey)
+        }
+    }
+
+    private func recordRecent(url: URL, kind: String) {
+        let std = url.standardizedFileURL.resolvingSymlinksInPath()
+        let tmp = FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        if std.path.hasPrefix(tmp) { return }
+        let name = url.lastPathComponent
+        var list = recentItems.filter { $0.path != url.path }
+        list.insert(RecentItem(path: url.path, name: name, kind: kind, lastOpened: Date()), at: 0)
+        if list.count > 12 {
+            list.removeLast(list.count - 12)
+        }
+        recentItems = list
+        persistRecents()
+        NSDocumentController.shared.noteNewRecentDocumentURL(url)
+    }
+
+    func clearRecents() {
+        recentItems = []
+        UserDefaults.standard.removeObject(forKey: Self.recentsKey)
+        NSDocumentController.shared.clearRecentDocuments(nil)
+    }
+
+    private func loadPreferences() {
+        guard let data = UserDefaults.standard.data(forKey: Self.prefsKey),
+              let p = try? JSONDecoder().decode(SavedStudioPreferences.self, from: data) else {
+            return
+        }
+        isLoadingPreferences = true
+        defer { isLoadingPreferences = false }
+
+        if let m = CaptureMode(rawValue: p.captureMode) { captureMode = m }
+        if let pr = TrainingPreset(rawValue: p.preset) { params.preset = pr }
+        params.iterations = max(500, min(30_000, p.iterations))
+        params.resolution = p.resolution
+        params.maxSHDegree = max(0, min(3, p.maxSHDegree))
+        params.evalSplit = p.evalSplit
+        params.progressive = p.progressive
+        params.whiteBackground = p.whiteBackground
+        params.lowVramMB = max(0, p.lowVramMB)
+        params.useMipSplatting = p.useMipSplatting
+        params.useBilaGrid = p.useBilaGrid
+        params.usePPISP = p.usePPISP
+        params.useAppearance = p.useAppearance
+        params.use2DGS = p.use2DGS
+        params.lambdaNormal = p.lambdaNormal
+        params.lambdaDistort = p.lambdaDistort
+        params.useMCMC = p.useMCMC
+        params.mcmcCap = max(1000, p.mcmcCap)
+        params.mcmcGradWeight = p.mcmcGradWeight
+        params.depthMode = p.depthMode
+        params.lambdaDepth = p.lambdaDepth
+        params.undistort = p.undistort
+        params.alphaMasks = p.alphaMasks
+        params.invertMasks = p.invertMasks
+        params.optPoses = p.optPoses
+        params.optPP = p.optPP
+        params.emaFinal = p.emaFinal
+        params.colorMatch = p.colorMatch
+        params.exifExposure = p.exifExposure
+        params.visualHullCull = p.visualHullCull
+        params.poseLR = p.poseLR
+        params.poseFromIter = p.poseFromIter
+        params.poseReg = p.poseReg
+        params.depthScale = p.depthScale
+        params.lambdaOpacityReg = p.lambdaOpacityReg
+        params.batchSize = p.batchSize
+        params.qualityPreset = p.qualityPreset
+        params.useSSIM11x11 = p.useSSIM11x11
+        params.annealCompactBox = p.annealCompactBox
+        params.nativePrincipalPoint = p.nativePrincipalPoint
+        params.evalEvery = p.evalEvery
+        params.saveResume = p.saveResume
+
+        preprocess.videoFPS = p.videoFPS
+        preprocess.maxFrames = p.maxFrames
+        if let lm = LensMode(rawValue: p.lensMode) { preprocess.lensMode = lm }
+        preprocess.photoMaxFrames = p.photoMaxFrames
+        if let pb = PoseBackend(rawValue: p.poseBackend) { preprocess.poseBackend = pb }
+        if let cm = SfMCameraModel(rawValue: p.sfmCameraModel) { preprocess.sfmCameraModel = cm }
+        preprocess.sfmSharedIntrinsics = p.sfmSharedIntrinsics
+        preprocess.sfmMultiLensGrouping = p.sfmMultiLensGrouping
+        preprocess.sfmRefinePrincipalPoint = p.sfmRefinePrincipalPoint
+        preprocess.sfmPoseRetry = p.sfmPoseRetry
+        if let sm = SfMMatcher(rawValue: p.sfmMatcher) { preprocess.sfmMatcher = sm }
+        preprocess.sfmBlurFilter = p.sfmBlurFilter
+        preprocess.neuralModel = p.neuralModel
+        preprocess.neuralMaxPoints = p.neuralMaxPoints
+        preprocess.neuralConfPercentile = p.neuralConfPercentile
+        if let dm = MonoDepthMode(rawValue: p.monoDepthMode) { preprocess.monoDepthMode = dm }
+        preprocess.depthModel = p.depthModel
+        preprocess.coremlPath = p.coremlPath
+        if let am = AutoMaskMode(rawValue: p.autoMaskMode) { preprocess.autoMaskMode = am }
+        if let mb = MaskBackend(rawValue: p.maskBackend) { preprocess.maskBackend = mb }
+        if let mp = BiRefNetPreset(rawValue: p.maskPreset) { preprocess.maskPreset = mp }
+        preprocess.maskModel = p.maskModel
+        preprocess.maskRes = p.maskRes
+        preprocess.maskThreshold = p.maskThreshold
+        preprocess.maskDilatePx = p.maskDilatePx
+        preprocess.maskErodePx = p.maskErodePx
+        preprocess.maskCoremlPath = p.maskCoremlPath
+        preprocess.turntableMode = p.turntableMode
+        preprocess.minRegFrac = p.minRegFrac
+        preprocess.refineQuickScanPoses = p.refineQuickScanPoses
+
+        exportSelection.exportSOG = p.exportSOG
+        exportSelection.sogPaletteSize = p.sogPaletteSize
+        exportSelection.exportSPZ = p.exportSPZ
+        exportSelection.spzFractionalBits = p.spzFractionalBits
+        exportSelection.exportSplat = p.exportSplat
+        exportSelection.exportPLY = p.exportPLY
+        exportSelection.decimateTarget = p.decimateTarget
+        exportSelection.exportUSDZ = p.exportUSDZ
+        exportSelection.exportGLB = p.exportGLB
+        exportSelection.exportOBJ = p.exportOBJ
+        exportSelection.meshResolution = p.meshResolution
+        exportSelection.meshMaxViews = p.meshMaxViews
+        exportSelection.meshTargetFaces = p.meshTargetFaces
+        exportSelection.meshBakeTexture = p.meshBakeTexture
+        exportSelection.meshPhotoProject = p.meshPhotoProject
+        exportSelection.meshPhotoViews = p.meshPhotoViews
+        exportSelection.meshAtlasRes = p.meshAtlasRes
+        exportSelection.exportMP4 = p.exportMP4
+        exportSelection.mp4Resolution = p.mp4Resolution
+        exportSelection.mp4Seconds = p.mp4Seconds
+
+        showCameras = p.showCameras
+        compactFP16 = p.compactFP16
+        engine.setCompactFP16(p.compactFP16)
+        fovDegrees = max(25, min(95, p.fovDegrees))
+        engine.setCameraFovY(Float(fovDegrees))
+        if let mm = MaskPreviewMode(rawValue: p.maskPreviewMode) { maskPreviewMode = mm }
+        showChartsStrip = p.showChartsStrip
+        showLogDrawer = p.showLogDrawer
+
+        if let bm = CaptureMode(rawValue: p.batchCaptureMode) { batchCaptureMode = bm }
+        if let bp = TrainingPreset(rawValue: p.batchPreset) { batchPreset = bp }
+        batchTurntable = p.batchTurntable
+        batchExportSOG = p.batchExportSOG
+        batchExportUSDZ = p.batchExportUSDZ
+        batchExportMP4 = p.batchExportMP4
+    }
+
+    private func savePreferences() {
+        let p = SavedStudioPreferences(
+            captureMode: captureMode.rawValue,
+            preset: params.preset.rawValue,
+            iterations: params.iterations,
+            resolution: params.resolution,
+            maxSHDegree: params.maxSHDegree,
+            evalSplit: params.evalSplit,
+            progressive: params.progressive,
+            whiteBackground: params.whiteBackground,
+            lowVramMB: params.lowVramMB,
+            useMipSplatting: params.useMipSplatting,
+            useBilaGrid: params.useBilaGrid,
+            usePPISP: params.usePPISP,
+            useAppearance: params.useAppearance,
+            use2DGS: params.use2DGS,
+            lambdaNormal: params.lambdaNormal,
+            lambdaDistort: params.lambdaDistort,
+            useMCMC: params.useMCMC,
+            mcmcCap: params.mcmcCap,
+            mcmcGradWeight: params.mcmcGradWeight,
+            depthMode: params.depthMode,
+            lambdaDepth: params.lambdaDepth,
+            undistort: params.undistort,
+            alphaMasks: params.alphaMasks,
+            invertMasks: params.invertMasks,
+            optPoses: params.optPoses,
+            optPP: params.optPP,
+            emaFinal: params.emaFinal,
+            colorMatch: params.colorMatch,
+            exifExposure: params.exifExposure,
+            visualHullCull: params.visualHullCull,
+            poseLR: params.poseLR,
+            poseFromIter: params.poseFromIter,
+            poseReg: params.poseReg,
+            depthScale: params.depthScale,
+            lambdaOpacityReg: params.lambdaOpacityReg,
+            batchSize: params.batchSize,
+            qualityPreset: params.qualityPreset,
+            useSSIM11x11: params.useSSIM11x11,
+            annealCompactBox: params.annealCompactBox,
+            nativePrincipalPoint: params.nativePrincipalPoint,
+            evalEvery: params.evalEvery,
+            saveResume: params.saveResume,
+            videoFPS: preprocess.videoFPS,
+            maxFrames: preprocess.maxFrames,
+            lensMode: preprocess.lensMode.rawValue,
+            photoMaxFrames: preprocess.photoMaxFrames,
+            poseBackend: preprocess.poseBackend.rawValue,
+            sfmCameraModel: preprocess.sfmCameraModel.rawValue,
+            sfmSharedIntrinsics: preprocess.sfmSharedIntrinsics,
+            sfmMultiLensGrouping: preprocess.sfmMultiLensGrouping,
+            sfmRefinePrincipalPoint: preprocess.sfmRefinePrincipalPoint,
+            sfmPoseRetry: preprocess.sfmPoseRetry,
+            sfmMatcher: preprocess.sfmMatcher.rawValue,
+            sfmBlurFilter: preprocess.sfmBlurFilter,
+            neuralModel: preprocess.neuralModel,
+            neuralMaxPoints: preprocess.neuralMaxPoints,
+            neuralConfPercentile: preprocess.neuralConfPercentile,
+            monoDepthMode: preprocess.monoDepthMode.rawValue,
+            depthModel: preprocess.depthModel,
+            coremlPath: preprocess.coremlPath,
+            autoMaskMode: preprocess.autoMaskMode.rawValue,
+            maskBackend: preprocess.maskBackend.rawValue,
+            maskPreset: preprocess.maskPreset.rawValue,
+            maskModel: preprocess.maskModel,
+            maskRes: preprocess.maskRes,
+            maskThreshold: preprocess.maskThreshold,
+            maskDilatePx: preprocess.maskDilatePx,
+            maskErodePx: preprocess.maskErodePx,
+            maskCoremlPath: preprocess.maskCoremlPath,
+            turntableMode: preprocess.turntableMode,
+            minRegFrac: preprocess.minRegFrac,
+            refineQuickScanPoses: preprocess.refineQuickScanPoses,
+            exportSOG: exportSelection.exportSOG,
+            sogPaletteSize: exportSelection.sogPaletteSize,
+            exportSPZ: exportSelection.exportSPZ,
+            spzFractionalBits: exportSelection.spzFractionalBits,
+            exportSplat: exportSelection.exportSplat,
+            exportPLY: exportSelection.exportPLY,
+            decimateTarget: exportSelection.decimateTarget,
+            exportUSDZ: exportSelection.exportUSDZ,
+            exportGLB: exportSelection.exportGLB,
+            exportOBJ: exportSelection.exportOBJ,
+            meshResolution: exportSelection.meshResolution,
+            meshMaxViews: exportSelection.meshMaxViews,
+            meshTargetFaces: exportSelection.meshTargetFaces,
+            meshBakeTexture: exportSelection.meshBakeTexture,
+            meshPhotoProject: exportSelection.meshPhotoProject,
+            meshPhotoViews: exportSelection.meshPhotoViews,
+            meshAtlasRes: exportSelection.meshAtlasRes,
+            exportMP4: exportSelection.exportMP4,
+            mp4Resolution: exportSelection.mp4Resolution,
+            mp4Seconds: exportSelection.mp4Seconds,
+            showCameras: showCameras,
+            compactFP16: compactFP16,
+            fovDegrees: fovDegrees,
+            maskPreviewMode: maskPreviewMode.rawValue,
+            showChartsStrip: showChartsStrip,
+            showLogDrawer: showLogDrawer,
+            batchCaptureMode: batchCaptureMode.rawValue,
+            batchPreset: batchPreset.rawValue,
+            batchTurntable: batchTurntable,
+            batchExportSOG: batchExportSOG,
+            batchExportUSDZ: batchExportUSDZ,
+            batchExportMP4: batchExportMP4
+        )
+        if let data = try? JSONEncoder().encode(p) {
+            UserDefaults.standard.set(data, forKey: Self.prefsKey)
+        }
+    }
+
+    func resetPreferencesToDefaults() {
+        let keepOutput = params.outputDir
+        let keepExportOutput = exportSelection.outputDir
+        let keepBase = exportSelection.baseName
+        let keepDepths = params.depthsDir
+        let keepMasks = params.masksDir
+        isLoadingPreferences = true
+        captureMode = .object
+        params = TrainingParams()
+        params.outputDir = keepOutput
+        params.depthsDir = keepDepths
+        params.masksDir = keepMasks
+        preprocess = PreprocessOptions()
+        exportSelection = ExportJobSelection()
+        exportSelection.outputDir = keepExportOutput
+        exportSelection.baseName = keepBase
+        showCameras = true
+        fovDegrees = 55.0
+        engine.setCameraFovY(55.0)
+        compactFP16 = true
+        engine.setCompactFP16(true)
+        maskPreviewMode = .cutout
+        batchCaptureMode = .object
+        batchPreset = .standard
+        batchTurntable = false
+        batchExportSOG = true
+        batchExportUSDZ = true
+        batchExportMP4 = true
+        isLoadingPreferences = false
+        UserDefaults.standard.removeObject(forKey: Self.prefsKey)
+        showToast("Settings reset to defaults")
+        log(.info, "Reset studio settings to defaults")
     }
 
     var hasScene: Bool { engine.hasScene }
@@ -395,16 +841,22 @@ final class StudioViewModel: ObservableObject {
     func performDiscard(_ action: DiscardAction) {
         discardPrompt = nil
         pendingDiscardAction = nil
+        if case .handoffToEdit(let targetTab, let autosave) = action {
+            handoffToEdit(targetTab: targetTab, autosave: autosave)
+            return
+        }
         setSplatSaved()
         exportCancelToken?.cancel()
         switch action {
-        case .cancelWork: cancelWork()
+        case .cancelWork: cancelWork(preserveDiagnostics: false)
         case .changeSettings: changeSettings()
         case .startOver: startOver()
         case .retrain: startTraining()
         case .open(let urls):
-            if isWorkingPhase || isExporting { cancelWork() }
+            if isWorkingPhase || isExporting { cancelWork(preserveDiagnostics: false) }
             openInputs(urls: urls)
+        case .handoffToEdit:
+            break
         }
     }
 
@@ -590,25 +1042,31 @@ final class StudioViewModel: ObservableObject {
         return removed
     }
 
-    func cancelWork() {
+    func cancelWork(preserveDiagnostics: Bool = false) {
+        selectedPhotoIndex = nil
         if isPreprocessing {
             cancelPreprocess()
         }
         isLoadingScene = false
         isRunningTraining = false
         isEvaluating = false
+        updateWorkSleepAssertion()
         showLiveExportSheet = false
+        activeCropPreview = .none
+        engine.setCropPreviewMode(0, minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0, centerX: 0, centerY: 0, centerZ: 0, radius: 1, keepInside: true)
         trainingEpoch &+= 1
-        closeSceneOnWorker()
-        trainPhotoPaths = []
-        photoDiagnostics = []
-        showNeedsAttentionOnly = false
+        let reloadColmapURL: URL? = preserveDiagnostics ? (preparedDatasetURL ?? ((originalProbe?.kind == "COLMAP") ? originalInputURL : nil)) : nil
+        closeSceneOnWorker(thenReloadSparse: reloadColmapURL)
+        if !preserveDiagnostics {
+            trainPhotoPaths = []
+            photoDiagnostics = []
+            showNeedsAttentionOnly = false
+        }
         isSparsePreviewOnly = false
         sfmStage = ""
         sfmProgress = nil
         liveSfmCameras = 0
         liveSfmPoints = 0
-        selectedPhotoIndex = nil
         splitGT = false
         hasFinishedTraining = false
         snapshot = IGSTrainingSnapshot()
@@ -622,25 +1080,55 @@ final class StudioViewModel: ObservableObject {
     }
 
     /// Closing waits for the engine, which can be busy for seconds finishing an export, so keep it off the main thread.
-    private func closeSceneOnWorker() {
+    private func closeSceneOnWorker(thenReloadSparse reloadURL: URL? = nil) {
         let closeEpoch = bumpSessionEpoch()
         let eng = engine
         workerQueue.async { [weak self] in
             guard let self, closeEpoch == self.currentLatestSessionEpoch() else { return }
             eng.closeScene()
+            if let reloadURL, FileManager.default.fileExists(atPath: reloadURL.path) {
+                var ok = false
+                do {
+                    try eng.loadSparsePreview(atColmapDir: reloadURL.path)
+                    ok = true
+                } catch {
+                    ok = false
+                }
+                if ok && closeEpoch == self.currentLatestSessionEpoch() {
+                    let snap = eng.currentSnapshot()
+                    Task { @MainActor [weak self] in
+                        guard let self, closeEpoch == self.trainingSessionEpoch else { return }
+                        self.snapshot = snap
+                        self.isSparsePreviewOnly = true
+                        self.bumpViewport()
+                    }
+                    return
+                }
+            }
             Task { @MainActor [weak self] in self?.bumpViewport() }
         }
     }
 
     func changeSettings() {
-        cancelWork()
+        cancelWork(preserveDiagnostics: true)
+        if let origURL = originalInputURL {
+            selectedURL = origURL
+            probe = originalProbe
+        }
+        if !photoDiagnostics.isEmpty {
+            trainPhotoPaths = photoDiagnostics.map(\.imagePath)
+        }
     }
 
     func startOver() {
-        cancelWork()
+        cancelWork(preserveDiagnostics: false)
         inputEpoch &+= 1
         selectedURL = nil
         probe = nil
+        originalInputURL = nil
+        originalProbe = nil
+        preparedDatasetURL = nil
+        preparedAlignmentSignature = nil
         preprocessedDepthsDir = ""
         preprocessedMasksDir = ""
         lastMaskBackendLabel = ""
@@ -748,7 +1236,89 @@ final class StudioViewModel: ObservableObject {
 
     func ingestMultiple(urls: [URL]) {
         guard !urls.isEmpty else { return }
-        requestDiscard(.open(urls))
+        let imageExts: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff", "exr"]
+        let videoExts: Set<String> = ["mov", "mp4", "m4v", "mkv", "avi"]
+
+        if urls.count == 1 {
+            let u = urls[0]
+            let pr = IGSStudioEngine.probeInput(atPath: u.path)
+            if pr.kind == "Unknown" {
+                let msg: String
+                if imageExts.contains(u.pathExtension.lowercased()) {
+                    msg = "Need at least 2 photos to make a splat. Select multiple photos or a folder."
+                } else {
+                    msg = "Can’t open '\(u.lastPathComponent)': \(pr.detailSummary). Drop a photo folder, video, or .sog / .spz / .splat / .ply scene."
+                }
+                lastError = msg
+                log(.warning, msg)
+                return
+            }
+            requestDiscard(.open([u]))
+            return
+        }
+
+        let imgURLs = urls.filter { imageExts.contains($0.pathExtension.lowercased()) }
+        let imageStems = Set(imgURLs.map { $0.deletingPathExtension().lastPathComponent.lowercased() })
+        let nonCompanion = urls.filter { u in
+            !(videoExts.contains(u.pathExtension.lowercased()) &&
+              u.pathExtension.lowercased() == "mov" &&
+              imageStems.contains(u.deletingPathExtension().lastPathComponent.lowercased()))
+        }
+        let nonImageNonCompanion = nonCompanion.filter { !imageExts.contains($0.pathExtension.lowercased()) }
+
+        // Pure multi-photo selection -> stage as one unposed capture.
+        if imgURLs.count >= 2 && nonImageNonCompanion.isEmpty {
+            requestDiscard(.open(urls))
+            return
+        }
+
+        // Mixed or multi-capture drop (e.g. multiple videos or folders).
+        var validCaptures: [URL] = []
+        var validScenes: [URL] = []
+        var skipped: [String] = []
+        for u in nonCompanion {
+            let ext = u.pathExtension.lowercased()
+            if imageExts.contains(ext) {
+                continue
+            }
+            let pr = IGSStudioEngine.probeInput(atPath: u.path)
+            if pr.kind == "Unknown" {
+                skipped.append(u.lastPathComponent)
+            } else if pr.isTrainedScene {
+                validScenes.append(u)
+            } else {
+                validCaptures.append(u)
+            }
+        }
+        if !skipped.isEmpty {
+            log(.warning, "Skipped unsupported file(s): \(skipped.joined(separator: ", "))")
+        }
+
+        if validCaptures.count >= 2 {
+            addBatchItems(urls: validCaptures, captureMode: batchCaptureMode, turntable: batchTurntable)
+            showBatchQueue = true
+            let skipNote = skipped.isEmpty ? "" : " (skipped \(skipped.count) unsupported)"
+            showToast("Added \(validCaptures.count) captures to Batch Queue\(skipNote)")
+            log(.info, "Enqueued \(validCaptures.count) dropped captures into Batch Queue\(skipNote)")
+            return
+        }
+        if validCaptures.count == 1 {
+            requestDiscard(.open([validCaptures[0]]))
+            return
+        }
+        if imgURLs.count >= 2 {
+            requestDiscard(.open(imgURLs))
+            return
+        }
+        if let firstScene = validScenes.first {
+            requestDiscard(.open([firstScene]))
+            return
+        }
+        let msg = skipped.isEmpty
+            ? "None of the dropped items are supported captures or scenes."
+            : "Unsupported file(s): \(skipped.joined(separator: ", ")). Drop photos, a capture folder, video, or .sog / .spz / .splat / .ply scene."
+        lastError = msg
+        log(.warning, msg)
     }
 
     private func openInputs(urls: [URL]) {
@@ -847,18 +1417,30 @@ final class StudioViewModel: ObservableObject {
     }
 
     func ingest(url: URL) {
+        let pr = IGSStudioEngine.probeInput(atPath: url.path)
+        if pr.kind == "Unknown" {
+            let msg = "Can’t open '\(url.lastPathComponent)': \(pr.detailSummary)."
+            lastError = msg
+            log(.warning, msg)
+            return
+        }
+        selectedPhotoIndex = nil
+        activeCropPreview = .none
         inputEpoch &+= 1
         lastError = nil
         selectedURL = url
+        originalInputURL = url
+        originalProbe = pr
+        preparedDatasetURL = nil
+        preparedAlignmentSignature = nil
         autosavedURL = nil
         exportStatusText = ""
         exportHadFailures = false
         artifacts = []
-        let pr = IGSStudioEngine.probeInput(atPath: url.path)
         probe = pr
         params.outputDir = pr.recommendedOutputDir
         exportSelection.outputDir = pr.recommendedOutputDir
-        exportSelection.baseName = url.deletingPathExtension().lastPathComponent
+        exportSelection.baseName = Self.safeBaseName(for: url)
         preprocessedDepthsDir = ""
         preprocessedMasksDir = ""
         lastMaskBackendLabel = ""
@@ -870,7 +1452,6 @@ final class StudioViewModel: ObservableObject {
         sfmProgress = nil
         liveSfmCameras = 0
         liveSfmPoints = 0
-        selectedPhotoIndex = nil
         hasFinishedTraining = false
         evalResult = nil
         metricsHistory = []
@@ -880,6 +1461,7 @@ final class StudioViewModel: ObservableObject {
         params.masksDir = ""
         params.resumePath = ""
         applyCaptureMode(captureMode)
+        recordRecent(url: url, kind: pr.kind)
 
         if pr.hasSensorDepth {
             params.useDepthSupervision = true
@@ -1084,6 +1666,7 @@ final class StudioViewModel: ObservableObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         statusMessage = "Copied \(label) command"
+        showToast("Copied \(label) command")
         log(.info, "Copied command for \(label): \(text)")
     }
 
@@ -1166,6 +1749,7 @@ final class StudioViewModel: ObservableObject {
                         )
                         self.refreshModelAvailability()
                         self.statusMessage = "\(kind.displayName) installed"
+                        self.showToast("\(kind.displayName) installed")
                         self.log(.success, "Installed \(kind.displayName) at \(url.path)")
                     case .failure(let error):
                         let nsErr = error as NSError
@@ -1210,6 +1794,7 @@ final class StudioViewModel: ObservableObject {
             modelDownloads[kind] = ModelDownloadState()
             refreshModelAvailability()
             statusMessage = "Removed \(kind.displayName)"
+            showToast("Removed \(kind.displayName)")
             log(.info, "Removed \(kind.displayName) from \(url.path)")
         } catch {
             lastError = "Failed removing \(kind.displayName): \(error.localizedDescription)"
@@ -1651,6 +2236,7 @@ final class StudioViewModel: ObservableObject {
             let eng = engine
             lastError = nil
             isPreprocessing = true
+            updateWorkSleepAssertion()
             sfmStage = ""
             sfmProgress = nil
             liveSfmCameras = 0
@@ -1744,6 +2330,8 @@ final class StudioViewModel: ObservableObject {
                             }
                             return
                         }
+                        self.preparedDatasetURL = prep.datasetDir
+                        self.preparedAlignmentSignature = self.currentAlignmentSignature()
                         self.selectedURL = prep.datasetDir
                         self.probe = IGSStudioEngine.probeInput(atPath: prep.datasetDir.path)
                         if let depURL = prep.depthsDir {
@@ -1808,6 +2396,7 @@ final class StudioViewModel: ObservableObject {
         preprocessCancelled = false
         let prepEpoch = bumpSessionEpoch()
         isPreprocessing = true
+        updateWorkSleepAssertion()
         stage = .train
         statusMessage = preprocess.turntableMode
             ? "Turntable mode: masking background & estimating poses..."
@@ -1900,6 +2489,7 @@ final class StudioViewModel: ObservableObject {
                     let wasCancelled = self.preprocessCancelled
                     if self.preprocessTask === proc {
                         self.isPreprocessing = false
+                        self.updateWorkSleepAssertion()
                         self.preprocessTask = nil
                         self.preprocessCancelled = false
                         if self.statusMessage == "Stopping…" { self.statusMessage = "Ready" }
@@ -1923,6 +2513,8 @@ final class StudioViewModel: ObservableObject {
                         }
                         let dsURL = URL(fileURLWithPath: dsPath)
                         let newProbe = IGSStudioEngine.probeInput(atPath: dsPath)
+                        self.preparedDatasetURL = dsURL
+                        self.preparedAlignmentSignature = self.currentAlignmentSignature()
                         self.selectedURL = dsURL
                         self.probe = newProbe
                         if let depPath = obj["depths_dir"] as? String, !depPath.isEmpty {
@@ -1995,6 +2587,7 @@ final class StudioViewModel: ObservableObject {
         guard nativeCancelToken === token else { return }
         nativeCancelToken = nil
         isPreprocessing = false
+        updateWorkSleepAssertion()
         if statusMessage == "Stopping…" { statusMessage = "Ready" }
     }
 
@@ -2049,6 +2642,22 @@ final class StudioViewModel: ObservableObject {
         if probe?.kind == "Unknown" {
             lastError = probe?.detailSummary ?? "Unsupported capture format."
             log(.error, lastError!)
+            return
+        }
+        if hasReusableAlignment, let aligned = preparedDatasetURL {
+            if captureMode == .object,
+               let pr = Optional(IGSStudioEngine.probeInput(atPath: aligned.path)),
+               !pr.hasMasks,
+               !params.alphaMasks,
+               effectiveMasksDirForPreview(probe: pr).isEmpty,
+               params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines) != "none" {
+                selectedURL = aligned
+                probe = pr
+                runMaskGeneration(thenStartTraining: true)
+                return
+            }
+            log(.info, "Reusing existing photo alignment at \(aligned.path)")
+            startLiveTraining(at: aligned)
             return
         }
         if probe?.isVideo == true || probe?.isUnposedImages == true ||
@@ -2165,6 +2774,7 @@ final class StudioViewModel: ObservableObject {
                     self.readyTab = .summary
                     self.exportSelection.outputDir = cfg.outputDir
                     self.isRunningTraining = true
+                    self.updateWorkSleepAssertion()
                     let liveRaw = eng.currentViewDiagnostics()
                     if self.photoDiagnostics.isEmpty && !liveRaw.isEmpty {
                         self.photoDiagnostics = liveRaw.map { d in
@@ -2220,6 +2830,7 @@ final class StudioViewModel: ObservableObject {
     func togglePauseTraining() {
         guard snapshot.isLiveTraining && !snapshot.isFinished && !isEvaluating && !isLoadingScene && !isProcessingEdit else { return }
         isRunningTraining.toggle()
+        updateWorkSleepAssertion()
         if !isRunningTraining {
             trainingEpoch &+= 1
             statusMessage = "Paused at iter \(snapshot.iteration)"
@@ -2249,6 +2860,7 @@ final class StudioViewModel: ObservableObject {
                 if let stepErr {
                     if epoch == self.trainingEpoch {
                         self.isRunningTraining = false
+                        self.updateWorkSleepAssertion()
                         self.trainingEpoch &+= 1
                         self.lastError = "Training step failed: \(stepErr)"
                         self.statusMessage = "Training halted (error)"
@@ -2296,6 +2908,7 @@ final class StudioViewModel: ObservableObject {
                 }
                 if snap.isFinished {
                     self.isRunningTraining = false
+                    self.updateWorkSleepAssertion()
                     self.trainingEpoch &+= 1
                     self.hasFinishedTraining = true
                     self.statusMessage = String(format: "Finished %u iters in %.2fs (%.1f it/s)",
@@ -2352,17 +2965,43 @@ final class StudioViewModel: ObservableObject {
 
     // MARK: - Live -> Edit Handoff & Edit Tools
 
-    func handoffToEdit() {
+    func requestFinishTrainingEarly() {
+        requestHandoffToEdit(targetTab: .summary, autosave: true)
+    }
+
+    func requestHandoffToEdit(targetTab: ReadySidebarTab = .edit, autosave: Bool = false) {
+        if snapshot.isLiveTraining && !snapshot.isFinished {
+            let iter = Int(snapshot.iteration).formatted()
+            let maxIter = Int(snapshot.maxIterations).formatted()
+            let isSummary = (targetTab == .summary)
+            let risk = DiscardRisk(
+                title: isSummary ? "Finish training now?" : "Finish training early?",
+                message: "Training is at \(iter) of \(maxIter) iterations. Finishing now stops training for good and keeps the current splat so you can view, edit, or export it.",
+                confirmLabel: isSummary ? "Finish & Keep Splat" : "Finish & Edit",
+                keepLabel: "Keep Training"
+            )
+            discardPrompt = DiscardPrompt(
+                action: .handoffToEdit(targetTab: targetTab, autosave: autosave),
+                risk: risk
+            )
+            return
+        }
+        handoffToEdit(targetTab: targetTab, autosave: autosave)
+    }
+
+    func handoffToEdit(targetTab: ReadySidebarTab = .edit, autosave: Bool = false) {
         guard snapshot.isLiveTraining else {
+            readyTab = targetTab
             stage = .edit
             return
         }
         let wasFinished = snapshot.isFinished
         isRunningTraining = false
+        updateWorkSleepAssertion()
         trainingEpoch &+= 1
         bumpSessionEpoch()
         isProcessingEdit = true
-        statusMessage = "Handing off to Edit Scene..."
+        statusMessage = autosave ? "Finishing training & keeping splat..." : "Handing off to Edit Scene..."
         let eng = engine
         workerQueue.async { [weak self] in
             var errMsg: String?
@@ -2385,10 +3024,15 @@ final class StudioViewModel: ObservableObject {
                     self.trainPhotoPaths = photoPaths
                     self.applyBounds(b)
                     self.hasFinishedTraining = true
-                    self.readyTab = .edit
-                    self.stage = .edit
-                    self.statusMessage = "Editing \(formatCount(Int(snap.aliveCount))) splats"
-                    self.log(.success, "Handed off live session to Edit Scene (3D Mip & 2DGS baked)")
+                    self.readyTab = targetTab
+                    self.stage = (targetTab == .edit ? .edit : .train)
+                    self.statusMessage = "Kept \(formatCount(Int(snap.aliveCount))) splats"
+                    self.log(.success, wasFinished
+                        ? "Handed off finished session to Edit Scene (3D Mip & 2DGS baked)"
+                        : "Finished training early at \(Int(snap.aliveCount).formatted()) splats (ready to edit & export)")
+                    if autosave && !wasFinished {
+                        self.autosaveFinishedSplat()
+                    }
                     self.bumpViewport()
                 } else {
                     self.lastError = errMsg ?? "Handoff failed"
@@ -2398,12 +3042,50 @@ final class StudioViewModel: ObservableObject {
         }
     }
 
-    private func applyBounds(_ b: IGSSceneBounds) {
+    private func applyBounds(_ b: IGSSceneBounds, resetCropControls: Bool = true) {
         bounds = b
-        cropMinX = b.minX; cropMinY = b.minY; cropMinZ = b.minZ
-        cropMaxX = b.maxX; cropMaxY = b.maxY; cropMaxZ = b.maxZ
-        sphereRadius = max(0.1, b.extent * 0.45)
-        decimateEditTarget = max(1000, min(b.aliveCount, b.aliveCount / 2))
+        if resetCropControls {
+            cropMinX = b.minX; cropMinY = b.minY; cropMinZ = b.minZ
+            cropMaxX = b.maxX; cropMaxY = b.maxY; cropMaxZ = b.maxZ
+            sphereRadius = max(0.1, b.extent * 0.45)
+            decimateEditTarget = max(1000, min(b.aliveCount, b.aliveCount / 2))
+        }
+        syncCropPreview()
+    }
+
+    func resetCropBox() {
+        cropMinX = bounds.minX; cropMinY = bounds.minY; cropMinZ = bounds.minZ
+        cropMaxX = bounds.maxX; cropMaxY = bounds.maxY; cropMaxZ = bounds.maxZ
+        syncCropPreview()
+    }
+
+    func syncCropPreview() {
+        let cx = 0.5 * (bounds.minX + bounds.maxX)
+        let cy = 0.5 * (bounds.minY + bounds.maxY)
+        let cz = 0.5 * (bounds.minZ + bounds.maxZ)
+        let mode: Int
+        let keep: Bool
+        if snapshot.isEditing && readyTab == .edit {
+            switch activeCropPreview {
+            case .none:
+                mode = 0; keep = true
+            case .box:
+                mode = 1; keep = keepInsideBox
+            case .sphere:
+                mode = 2; keep = keepInsideSphere
+            }
+        } else {
+            mode = 0; keep = true
+        }
+        engine.setCropPreviewMode(
+            mode,
+            minX: cropMinX, minY: cropMinY, minZ: cropMinZ,
+            maxX: cropMaxX, maxY: cropMaxY, maxZ: cropMaxZ,
+            centerX: cx, centerY: cy, centerZ: cz,
+            radius: sphereRadius,
+            keepInside: keep
+        )
+        bumpViewport()
     }
 
     func toggleFP16() {
@@ -2412,6 +3094,7 @@ final class StudioViewModel: ObservableObject {
         compactFP16 = next
         engine.setCompactFP16(next)
         snapshot = engine.currentSnapshot()
+        showToast(next ? "Compact memory mode (FP16)" : "Full precision mode (FP32)")
         bumpViewport()
     }
 
@@ -2420,7 +3103,7 @@ final class StudioViewModel: ObservableObject {
         engine.cropBoxMinX(cropMinX, minY: cropMinY, minZ: cropMinZ,
                            maxX: cropMaxX, maxY: cropMaxY, maxZ: cropMaxZ,
                            keepInside: keepInsideBox)
-        refreshAfterEdit("Box crop applied")
+        refreshAfterEdit("Box crop applied", resetCropControls: false)
     }
 
     func applySphereCrop() {
@@ -2429,13 +3112,13 @@ final class StudioViewModel: ObservableObject {
         let cy = 0.5 * (bounds.minY + bounds.maxY)
         let cz = 0.5 * (bounds.minZ + bounds.maxZ)
         engine.cropSphereCenterX(cx, cy: cy, cz: cz, radius: sphereRadius, keepInside: keepInsideSphere)
-        refreshAfterEdit("Sphere crop applied")
+        refreshAfterEdit("Sphere crop applied", resetCropControls: false)
     }
 
     func autoLevel() {
         guard snapshot.isEditing else { return }
         engine.autoLevelPCA()
-        refreshAfterEdit("PCA auto-level applied")
+        refreshAfterEdit("Auto-level applied")
     }
 
     func recenter() {
@@ -2453,7 +3136,8 @@ final class StudioViewModel: ObservableObject {
     func rotateScene(axis: Int, degrees: Float) {
         guard snapshot.isEditing else { return }
         engine.rotateSceneAxis(axis, degrees: degrees)
-        refreshAfterEdit("Rotated \(Int(degrees))°")
+        let label = axis == 0 ? "Tilted" : (axis == 1 ? "Turned" : "Rolled")
+        refreshAfterEdit("\(label) \(Int(degrees))°")
     }
 
     func decimateInPlace() {
@@ -2479,6 +3163,7 @@ final class StudioViewModel: ObservableObject {
                     self.snapshot = snap
                     self.applyBounds(b)
                     self.statusMessage = "Decimated to \(formatCount(Int(snap.aliveCount))) splats"
+                    self.showToast(self.statusMessage)
                     self.log(.success, self.statusMessage)
                     self.bumpViewport()
                 } else {
@@ -2492,20 +3177,21 @@ final class StudioViewModel: ObservableObject {
     func undo() {
         guard snapshot.canUndo else { return }
         engine.undoEdit()
-        refreshAfterEdit("Undo")
+        refreshAfterEdit("Undo", resetCropControls: false)
     }
 
     func redo() {
         guard snapshot.canRedo else { return }
         engine.redoEdit()
-        refreshAfterEdit("Redo")
+        refreshAfterEdit("Redo", resetCropControls: false)
     }
 
-    private func refreshAfterEdit(_ msg: String) {
+    private func refreshAfterEdit(_ msg: String, resetCropControls: Bool = true) {
         markSplatChanged()
         snapshot = engine.currentSnapshot()
-        applyBounds(engine.sceneBounds())
+        applyBounds(engine.sceneBounds(), resetCropControls: resetCropControls)
         statusMessage = "\(msg) · \(formatCount(Int(snapshot.aliveCount))) alive"
+        showToast(statusMessage)
         bumpViewport()
     }
 
@@ -2530,6 +3216,7 @@ final class StudioViewModel: ObservableObject {
                 if errMsg == nil {
                     self?.log(.success, "Saved 1080p PNG snapshot to \(url.lastPathComponent)")
                     self?.statusMessage = "Saved \(url.lastPathComponent)"
+                    self?.showToast("Saved \(url.lastPathComponent)")
                 } else {
                     self?.lastError = errMsg ?? "PNG save failed"
                     self?.log(.error, self?.lastError ?? "PNG save failed")
@@ -2540,7 +3227,30 @@ final class StudioViewModel: ObservableObject {
 
     // MARK: - Exports
 
-    func runSelectedExports() {
+    private func resolvedExportTargets(sel: ExportJobSelection, base: String, baseDir: URL) -> [(label: String, path: String)] {
+        var targets: [(String, String)] = []
+        if sel.exportSOG { targets.append(("SOG v3", baseDir.appendingPathComponent("\(base).sog").path)) }
+        if sel.exportSPZ { targets.append(("SPZ v2", baseDir.appendingPathComponent("\(base).spz").path)) }
+        if sel.exportSplat { targets.append(("SPLAT", baseDir.appendingPathComponent("\(base).splat").path)) }
+        if sel.exportPLY {
+            if snapshot.isLiveTraining {
+                let ckpt = baseDir
+                    .appendingPathComponent("point_cloud")
+                    .appendingPathComponent("iteration_\(snapshot.iteration)")
+                    .appendingPathComponent("point_cloud.ply").path
+                targets.append(("PLY Checkpoint", ckpt))
+            } else {
+                targets.append(("PLY", baseDir.appendingPathComponent("\(base).ply").path))
+            }
+        }
+        if sel.exportUSDZ { targets.append(("USDZ Mesh", baseDir.appendingPathComponent("\(base).usdz").path)) }
+        if sel.exportGLB { targets.append(("GLB Mesh", baseDir.appendingPathComponent("\(base).glb").path)) }
+        if sel.exportOBJ { targets.append(("OBJ Mesh", baseDir.appendingPathComponent("\(base).obj").path)) }
+        if sel.exportMP4 { targets.append(("Turntable MP4", baseDir.appendingPathComponent("\(base)_turntable.mp4").path)) }
+        return targets
+    }
+
+    func requestSelectedExports() {
         guard hasScene else {
             lastError = "No scene loaded to export."
             return
@@ -2549,9 +3259,79 @@ final class StudioViewModel: ObservableObject {
         let baseDir = URL(fileURLWithPath: sel.outputDir.isEmpty
             ? (probe?.recommendedOutputDir ?? NSHomeDirectory() + "/Desktop/PlinthSplat_Export")
             : sel.outputDir)
-        let base = sel.baseName.isEmpty ? "scene" : sel.baseName
+        let base = sel.baseName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "scene" : sel.baseName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targets = resolvedExportTargets(sel: sel, base: base, baseDir: baseDir)
+        guard !targets.isEmpty else {
+            exportStatusText = "No formats selected"
+            showToast("Select at least one export format", isError: true)
+            return
+        }
+        let fm = FileManager.default
+        let existing = targets.filter { fm.fileExists(atPath: $0.path) }.map { URL(fileURLWithPath: $0.path).lastPathComponent }
+        if existing.isEmpty {
+            runSelectedExports()
+        } else {
+            exportOverwritePrompt = ExportOverwritePrompt(
+                existingNames: existing,
+                folderName: baseDir.lastPathComponent,
+                selection: sel
+            )
+        }
+    }
+
+    func confirmExportOverwrite() {
+        guard let prompt = exportOverwritePrompt else { return }
+        exportOverwritePrompt = nil
+        runSelectedExports(selectionOverride: prompt.selection)
+    }
+
+    func confirmExportKeepBoth() {
+        guard let prompt = exportOverwritePrompt else { return }
+        exportOverwritePrompt = nil
+        let sel = prompt.selection
+        let baseDir = URL(fileURLWithPath: sel.outputDir.isEmpty
+            ? (probe?.recommendedOutputDir ?? NSHomeDirectory() + "/Desktop/PlinthSplat_Export")
+            : sel.outputDir)
+        let origBase = sel.baseName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "scene" : sel.baseName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fm = FileManager.default
+        var suffix = 2
+        var uniqueBase = "\(origBase)_\(suffix)"
+        while true {
+            let targets = resolvedExportTargets(sel: sel, base: uniqueBase, baseDir: baseDir)
+            let ckptDir = baseDir.appendingPathComponent("\(uniqueBase)_checkpoint", isDirectory: true)
+            let collides = targets.contains { t in
+                if snapshot.isLiveTraining && t.label == "PLY Checkpoint" {
+                    return fm.fileExists(atPath: ckptDir.path)
+                }
+                return fm.fileExists(atPath: t.path)
+            }
+            if !collides { break }
+            suffix += 1
+            uniqueBase = "\(origBase)_\(suffix)"
+        }
+        let ckptOverride = snapshot.isLiveTraining ? baseDir.appendingPathComponent("\(uniqueBase)_checkpoint", isDirectory: true).path : nil
+        runSelectedExports(selectionOverride: sel, baseNameOverride: uniqueBase, checkpointDirOverride: ckptOverride)
+    }
+
+    func runSelectedExports(
+        selectionOverride: ExportJobSelection? = nil,
+        baseNameOverride: String? = nil,
+        checkpointDirOverride: String? = nil
+    ) {
+        guard hasScene else {
+            lastError = "No scene loaded to export."
+            return
+        }
+        let sel = selectionOverride ?? exportSelection
+        let baseDir = URL(fileURLWithPath: sel.outputDir.isEmpty
+            ? (probe?.recommendedOutputDir ?? NSHomeDirectory() + "/Desktop/PlinthSplat_Export")
+            : sel.outputDir)
+        let rawBase = baseNameOverride ?? sel.baseName
+        let base = rawBase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "scene" : rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isLive = snapshot.isLiveTraining
 
         isExporting = true
+        updateWorkSleepAssertion()
         exportHadFailures = false
         lastError = nil
         exportStatusText = "Preparing export jobs..."
@@ -2583,8 +3363,10 @@ final class StudioViewModel: ObservableObject {
                 }))
             }
             if sel.exportPLY {
-                let p = baseDir.path
-                jobs.append(("PLY Checkpoint", {
+                let p = isLive
+                    ? (checkpointDirOverride ?? baseDir.path)
+                    : baseDir.appendingPathComponent("\(base).ply").path
+                jobs.append((isLive ? "PLY Checkpoint" : "PLY", {
                     try eng.exportPLYCheckpoint(toDir: p)
                 }))
             }
@@ -2622,8 +3404,8 @@ final class StudioViewModel: ObservableObject {
 
             // Formats that keep the whole splat; meshes, videos and decimated copies don't count as saved.
             let fullSplatLabels: Set<String> = dec == 0
-                ? ["SOG v3", "SPZ v2", "SPLAT", "PLY Checkpoint"]
-                : ["PLY Checkpoint"]
+                ? ["SOG v3", "SPZ v2", "SPLAT", "PLY Checkpoint", "PLY"]
+                : ["PLY Checkpoint", "PLY"]
             var attempted = 0
             var savedFullSplat = false
             var failures: [(label: String, reason: String)] = []
@@ -2665,6 +3447,7 @@ final class StudioViewModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.exportCancelToken === cancelToken else { return }
                 self.isExporting = false
+                self.updateWorkSleepAssertion()
                 self.exportCancelToken = nil
                 // Stopped because the scene was closed or replaced; its results no longer apply here.
                 if cancelToken.isCancelled {
@@ -2675,6 +3458,7 @@ final class StudioViewModel: ObservableObject {
                 self.exportHadFailures = !failures.isEmpty
                 self.exportStatusText = Self.exportSummary(attempted: attempted, failed: failures.map(\.label))
                 self.statusMessage = self.exportStatusText
+                self.showToast(self.exportStatusText, isError: !failures.isEmpty, duration: 3.5)
                 if !failures.isEmpty {
                     self.lastError = failures.map { "\($0.label): \($0.reason)" }.joined(separator: "\n\n")
                 }
@@ -2699,6 +3483,7 @@ final class StudioViewModel: ObservableObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url.path, forType: .string)
         statusMessage = "Copied path"
+        showToast("Copied path")
     }
 
     func previewArtifact(_ url: URL) {
@@ -2721,7 +3506,11 @@ final class StudioViewModel: ObservableObject {
     func addBatchItems(urls: [URL], captureMode: CaptureMode = .object, turntable: Bool = false) {
         var used = Set(batchItems.map { $0.outputDir.lowercased() })
         for u in urls {
-            let base = u.deletingPathExtension().path + "_plinth_splat"
+            var isDir: ObjCBool = false
+            let dirExists = FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir) && isDir.boolValue
+            let base = dirExists
+                ? u.path + "_plinth_splat"
+                : u.deletingLastPathComponent().appendingPathComponent(Self.safeBaseName(for: u) + "_plinth_splat").path
             var candidate = base
             if used.contains(candidate.lowercased()) {
                 let withExt = u.path + "_plinth_splat"
@@ -2752,12 +3541,39 @@ final class StudioViewModel: ObservableObject {
         batchCancelToken?.cancel()
     }
 
-    func runBatchQueue(
-        preset: TrainingPreset,
-        exportSOG: Bool,
-        exportUSDZ: Bool,
-        exportMP4: Bool
-    ) {
+    private func postBatchNotification(succeeded: Int, failed: Int, cancelled: Int) {
+        let summary: String
+        if failed == 0 && cancelled == 0 {
+            summary = "Finished \(succeeded) capture\(succeeded == 1 ? "" : "s")."
+        } else {
+            var parts: [String] = []
+            if succeeded > 0 { parts.append("\(succeeded) done") }
+            if failed > 0 { parts.append("\(failed) failed") }
+            if cancelled > 0 { parts.append("\(cancelled) cancelled") }
+            summary = parts.joined(separator: ", ") + "."
+        }
+        showToast("Batch Queue: \(summary)", isError: failed > 0, duration: 5.0)
+        log(failed > 0 ? .warning : .success, "Batch Queue finished — \(summary)")
+        NSApp.requestUserAttention(.informationalRequest)
+
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Plinth Splat Batch Complete"
+        content.body = summary
+        content.sound = .default
+        let req = UNNotificationRequest(
+            identifier: "plinth.batch.\(UUID().uuidString)",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    func runBatchQueue() {
+        let preset = batchPreset
+        let exportSOG = batchExportSOG
+        let exportUSDZ = batchExportUSDZ
+        let exportMP4 = batchExportMP4
         // Finished captures stay finished; failed and cancelled ones are tried again.
         let runnable = batchItems.indices.filter { batchItems[$0].status != .done }
         guard !isRunningBatch, !runnable.isEmpty else { return }
@@ -2769,12 +3585,25 @@ final class StudioViewModel: ObservableObject {
         let token = NativePipelineCancelToken()
         batchCancelToken = token
         isRunningBatch = true
+        if batchSleepActivity == nil {
+            batchSleepActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.idleSystemSleepDisabled, .automaticTerminationDisabled],
+                reason: "Plinth Splat is running a batch queue"
+            )
+        }
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
         let itemsSnapshot = batchItems
         let basePreprocess = preprocess
 
-        workerQueue.async { [weak self] in
+        batchQueue.async { [weak self] in
+            var succeeded = 0
+            var failed = 0
+            var cancelledCount = 0
             for idx in runnable {
                 if token.isCancelled {
+                    cancelledCount += 1
                     Task { @MainActor [weak self] in
                         guard let self, idx < self.batchItems.count else { return }
                         self.batchItems[idx].status = .cancelled
@@ -2920,7 +3749,7 @@ final class StudioViewModel: ObservableObject {
                     }
                     if token.isCancelled { throw NativePipelineError.message("Cancelled") }
 
-                    let base = item.url.deletingPathExtension().lastPathComponent
+                    let base = Self.safeBaseName(for: item.url)
                     if exportSOG {
                         Task { @MainActor [weak self] in
                             guard let self, idx < self.batchItems.count else { return }
@@ -2954,6 +3783,7 @@ final class StudioViewModel: ObservableObject {
                     }
                     batchEngine.closeScene()
                     let dt = Date().timeIntervalSince(t0)
+                    succeeded += 1
                     Task { @MainActor [weak self] in
                         guard let self, idx < self.batchItems.count else { return }
                         self.batchItems[idx].status = .done
@@ -2963,6 +3793,7 @@ final class StudioViewModel: ObservableObject {
                 } catch {
                     let dt = Date().timeIntervalSince(t0)
                     let cancelled = token.isCancelled
+                    if cancelled { cancelledCount += 1 } else { failed += 1 }
                     Task { @MainActor [weak self] in
                         guard let self, idx < self.batchItems.count else { return }
                         self.batchItems[idx].status = cancelled ? .cancelled : .failed
@@ -2975,6 +3806,11 @@ final class StudioViewModel: ObservableObject {
                 guard let self else { return }
                 self.isRunningBatch = false
                 self.batchCancelToken = nil
+                if let act = self.batchSleepActivity {
+                    ProcessInfo.processInfo.endActivity(act)
+                    self.batchSleepActivity = nil
+                }
+                self.postBatchNotification(succeeded: succeeded, failed: failed, cancelled: cancelledCount)
             }
         }
     }

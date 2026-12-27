@@ -51,6 +51,61 @@ struct EmptyScreen: View {
                 .padding(.top, 6)
             }
 
+            if !vm.recentItems.isEmpty {
+                Divider()
+                    .frame(maxWidth: 460)
+                    .padding(.vertical, 8)
+
+                VStack(spacing: 10) {
+                    HStack {
+                        Text("RECENT")
+                            .font(PlinthDesign.bodyMediumFont(10.5))
+                            .tracking(1.0)
+                            .foregroundStyle(PlinthDesign.secondaryText)
+                        Spacer()
+                        Button("Clear") {
+                            vm.clearRecents()
+                        }
+                        .buttonStyle(PlinthTextButtonStyle())
+                    }
+                    .frame(maxWidth: 680)
+
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: 180, maximum: 240), spacing: 8)],
+                        spacing: 8
+                    ) {
+                        ForEach(vm.recentItems.prefix(6)) { item in
+                            Button {
+                                vm.ingestMultiple(urls: [URL(fileURLWithPath: item.path)])
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(PlinthDesign.accentText)
+                                    Text(item.name)
+                                        .font(PlinthDesign.bodyFont(11.5))
+                                        .foregroundStyle(PlinthDesign.text)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    PlinthBadge(text: item.kind, color: PlinthDesign.accentText)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(PlinthDesign.card, in: RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous)
+                                        .strokeBorder(PlinthDesign.cardBorder, lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help("\(item.kind) · \(item.path)")
+                        }
+                    }
+                    .frame(maxWidth: 680)
+                }
+            }
+
             if !vm.localSamples.isEmpty {
                 Divider()
                     .frame(maxWidth: 460)
@@ -80,7 +135,7 @@ struct EmptyScreen: View {
                                         .lineLimit(1)
                                         .truncationMode(.middle)
                                     Spacer(minLength: 4)
-                                    PlinthBadge(text: item.kind, color: PlinthDesign.purple)
+                                    PlinthBadge(text: item.kind, color: PlinthDesign.accentText)
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 8)
@@ -165,7 +220,11 @@ struct PhotoArea: View {
                         }
                     }
                 } else {
-                    Text("\(paths.count.formatted()) \(paths.count == 1 ? "photo" : "photos")")
+                    let totalCount = max(paths.count, pr?.viewCount ?? 0)
+                    let label = totalCount > paths.count
+                        ? "\(totalCount.formatted()) photos (showing \(paths.count.formatted()))"
+                        : "\(totalCount.formatted()) \(totalCount == 1 ? "photo" : "photos")"
+                    Text(label)
                         .font(PlinthDesign.bodyMediumFont(12))
                         .foregroundStyle(PlinthDesign.text)
                 }
@@ -180,7 +239,7 @@ struct PhotoArea: View {
                     PlinthBadge(text: "Masks", icon: "theatermasks", color: PlinthDesign.teal)
                 }
                 if pr?.hasSparsePoints == true {
-                    PlinthBadge(text: "Sparse PCD", icon: "circle.dotted", color: PlinthDesign.purple)
+                    PlinthBadge(text: "3D Points", icon: "circle.dotted", color: PlinthDesign.accentText)
                 }
 
                 Spacer()
@@ -254,10 +313,11 @@ struct PhotoCard: View {
 
     var body: some View {
         let diags = vm.photoDiagnostics
-        let hasDiag = index < diags.count
+        let hasDiag = index >= 0 && index < diags.count
         let diag = hasDiag ? diags[index] : nil
         let paths = vm.displayPhotoPaths
-        let path = diag?.imagePath ?? paths[min(index, max(0, paths.count - 1))]
+        let resolvedPath: String? = diag?.imagePath ?? (index >= 0 && index < paths.count ? paths[index] : nil)
+        if let path = resolvedPath {
         let totalCount = hasDiag ? diags.count : paths.count
         let name = diag?.fileName ?? URL(fileURLWithPath: path).lastPathComponent
         let pr = vm.probe
@@ -317,7 +377,7 @@ struct PhotoCard: View {
 
             if let diag, let sym = diag.status.symbol {
                 Label(diag.statusTitle, systemImage: sym)
-                    .font(.caption.weight(.semibold))
+                    .font(PlinthDesign.bodyMediumFont(11))
                     .foregroundStyle(diag.status.color)
                 if diag.supportPoints > 0 {
                     let g = diag.exposureGain
@@ -325,28 +385,26 @@ struct PhotoCard: View {
                         ? String(format: " · exposure %.2f×", g)
                         : ""
                     Text("Held in place by \(diag.supportPoints.formatted()) points\(expNote)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(PlinthDesign.bodyFont(10.5))
+                        .foregroundStyle(PlinthDesign.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let adv = diag.advice {
                     Text(adv)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(PlinthDesign.bodyFont(10.5))
+                        .foregroundStyle(PlinthDesign.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
             HStack {
                 Text("Photo \(index + 1) of \(totalCount)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+                    .font(PlinthDesign.monoFont(10.5))
+                    .foregroundStyle(PlinthDesign.secondaryText)
                 Spacer()
                 if vm.snapshot.splitGTAvailable {
-                    Toggle("Split GT", isOn: $vm.splitGT)
-                        .toggleStyle(.button)
-                        .controlSize(.mini)
+                    Toggle("Compare Photo", isOn: $vm.splitGT)
+                        .toggleStyle(PlinthToolbarToggleStyle())
                         .onChange(of: vm.splitGT) { _, _ in vm.bumpViewport() }
                 }
             }
@@ -358,6 +416,9 @@ struct PhotoCard: View {
             RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous)
                 .strokeBorder(PlinthDesign.separator.opacity(0.55), lineWidth: 1)
         )
+        } else {
+            EmptyView()
+        }
     }
 }
 
@@ -368,10 +429,11 @@ struct PreTrainingPhotoPreview: View {
 
     var body: some View {
         let diags = vm.photoDiagnostics
-        let hasDiag = index < diags.count
+        let hasDiag = index >= 0 && index < diags.count
         let diag = hasDiag ? diags[index] : nil
         let paths = vm.displayPhotoPaths
-        let path = diag?.imagePath ?? paths[min(index, max(0, paths.count - 1))]
+        let resolvedPath: String? = diag?.imagePath ?? (index >= 0 && index < paths.count ? paths[index] : nil)
+        if let path = resolvedPath {
         let totalCount = hasDiag ? diags.count : paths.count
         let name = diag?.fileName ?? URL(fileURLWithPath: path).lastPathComponent
         let pr = vm.probe
@@ -471,6 +533,9 @@ struct PreTrainingPhotoPreview: View {
             }
         }
         .background(PlinthDesign.viewportBackground)
+        } else {
+            EmptyView()
+        }
     }
 }
 

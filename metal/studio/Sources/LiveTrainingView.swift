@@ -10,12 +10,18 @@ struct WorkingSidebarView: View {
         let remaining = max(0, Double(s.maxIterations) - Double(s.iteration))
         let eta = (s.itersPerSec > 0.1 && !s.isFinished) ? (remaining / s.itersPerSec) : 0.0
         let activeStep = vm.isPreprocessing ? 0 : (vm.isLoadingScene ? 1 : 2)
+        let isPaused = (activeStep == 2 && !vm.isRunningTraining && !s.isFinished && !vm.isEvaluating)
+        let headerTitle: String = {
+            if vm.isEvaluating { return "Evaluating splat" }
+            if isPaused { return "Training paused" }
+            return "Making your splat"
+        }()
 
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     PlinthLogoView(size: 22, style: .badge)
-                    Text("Making your splat")
+                    Text(headerTitle)
                         .font(PlinthDesign.titleFont(18))
                         .foregroundStyle(PlinthDesign.text)
                 }
@@ -30,40 +36,47 @@ struct WorkingSidebarView: View {
                     title: "Preparing photos & poses",
                     stepIndex: 0,
                     activeStep: activeStep,
-                    fraction: activeStep == 0 ? vm.sfmProgress : nil
+                    fraction: activeStep == 0 ? vm.sfmProgress : nil,
+                    isPaused: false
                 )
                 stepRow(
                     title: "Loading on Metal 4.1",
                     stepIndex: 1,
                     activeStep: activeStep,
-                    fraction: nil
+                    fraction: nil,
+                    isPaused: false
                 )
                 stepRow(
-                    title: "Training",
+                    title: isPaused ? "Training (Paused)" : "Training",
                     stepIndex: 2,
                     activeStep: activeStep,
-                    fraction: frac
+                    fraction: frac,
+                    isPaused: isPaused
                 )
             }
 
             if activeStep == 2 {
                 VStack(alignment: .leading, spacing: 4) {
-                    if eta > 0.1 {
+                    if isPaused {
+                        Text("Paused at iteration \(Int(s.iteration).formatted()) of \(Int(s.maxIterations).formatted())")
+                            .font(PlinthDesign.bodyMediumFont(11.5))
+                            .foregroundStyle(PlinthDesign.warning)
+                    } else if eta > 0.1 {
                         Text("\(formatDuration(eta)) left")
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
+                            .font(PlinthDesign.bodyFont(11.5))
+                            .foregroundStyle(PlinthDesign.secondaryText)
                     }
                     if s.gaussianCount > 0 {
                         Text("\(Int(s.gaussianCount).formatted()) splats")
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
+                            .font(PlinthDesign.monoFont(11.5))
+                            .foregroundStyle(PlinthDesign.secondaryText)
                     }
                 }
 
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 5) {
                     detailGridRow("Iteration", "\(s.iteration) / \(s.maxIterations)")
                     detailGridRow("Loss", String(format: "%.4f", s.loss))
-                    detailGridRow("Train PSNR", String(format: "%.2f dB", s.psnr))
+                    detailGridRow("Photo match", s.psnr > 0 ? formatPSNRWithQuality(Double(s.psnr), decimals: 2) : "—")
                     if let e = vm.evalResult {
                         detailGridRow("Eval Train", String(format: "%.2f dB / %.4f", e.trainPSNR, e.trainSSIM))
                         if e.testViews > 0 {
@@ -72,20 +85,19 @@ struct WorkingSidebarView: View {
                     } else if let lastEval = vm.evalCurveHistory.last {
                         detailGridRow("Test PSNR", String(format: "%.2f dB / %.4f", lastEval.testPSNR, lastEval.testSSIM))
                     }
-                    detailGridRow("Speed", String(format: "%.1f it/s", s.itersPerSec))
+                    detailGridRow("Speed", isPaused ? "Paused" : String(format: "%.1f it/s", s.itersPerSec))
                     detailGridRow("Memory", String(format: "%.0f MB", s.memoryMB))
                 }
-                .font(.callout)
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(vm.statusMessage)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(PlinthDesign.bodyFont(11.5))
+                        .foregroundStyle(PlinthDesign.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                     if activeStep == 0 && vm.liveSfmCameras > 0 {
                         Text("\(vm.liveSfmCameras) cameras · \(formatCount(vm.liveSfmPoints)) sparse points")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.tertiary)
+                            .font(PlinthDesign.monoFont(10.5))
+                            .foregroundStyle(PlinthDesign.tertiaryText)
                     }
                 }
             }
@@ -98,53 +110,49 @@ struct WorkingSidebarView: View {
                 Toggle("Logs", isOn: $vm.showLogDrawer)
                     .toggleStyle(.checkbox)
             }
-            .font(.callout)
+            .font(PlinthDesign.bodyFont(11.5))
 
             Spacer()
 
             if vm.hasScene {
-                gossamerNote("Click a photo to look through it. Drag to orbit, pinch to zoom, scroll to pan.")
+                gossamerNote("Click a photo to view it. Drag to orbit, scroll to pan, pinch to zoom, or fly with WASD / QE (R to reset, Space to pause).")
             }
 
             VStack(spacing: 8) {
                 if s.isLiveTraining && !s.isFinished {
-                    Button {
-                        vm.togglePauseTraining()
-                    } label: {
-                        Text(vm.isRunningTraining ? "Pause" : "Resume")
-                            .frame(maxWidth: .infinity)
+                    if s.iteration > 0 {
+                        Button("Finish Now") {
+                            vm.requestFinishTrainingEarly()
+                        }
+                        .buttonStyle(PlinthPrimaryButtonStyle(compact: true, fullWidth: true))
+                        .disabled(vm.isEvaluating || vm.isLoadingScene || vm.isProcessingEdit)
                     }
-                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+
+                    Button(vm.isRunningTraining ? "Pause" : "Resume") {
+                        vm.togglePauseTraining()
+                    }
+                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true, fullWidth: true))
                     .disabled(vm.isEvaluating || vm.isLoadingScene)
 
                     if vm.params.evalSplit {
-                        Button {
+                        Button(vm.isEvaluating ? "Evaluating…" : "Evaluate Train / Test") {
                             vm.runEvaluation()
-                        } label: {
-                            Text(vm.isEvaluating ? "Evaluating…" : "Evaluate Train / Test")
-                                .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+                        .buttonStyle(PlinthSecondaryButtonStyle(compact: true, fullWidth: true))
                         .disabled(vm.isEvaluating)
                     }
 
-                    Button {
+                    Button("Export Checkpoint…") {
                         vm.showLiveExportSheet = true
-                    } label: {
-                        Text("Export Checkpoint…")
-                            .frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true))
+                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true, fullWidth: true))
                     .disabled(!vm.hasScene || vm.isExporting)
                 }
 
-                Button {
+                Button("Cancel") {
                     vm.requestDiscard(.cancelWork)
-                } label: {
-                    Text("Cancel")
-                        .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
+                .buttonStyle(PlinthDestructiveButtonStyle(compact: true, fullWidth: true))
                 // With a photo open, Esc closes the photo instead.
                 .keyboardShortcut(vm.selectedPhotoIndex == nil ? .cancelAction : nil)
             }
@@ -154,23 +162,25 @@ struct WorkingSidebarView: View {
     }
 
     @ViewBuilder
-    private func stepRow(title: String, stepIndex: Int, activeStep: Int, fraction: Double?) -> some View {
+    private func stepRow(title: String, stepIndex: Int, activeStep: Int, fraction: Double?, isPaused: Bool) -> some View {
         let isDone = stepIndex < activeStep
         let isCurrent = stepIndex == activeStep
+        let iconName = isDone ? "checkmark.circle.fill" : (isCurrent ? (isPaused ? "pause.circle.fill" : "circle.dotted") : "circle")
+        let iconColor = isDone ? PlinthDesign.success : (isCurrent ? (isPaused ? PlinthDesign.warning : PlinthDesign.accentText) : PlinthDesign.secondaryText)
         VStack(alignment: .leading, spacing: 5) {
             Label {
                 Text(title)
                     .font(isCurrent ? PlinthDesign.bodyMediumFont(12) : PlinthDesign.bodyFont(12))
             } icon: {
-                Image(systemName: isDone ? "checkmark.circle.fill" : (isCurrent ? "circle.dotted" : "circle"))
-                    .foregroundStyle(isDone ? PlinthDesign.success : (isCurrent ? PlinthDesign.accentText : PlinthDesign.secondaryText))
+                Image(systemName: iconName)
+                    .foregroundStyle(iconColor)
             }
             .foregroundStyle(isCurrent || isDone ? PlinthDesign.text : PlinthDesign.secondaryText)
 
             if isCurrent {
                 if let fraction {
                     ProgressView(value: min(max(fraction, 0), 1))
-                        .tint(PlinthDesign.purple)
+                        .tint(isPaused ? PlinthDesign.warning : PlinthDesign.purple)
                         .accessibilityLabel(title)
                 } else {
                     ProgressView()
@@ -180,7 +190,7 @@ struct WorkingSidebarView: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityValue(isDone ? "Done" : (isCurrent ? "In progress" : "Waiting"))
+        .accessibilityValue(isDone ? "Done" : (isCurrent ? (isPaused ? "Paused" : "In progress") : "Waiting"))
     }
 
     private func formatDuration(_ seconds: Double) -> String {

@@ -4,6 +4,7 @@ struct ModelsManagerView: View {
     @ObservedObject var vm: StudioViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var licensePromptKind: CoreMLModelKind? = nil
+    @State private var pendingRemoveKind: CoreMLModelKind? = nil
 
     private let brewCommand = "brew install colmap glomap"
     private let pythonCommand = NativeCoreMLRunner.neuralPoseSetupCommand
@@ -130,6 +131,29 @@ struct ModelsManagerView: View {
         .onAppear {
             vm.refreshModelAvailability()
         }
+        .overlay(alignment: .bottom) {
+            StudioToastOverlay(vm: vm)
+                .padding(.bottom, 16)
+        }
+        .alert(
+            "Remove \(pendingRemoveKind?.displayName ?? "model")?",
+            isPresented: Binding(
+                get: { pendingRemoveKind != nil },
+                set: { if !$0 { pendingRemoveKind = nil } }
+            ),
+            presenting: pendingRemoveKind
+        ) { kind in
+            Button("Remove", role: .destructive) {
+                pendingRemoveKind = nil
+                vm.removeModel(kind)
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRemoveKind = nil
+            }
+        } message: { kind in
+            let sizeText = vm.installedModelSizes[kind].map { formatBytes($0) } ?? "\(kind.archiveSizeMB) MB"
+            Text("This deletes the downloaded \(kind.displayName) files (\(sizeText)) from your Mac. You can download it again later.")
+        }
         .sheet(item: $licensePromptKind) { kind in
             ModelLicenseSheet(
                 kind: kind,
@@ -215,7 +239,7 @@ struct ModelsManagerView: View {
 
                         if removable {
                             Button("Remove") {
-                                vm.removeModel(kind)
+                                pendingRemoveKind = kind
                             }
                             .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
                             .disabled(vm.isPreprocessing || vm.isRunningTraining || vm.isLoadingScene)

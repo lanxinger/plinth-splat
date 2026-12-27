@@ -50,6 +50,40 @@ struct ContentView: View {
             return true
         }
         .modifier(StudioAlertsModifier(vm: vm, active: !vm.hasModalSheet))
+        .overlay(alignment: .bottom) {
+            if !vm.hasModalSheet {
+                StudioToastOverlay(vm: vm)
+                    .padding(.bottom, 18)
+            }
+        }
+        .overlay(alignment: .top) {
+            if vm.isRunningBatch && !vm.showBatchQueue && !vm.hasModalSheet {
+                Button {
+                    vm.showBatchQueue = true
+                } label: {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(PlinthDesign.purple)
+                        Text(vm.batchProgressSummary)
+                            .font(PlinthDesign.bodyMediumFont(11.5))
+                            .foregroundStyle(PlinthDesign.text)
+                        Text("Show Queue")
+                            .font(PlinthDesign.bodyFont(11))
+                            .foregroundStyle(PlinthDesign.accentText)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(PlinthDesign.purple.opacity(0.45), lineWidth: 1)
+                    )
+                    .shadow(color: .black.opacity(0.16), radius: 8, y: 3)
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 10)
+            }
+        }
         .dismissalConfirmationDialog(
             vm.quitRisk?.title ?? "",
             shouldPresent: vm.quitRisk != nil && !vm.quitConfirmed
@@ -118,6 +152,52 @@ private struct StudioAlertsModifier: ViewModifier {
             } message: { prompt in
                 Text(prompt.risk.message)
             }
+            .alert(
+                "Replace existing files?",
+                isPresented: Binding(
+                    get: { active && vm.exportOverwritePrompt != nil },
+                    set: { if !$0 { vm.exportOverwritePrompt = nil } }
+                ),
+                presenting: vm.exportOverwritePrompt
+            ) { _ in
+                Button("Replace", role: .destructive) { vm.confirmExportOverwrite() }
+                Button("Keep Both") { vm.confirmExportKeepBoth() }
+                Button("Cancel", role: .cancel) { vm.exportOverwritePrompt = nil }
+            } message: { prompt in
+                let list = prompt.existingNames.prefix(5).joined(separator: ", ")
+                let extra = prompt.existingNames.count > 5 ? " and \(prompt.existingNames.count - 5) more" : ""
+                Text("Already exists in '\(prompt.folderName)': \(list)\(extra).")
+            }
+    }
+}
+
+struct StudioToastOverlay: View {
+    @ObservedObject var vm: StudioViewModel
+
+    var body: some View {
+        if let msg = vm.toastMessage, !msg.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: vm.toastIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(vm.toastIsError ? PlinthDesign.coral : PlinthDesign.success)
+                Text(msg)
+                    .font(PlinthDesign.bodyMediumFont(11.5))
+                    .foregroundStyle(PlinthDesign.text)
+                    .lineLimit(2)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.regularMaterial, in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(
+                    (vm.toastIsError ? PlinthDesign.coral : PlinthDesign.separator).opacity(0.6),
+                    lineWidth: 1
+                )
+            )
+            .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+            .allowsHitTesting(false)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
     }
 }
 
