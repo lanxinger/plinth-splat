@@ -123,6 +123,17 @@ int main() {
                 std::printf("[Studio Test] Crop overlays OK: box_px=%zu sphere_px=%zu\n", boxLit, sphereLit);
                 check(boxLit > 100, "Box crop wireframe must render visible pixels");
                 check(sphereLit > 100, "Sphere crop wireframe must render visible pixels");
+
+                // Inverted box crop bounds must be normalized identically to the preview
+                check([sEng sceneBounds].aliveCount == 2, "mini.ply should start with 2 alive splats");
+                [sEng cropBoxMinX:0.0f minY:0.0f minZ:0.0f
+                             maxX:-2.0f maxY:-2.0f maxZ:-2.0f
+                       keepInside:YES];
+                check([sEng sceneBounds].aliveCount == 1,
+                      "Inverted box crop with keepInside=YES must keep the splat inside [-2,0]^3");
+                [sEng undoEdit];
+                check([sEng sceneBounds].aliveCount == 2, "Undo after inverted box crop must restore both splats");
+                std::printf("[Studio Test] Inverted box crop normalization OK\n");
                 fs::remove_all(synthDir);
             }
 

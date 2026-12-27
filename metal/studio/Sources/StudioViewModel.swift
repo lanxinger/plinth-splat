@@ -77,6 +77,7 @@ final class StudioViewModel: ObservableObject {
     @Published var isMaskingPreview: Bool = false
     @Published var preprocessedDepthsDir: String = ""
     @Published var preprocessedMasksDir: String = ""
+    private var generatedMasksSignature: MaskingSignature?
     @Published var masksRevision: UInt64 = 0
     @Published var lastMaskBackendLabel: String = ""
     @Published var installedModels: [CoreMLModelKind: URL] = [:]
@@ -367,6 +368,26 @@ final class StudioViewModel: ObservableObject {
             return url.deletingPathExtension().lastPathComponent
         }
         return url.lastPathComponent
+    }
+
+    private func currentMaskingSignature() -> MaskingSignature {
+        MaskingSignature(preprocess: preprocess, invertMasks: params.invertMasks)
+    }
+
+    private func clearStaleGeneratedMasksIfNeeded() {
+        guard !preprocessedMasksDir.isEmpty,
+              let sig = generatedMasksSignature,
+              sig != currentMaskingSignature() else {
+            return
+        }
+        let currentMasks = params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if currentMasks == preprocessedMasksDir {
+            params.masksDir = ""
+        }
+        preprocessedMasksDir = ""
+        generatedMasksSignature = nil
+        lastMaskBackendLabel = ""
+        masksRevision &+= 1
     }
 
     private func currentAlignmentSignature() -> AlignmentSignature {
@@ -1053,7 +1074,6 @@ final class StudioViewModel: ObservableObject {
         updateWorkSleepAssertion()
         showLiveExportSheet = false
         activeCropPreview = .none
-        engine.setCropPreviewMode(0, minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0, centerX: 0, centerY: 0, centerZ: 0, radius: 1, keepInside: true)
         trainingEpoch &+= 1
         let reloadColmapURL: URL? = preserveDiagnostics ? (preparedDatasetURL ?? ((originalProbe?.kind == "COLMAP") ? originalInputURL : nil)) : nil
         closeSceneOnWorker(thenReloadSparse: reloadColmapURL)
@@ -1131,6 +1151,7 @@ final class StudioViewModel: ObservableObject {
         preparedAlignmentSignature = nil
         preprocessedDepthsDir = ""
         preprocessedMasksDir = ""
+        generatedMasksSignature = nil
         lastMaskBackendLabel = ""
         evalResult = nil
         metricsHistory = []
@@ -1443,6 +1464,7 @@ final class StudioViewModel: ObservableObject {
         exportSelection.baseName = Self.safeBaseName(for: url)
         preprocessedDepthsDir = ""
         preprocessedMasksDir = ""
+        generatedMasksSignature = nil
         lastMaskBackendLabel = ""
         trainPhotoPaths = []
         photoDiagnostics = []
@@ -1776,7 +1798,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     func removeModel(_ kind: CoreMLModelKind) {
-        guard !isPreprocessing, !isDownloading(kind), !isRunningTraining, !isLoadingScene else { return }
+        guard !isPreprocessing, !isDownloading(kind), !isRunningTraining, !isLoadingScene, !isRunningBatch else { return }
         guard let url = installedModels[kind], NativeCoreMLRunner.isRemovableModel(kind, url: url) else { return }
         do {
             try NativeCoreMLRunner.removeInstalledModel(kind, resolvedURL: url)
@@ -2157,6 +2179,7 @@ final class StudioViewModel: ObservableObject {
                         return
                     }
                     self.preprocessedMasksDir = maskURL.path
+                    self.generatedMasksSignature = MaskingSignature(preprocess: opts, invertMasks: self.params.invertMasks)
                     self.masksRevision &+= 1
                     self.lastMaskBackendLabel = backendLabel
                     if self.captureMode == .object {
@@ -2222,6 +2245,7 @@ final class StudioViewModel: ObservableObject {
             stage = .configure
             return
         }
+        clearStaleGeneratedMasksIfNeeded()
         params.resumePath = ""
         let probeKind = probe?.kind ?? ""
         let opts = preprocess
@@ -2346,7 +2370,10 @@ final class StudioViewModel: ObservableObject {
                             }
                         }
                         if let mURL = prep.masksDir {
-                            self.preprocessedMasksDir = mURL.path
+                            if explicitMasks.isEmpty || mURL.path != explicitMasks {
+                                self.preprocessedMasksDir = mURL.path
+                                self.generatedMasksSignature = MaskingSignature(preprocess: opts, invertMasks: invMasks)
+                            }
                             self.masksRevision &+= 1
                             self.params.masksDir = mURL.path
                         }
@@ -2392,9 +2419,11 @@ final class StudioViewModel: ObservableObject {
             )
             return
         }
+        clearStaleGeneratedMasksIfNeeded()
         lastError = nil
         preprocessCancelled = false
         let prepEpoch = bumpSessionEpoch()
+        let maskSigSnapshot = currentMaskingSignature()
         isPreprocessing = true
         updateWorkSleepAssertion()
         stage = .train
@@ -2530,8 +2559,10 @@ final class StudioViewModel: ObservableObject {
                             }
                         }
                         if let maskPath = obj["masks_dir"] as? String, !maskPath.isEmpty {
-                            if maskPath.hasSuffix("_birefnet_masks") || maskPath.hasSuffix("/masks") {
+                            if (trimmedMasksDir.isEmpty || maskPath != trimmedMasksDir) &&
+                                (maskPath.hasSuffix("_birefnet_masks") || maskPath.hasSuffix("/masks")) {
                                 self.preprocessedMasksDir = maskPath
+                                self.generatedMasksSignature = maskSigSnapshot
                             }
                             self.masksRevision &+= 1
                             self.params.masksDir = maskPath
@@ -2644,6 +2675,7 @@ final class StudioViewModel: ObservableObject {
             log(.error, lastError!)
             return
         }
+        clearStaleGeneratedMasksIfNeeded()
         if hasReusableAlignment, let aligned = preparedDatasetURL {
             if captureMode == .object,
                let pr = Optional(IGSStudioEngine.probeInput(atPath: aligned.path)),

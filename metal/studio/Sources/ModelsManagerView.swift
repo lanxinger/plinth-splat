@@ -242,7 +242,7 @@ struct ModelsManagerView: View {
                                 pendingRemoveKind = kind
                             }
                             .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
-                            .disabled(vm.isPreprocessing || vm.isRunningTraining || vm.isLoadingScene)
+                            .disabled(vm.isPreprocessing || vm.isRunningTraining || vm.isLoadingScene || vm.isRunningBatch)
                         } else {
                             Text("Managed externally")
                                 .font(PlinthDesign.bodyFont(10))

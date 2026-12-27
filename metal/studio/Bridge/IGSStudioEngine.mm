@@ -2812,13 +2812,16 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
          keepInside:(BOOL)keepInside {
     std::lock_guard<std::recursive_mutex> lk(_mu);
     if (!_edit.has_base || _live) return;
+    const float loX = std::min(minX, maxX), hiX = std::max(minX, maxX);
+    const float loY = std::min(minY, maxY), hiY = std::max(minY, maxY);
+    const float loZ = std::min(minZ, maxZ), hiZ = std::max(minZ, maxZ);
     _edit.push_undo();
     for (uint32_t i = 0; i < _edit.base_count; ++i) {
         if (!_edit.cur.alive[i]) continue;
         const float x = _edit.cur_xyz[3 * i + 0];
         const float y = _edit.cur_xyz[3 * i + 1];
         const float z = _edit.cur_xyz[3 * i + 2];
-        const bool in = (x >= minX && x <= maxX && y >= minY && y <= maxY && z >= minZ && z <= maxZ);
+        const bool in = (x >= loX && x <= hiX && y >= loY && y <= hiY && z >= loZ && z <= hiZ);
         if (keepInside ? !in : in) _edit.cur.alive[i] = 0u;
     }
     _edit.recompute_bounds();

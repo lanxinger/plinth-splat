@@ -509,6 +509,28 @@ struct ExportOverwritePrompt {
     let selection: ExportJobSelection
 }
 
+struct MaskingSignature: Equatable {
+    var maskBackend: MaskBackend
+    var maskModel: String
+    var maskRes: Int
+    var maskThreshold: Double
+    var maskDilatePx: Int
+    var maskErodePx: Int
+    var maskCoremlPath: String
+    var invertMasks: Bool
+
+    init(preprocess p: PreprocessOptions, invertMasks: Bool) {
+        self.maskBackend = p.maskBackend
+        self.maskModel = p.maskModel
+        self.maskRes = p.maskRes
+        self.maskThreshold = p.maskThreshold
+        self.maskDilatePx = p.maskDilatePx
+        self.maskErodePx = p.maskErodePx
+        self.maskCoremlPath = p.maskCoremlPath
+        self.invertMasks = invertMasks
+    }
+}
+
 struct AlignmentSignature: Equatable {
     var videoFPS: Double
     var maxFrames: Int
