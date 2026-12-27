@@ -394,8 +394,21 @@ final class StudioViewModel: ObservableObject {
         clearGeneratedMasks()
     }
 
+    private func effectiveCustomMasksDirForAlignment() -> String {
+        guard preprocess.turntableMode else { return "" }
+        let trimmed = params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !preprocessedMasksDir.isEmpty && trimmed == preprocessedMasksDir {
+            return ""
+        }
+        return trimmed
+    }
+
     private func currentAlignmentSignature() -> AlignmentSignature {
-        AlignmentSignature(preprocess: preprocess, invertMasks: params.invertMasks)
+        AlignmentSignature(
+            preprocess: preprocess,
+            invertMasks: params.invertMasks,
+            customMasksDir: effectiveCustomMasksDirForAlignment()
+        )
     }
 
     var hasReusableAlignment: Bool {
@@ -2265,6 +2278,7 @@ final class StudioViewModel: ObservableObject {
             let token = NativePipelineCancelToken()
             nativeCancelToken = token
             let prepEpoch = bumpSessionEpoch()
+            let alignSigSnapshot = currentAlignmentSignature()
             let eng = engine
             lastError = nil
             isPreprocessing = true
@@ -2363,7 +2377,7 @@ final class StudioViewModel: ObservableObject {
                             return
                         }
                         self.preparedDatasetURL = prep.datasetDir
-                        self.preparedAlignmentSignature = self.currentAlignmentSignature()
+                        self.preparedAlignmentSignature = alignSigSnapshot
                         self.selectedURL = prep.datasetDir
                         self.probe = IGSStudioEngine.probeInput(atPath: prep.datasetDir.path)
                         if let depURL = prep.depthsDir {
@@ -2435,6 +2449,7 @@ final class StudioViewModel: ObservableObject {
         lastError = nil
         preprocessCancelled = false
         let prepEpoch = bumpSessionEpoch()
+        let alignSigSnapshot = currentAlignmentSignature()
         let maskSigSnapshot = currentMaskingSignature()
         isPreprocessing = true
         updateWorkSleepAssertion()
@@ -2555,7 +2570,7 @@ final class StudioViewModel: ObservableObject {
                         let dsURL = URL(fileURLWithPath: dsPath)
                         let newProbe = IGSStudioEngine.probeInput(atPath: dsPath)
                         self.preparedDatasetURL = dsURL
-                        self.preparedAlignmentSignature = self.currentAlignmentSignature()
+                        self.preparedAlignmentSignature = alignSigSnapshot
                         self.selectedURL = dsURL
                         self.probe = newProbe
                         if let depPath = obj["depths_dir"] as? String, !depPath.isEmpty {

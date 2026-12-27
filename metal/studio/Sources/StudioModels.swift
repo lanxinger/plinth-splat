@@ -572,10 +572,11 @@ struct AlignmentSignature: Equatable {
     var maskErodePx: Int
     var maskCoremlPath: String
     var invertMasks: Bool
+    var customMasksDir: String
     var refineQuickScanPoses: Bool
     var minRegFrac: Double
 
-    init(preprocess p: PreprocessOptions, invertMasks: Bool) {
+    init(preprocess p: PreprocessOptions, invertMasks: Bool, customMasksDir: String = "") {
         self.videoFPS = p.videoFPS
         self.maxFrames = p.maxFrames
         self.lensMode = p.lensMode
@@ -604,6 +605,7 @@ struct AlignmentSignature: Equatable {
         self.maskErodePx = p.turntableMode ? p.maskErodePx : 0
         self.maskCoremlPath = p.turntableMode ? p.maskCoremlPath : ""
         self.invertMasks = p.turntableMode ? invertMasks : false
+        self.customMasksDir = p.turntableMode ? customMasksDir : ""
         self.refineQuickScanPoses = p.refineQuickScanPoses
         self.minRegFrac = p.minRegFrac
     }
