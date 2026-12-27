@@ -65,7 +65,14 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
             rast_.encode_forward_training_render_indirect(enc, st.width, st.height, st.bg, pred_chw_,
                                                           st.use_depth ? &pred_depth_ : nullptr);
         }
-        if (st.use_bilagrid) {
+        if (st.use_ppisp) {
+            encode_ppisp_forward(enc, st.view_id, st.width, st.height, pred_chw_, pred_app_chw_);
+            encode_loss(enc, pred_app_chw_, *st.target, st.width, st.height, st.loss_cfg,
+                        dL_dapp_, st.mask, st.valid_pixels);
+            uint32_t gcnt = 0u;
+            encode_ppisp_backward(enc, st.view_id, st.width, st.height, pred_chw_, dL_dapp_, dL_dpixels_,
+                                  ppisp_grad_sums_, gcnt);
+        } else if (st.use_bilagrid) {
             encode_bilagrid_forward(enc, st.view_id, st.width, st.height, pred_chw_, pred_app_chw_);
             encode_loss(enc, pred_app_chw_, *st.target, st.width, st.height, st.loss_cfg,
                         dL_dapp_, st.mask, st.valid_pixels);
@@ -142,7 +149,15 @@ uint32_t MetalTrainer::replay_indirect_b1_sync(const PendingIndirectStep& st, do
         const bool overflow = rast_.read_indirect_overflow(total_pairs);
         rast_.record_indirect_pairs(total_pairs);
         last_pairs = total_pairs;
-        if (!overflow) return last_pairs;
+        if (!overflow) {
+            if (st.use_ppisp && ppisp_.enabled()) {
+                const uint32_t plane = st.width * st.height;
+                const uint32_t gcnt = (plane + IGS_PPISP_GROUP - 1u) / IGS_PPISP_GROUP;
+                ppisp_.accumulate_gpu_sums(ppisp_grad_sums_.data_as<float>(), gcnt, st.view_id);
+                ppisp_.step_adam(st.ppisp_lr);
+            }
+            return last_pairs;
+        }
         if (step_ > 0u) --step_;
         if (st.use_app && st.view_id < app_steps_.size() && app_steps_[st.view_id] > 0u) {
             --app_steps_[st.view_id];
@@ -162,12 +177,17 @@ void MetalTrainer::flush_async_impl(bool allow_replay) const {
     const bool was_indirect = pending_was_indirect_;
     const uint32_t app_view = pending_app_view_;
     const uint32_t bg_view = pending_bg_view_;
+    const uint32_t ppisp_view = pending_ppisp_view_;
+    const uint32_t ppisp_groups = pending_ppisp_groups_;
+    const float ppisp_lr = pending_ppisp_lr_;
     PendingIndirectStep retry = std::move(pending_retry_);
     pending_retry_ = PendingIndirectStep{};
     pending_cb2_ = nullptr;
     pending_was_indirect_ = false;
     pending_app_view_ = 0xFFFFFFFFu;
     pending_bg_view_ = 0xFFFFFFFFu;
+    pending_ppisp_view_ = 0xFFFFFFFFu;
+    pending_ppisp_groups_ = 0u;
     last_completed_cb2_ms_ = MetalContext::wait_completed(cb);
     if (was_indirect) {
         uint32_t total_pairs = 0u;
@@ -196,6 +216,10 @@ void MetalTrainer::flush_async_impl(bool allow_replay) const {
             pending_handles_.clear();
             return;
         }
+    }
+    if (ppisp_view != 0xFFFFFFFFu && ppisp_groups > 0u && ppisp_.enabled()) {
+        ppisp_.accumulate_gpu_sums(ppisp_grad_sums_async_.data_as<float>(), ppisp_groups, ppisp_view);
+        ppisp_.step_adam(ppisp_lr);
     }
     pending_handles_.clear();
     const float* acc = loss_accum_.data_as<float>();
@@ -251,6 +275,67 @@ void MetalTrainer::init_bilagrid(uint32_t num_views) {
         p[i * 12u + 10u] = 1.0f;
     }
     bilagrid_steps_.assign(num_views, 0u);
+}
+
+void MetalTrainer::init_ppisp(
+    const std::vector<uint32_t>& view_to_photo,
+    const std::vector<uint32_t>& view_to_lens,
+    const std::vector<std::array<float, 3>>& init_photo_gains,
+    const std::vector<PpispViewPart>& view_parts) {
+    flush_async();
+    ppisp_.init(view_to_photo, view_to_lens, init_photo_gains, view_parts);
+}
+
+void MetalTrainer::encode_ppisp_forward(
+    void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
+    const MetalBuffer& pred_raw, MetalBuffer& pred_out) {
+    const uint32_t plane = width * height;
+    pred_out.resize(ctx_.mtl_device(), size_t(plane) * 3u * sizeof(float));
+    const PpispUniforms u = ppisp_.make_uniforms(view_idx, width, height);
+    ctx_.encode_compute(encoder, "ppisp_forward",
+                        {pred_raw.binding(), pred_out.binding()},
+                        {{&u, sizeof(u)}},
+                        plane, 1u, 1u, 256u, 1u, 1u, true);
+}
+
+void MetalTrainer::encode_ppisp_backward(
+    void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
+    const MetalBuffer& pred_raw, const MetalBuffer& dL_dout,
+    MetalBuffer& dL_draw, MetalBuffer& sums_buf, uint32_t& out_groups) {
+    const uint32_t plane = width * height;
+    const uint32_t groups = (plane + IGS_PPISP_GROUP - 1u) / IGS_PPISP_GROUP;
+    out_groups = groups;
+    dL_draw.resize(ctx_.mtl_device(), size_t(plane) * 3u * sizeof(float));
+    sums_buf.resize(ctx_.mtl_device(), size_t(groups) * IGS_PPISP_SUMS * sizeof(float));
+    const PpispUniforms u = ppisp_.make_uniforms(view_idx, width, height);
+    ctx_.encode_compute(encoder, "ppisp_backward",
+                        {pred_raw.binding(), dL_dout.binding(), dL_draw.binding(), sums_buf.binding()},
+                        {{&u, sizeof(u)}},
+                        groups * IGS_PPISP_GROUP, 1u, 1u, IGS_PPISP_GROUP, 1u, 1u, true);
+}
+
+void MetalTrainer::apply_ppisp_forward(
+    const MetalBuffer& pred_raw_chw, uint32_t view_idx,
+    uint32_t width, uint32_t height, MetalBuffer& pred_out) {
+    flush_async();
+    void* cb = ctx_.begin_command_buffer();
+    void* enc = ctx_.begin_compute_encoder(cb);
+    encode_ppisp_forward(enc, view_idx, width, height, pred_raw_chw, pred_out);
+    MetalContext::end_compute_encoder(enc);
+    MetalContext::commit_and_wait(cb);
+}
+
+void MetalTrainer::apply_ppisp_backward(
+    const MetalBuffer& pred_raw_chw, const MetalBuffer& dL_dout_chw,
+    uint32_t view_idx, uint32_t width, uint32_t height,
+    MetalBuffer& dL_draw_out, MetalBuffer& sums_out, uint32_t& out_num_groups) {
+    flush_async();
+    void* cb = ctx_.begin_command_buffer();
+    void* enc = ctx_.begin_compute_encoder(cb);
+    encode_ppisp_backward(enc, view_idx, width, height, pred_raw_chw, dL_dout_chw,
+                          dL_draw_out, sums_out, out_num_groups);
+    MetalContext::end_compute_encoder(enc);
+    MetalContext::commit_and_wait(cb);
 }
 
 void MetalTrainer::encode_bilagrid_forward(
@@ -1043,8 +1128,9 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
     const uint32_t P = rast_.gaussian_count();
     if (B == 0u || P == 0u) return res;
 
-    const bool use_bg = bilagrid_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
-    const bool use_app = !use_bg && appearance_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
+    const bool use_ppisp = ppisp_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
+    const bool use_bg = !use_ppisp && bilagrid_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
+    const bool use_app = !use_ppisp && !use_bg && appearance_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
     const bool use_pose = opts.compute_pose_grads && (opts.out_pose_grads != nullptr || opts.out_pp_grads != nullptr);
     if (use_pose) {
         grad_cam_pose_.resize(ctx_.mtl_device(), 8u * sizeof(float));
@@ -1064,7 +1150,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         const uint32_t vp = (opts.valid_pixels && opts.valid_pixels->size() == 1u) ? (*opts.valid_pixels)[0] : 0u;
         const uint32_t denom_px = (mask_ptr && vp > 0u) ? vp : (vw * vh);
         const float distort_w = use_distort ? (opts.lambda_distort / float(std::max(1u, denom_px))) : 0.0f;
-        const uint32_t view_id = (use_bg || use_app) ? (*opts.view_ids)[0] : 0u;
+        const uint32_t view_id = (use_ppisp || use_bg || use_app) ? (*opts.view_ids)[0] : 0u;
         const bool can_fuse_all = opts.fuse_single_view && !opts.post_view_stats;
         const bool ema_needs_sync_init = opts.update_ema && (!ema_initialized_ || ema_count_ != P);
         const bool use_async = opts.async_pipeline && can_fuse_all && !use_pose && !ema_needs_sync_init;
@@ -1086,7 +1172,13 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                 } else {
                     rast_.encode_forward_training_render_indirect(enc, vw, vh, bg, pred_chw_, use_depth ? &pred_depth_ : nullptr);
                 }
-                if (use_bg) {
+                uint32_t ppisp_gcnt = 0u;
+                if (use_ppisp) {
+                    encode_ppisp_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
+                    encode_loss(enc, pred_app_chw_, *targets[0], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
+                    MetalBuffer& sbuf = use_async ? ppisp_grad_sums_async_ : ppisp_grad_sums_;
+                    encode_ppisp_backward(enc, view_id, vw, vh, pred_chw_, dL_dapp_, dL_dpixels_, sbuf, ppisp_gcnt);
+                } else if (use_bg) {
                     encode_bilagrid_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
                     encode_loss(enc, pred_app_chw_, *targets[0], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
                     encode_bilagrid_backward(enc, view_id, vw, vh, adam_cfg.bilagrid_tv, pred_chw_, dL_dapp_, dL_dpixels_);
@@ -1173,6 +1265,9 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     pending_was_indirect_ = true;
                     pending_app_view_ = use_app ? view_id : 0xFFFFFFFFu;
                     pending_bg_view_ = use_bg ? view_id : 0xFFFFFFFFu;
+                    pending_ppisp_view_ = use_ppisp ? view_id : 0xFFFFFFFFu;
+                    pending_ppisp_groups_ = use_ppisp ? ppisp_gcnt : 0u;
+                    pending_ppisp_lr_ = adam_cfg.ppisp_lr;
                     pending_retry_.valid = true;
                     pending_retry_.cam = cams[0];
                     pending_retry_.target = targets[0];
@@ -1189,6 +1284,9 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     pending_retry_.compact_box_mult = rast_.compact_box_mult();
                     pending_retry_.use_app = use_app;
                     pending_retry_.use_bilagrid = use_bg;
+                    pending_retry_.use_ppisp = use_ppisp;
+                    pending_retry_.ppisp_groups = ppisp_gcnt;
+                    pending_retry_.ppisp_lr = adam_cfg.ppisp_lr;
                     pending_retry_.use_depth = use_depth;
                     pending_retry_.use_normal = use_normal;
                     pending_retry_.use_distort = use_distort;
@@ -1223,6 +1321,10 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                     rast_.ensure_indirect_pair_capacity(
                         std::max(total_pairs * 3u / 2u, rast_.indirect_pair_capacity() * 2u));
                     continue;
+                }
+                if (use_ppisp && ppisp_gcnt > 0u) {
+                    ppisp_.accumulate_gpu_sums(ppisp_grad_sums_.data_as<float>(), ppisp_gcnt, view_id);
+                    ppisp_.step_adam(adam_cfg.ppisp_lr);
                 }
                 last_completed_loss_ = loss_accum_.data_as<float>()[0];
                 const float mse = loss_accum_.data_as<float>()[1];
@@ -1269,7 +1371,13 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         } else {
             rast_.encode_forward_training_render(enc, vw, vh, bg, pred_chw_, &ft);
         }
-        if (use_bg) {
+        uint32_t ppisp_gcnt_b1 = 0u;
+        if (use_ppisp) {
+            encode_ppisp_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
+            encode_loss(enc, pred_app_chw_, *targets[0], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
+            MetalBuffer& sbuf = use_async ? ppisp_grad_sums_async_ : ppisp_grad_sums_;
+            encode_ppisp_backward(enc, view_id, vw, vh, pred_chw_, dL_dapp_, dL_dpixels_, sbuf, ppisp_gcnt_b1);
+        } else if (use_bg) {
             encode_bilagrid_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
             encode_loss(enc, pred_app_chw_, *targets[0], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
             encode_bilagrid_backward(enc, view_id, vw, vh, adam_cfg.bilagrid_tv, pred_chw_, dL_dapp_, dL_dpixels_);
@@ -1346,6 +1454,9 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         if (use_async) {
             MetalContext::commit_async(cb);
             pending_cb2_ = cb;
+            pending_ppisp_view_ = use_ppisp ? view_id : 0xFFFFFFFFu;
+            pending_ppisp_groups_ = use_ppisp ? ppisp_gcnt_b1 : 0u;
+            pending_ppisp_lr_ = adam_cfg.ppisp_lr;
             pending_handles_ = std::move(const_cast<BatchOptions&>(opts).pinned_handles);
             res.loss = last_completed_loss_;
             res.psnr = last_completed_psnr_;
@@ -1355,6 +1466,10 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         }
 
         const double fused_ms = MetalContext::commit_and_wait(cb);
+        if (use_ppisp && ppisp_gcnt_b1 > 0u) {
+            ppisp_.accumulate_gpu_sums(ppisp_grad_sums_.data_as<float>(), ppisp_gcnt_b1, view_id);
+            ppisp_.step_adam(adam_cfg.ppisp_lr);
+        }
         last_completed_loss_ = loss_accum_.data_as<float>()[0];
         const float mse = loss_accum_.data_as<float>()[1];
         last_completed_psnr_ = mse > 0.0f ? static_cast<float>(-10.0 * std::log10(static_cast<double>(mse))) : 99.0f;
@@ -1414,7 +1529,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         const uint32_t vp = (opts.valid_pixels && opts.valid_pixels->size() == B) ? (*opts.valid_pixels)[v] : 0u;
         const uint32_t denom_px = (mask_ptr && vp > 0u) ? vp : (vw * vh);
         const float distort_w = use_distort ? (opts.lambda_distort / float(std::max(1u, denom_px))) : 0.0f;
-        const uint32_t view_id = (use_bg || use_app) ? (*opts.view_ids)[v] : 0u;
+        const uint32_t view_id = (use_ppisp || use_bg || use_app) ? (*opts.view_ids)[v] : 0u;
 
         RenderTimings ft{};
         rast_.forward_training_prepare(cams[v], vw, vh, opts.scale_modifier, pred_chw_, &ft, false);
@@ -1430,7 +1545,12 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         } else {
             rast_.encode_forward_training_render(enc, vw, vh, bg, pred_chw_, &ft);
         }
-        if (use_bg) {
+        uint32_t ppisp_gcnt = 0u;
+        if (use_ppisp) {
+            encode_ppisp_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
+            encode_loss(enc, pred_app_chw_, *targets[v], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
+            encode_ppisp_backward(enc, view_id, vw, vh, pred_chw_, dL_dapp_, dL_dpixels_, ppisp_grad_sums_, ppisp_gcnt);
+        } else if (use_bg) {
             encode_bilagrid_forward(enc, view_id, vw, vh, pred_chw_, pred_app_chw_);
             encode_loss(enc, pred_app_chw_, *targets[v], vw, vh, loss_cfg, dL_dapp_, mask_ptr, vp);
             encode_bilagrid_backward(enc, view_id, vw, vh, adam_cfg.bilagrid_tv, pred_chw_, dL_dapp_, dL_dpixels_);
@@ -1521,7 +1641,13 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         }
         loss_sum += static_cast<double>(loss_accum_.data_as<float>()[0]);
         mse_sum += static_cast<double>(loss_accum_.data_as<float>()[1]);
+        if (use_ppisp && ppisp_gcnt > 0u) {
+            ppisp_.accumulate_gpu_sums(ppisp_grad_sums_.data_as<float>(), ppisp_gcnt, view_id);
+        }
         if (opts.post_view_stats) opts.post_view_stats(v, vw, vh);
+    }
+    if (use_ppisp) {
+        ppisp_.step_adam(adam_cfg.ppisp_lr);
     }
 
     void* cb_step = ctx_.begin_command_buffer();
@@ -1612,6 +1738,36 @@ void bake_3d_filter_for_export(
     }
 }
 
+static void bake_ppisp_for_export(
+    const PpispState& ppisp,
+    MetalRasterizer& rast,
+    std::vector<float>& out_dc,
+    std::vector<float>& out_rest) {
+    out_dc.clear();
+    out_rest.clear();
+    if (!ppisp.enabled()) return;
+    const uint32_t P = rast.gaussian_count();
+    if (P == 0u) return;
+    const PpispLook look = ppisp.average_look();
+    const float* dc = rast.sh_dc_buf().data_as<float>();
+    out_dc.assign(dc, dc + size_t(P) * 3u);
+    const bool has_rest = rast.sh_rest_is_float() && rast.sh_rest_f_buf().valid() && rast.sh_degree() > 0u;
+    const uint32_t sh_dim = has_rest
+        ? (rast.sh_degree() == 1u ? 3u : (rast.sh_degree() == 2u ? 8u : 15u))
+        : 0u;
+    if (has_rest) {
+        const float* rf = rast.sh_rest_f_buf().data_as<float>();
+        out_rest.assign(rf, rf + size_t(P) * IGS_SH_REST_VALUES);
+    }
+    for (uint32_t i = 0u; i < P; ++i) {
+        look.bake_gaussian_sh(
+            out_dc.data() + size_t(i) * 3u,
+            has_rest ? (out_rest.data() + size_t(i) * IGS_SH_REST_VALUES) : nullptr,
+            IGS_SH_REST_COEFFS,
+            sh_dim);
+    }
+}
+
 void MetalTrainer::export_ply(const std::string& path) const {
     flush_async();
     const uint32_t P = rast_.gaussian_count();
@@ -1621,12 +1777,23 @@ void MetalTrainer::export_ply(const std::string& path) const {
     std::ofstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Failed to open PLY for writing: " + path);
 
+    const float* xyz = rast_.means3D_buf().data_as<float>();
+    std::vector<float> dc_baked, rest_baked;
+    bake_ppisp_for_export(ppisp_, rast_, dc_baked, rest_baked);
+    const float* dc = dc_baked.empty() ? rast_.sh_dc_buf().data_as<float>() : dc_baked.data();
+    const float* rest = !rest_baked.empty()
+        ? rest_baked.data()
+        : (rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr);
+    const uint32_t eff_deg = (rest != nullptr) ? std::min(rast_.sh_degree(), 3u) : 0u;
+    const uint32_t sh_dim = (eff_deg == 0u) ? 0u : (eff_deg == 1u ? 3u : (eff_deg == 2u ? 8u : 15u));
+    const uint32_t rest_vals = 3u * sh_dim;
+
     f << "ply\n"
       << "format binary_little_endian 1.0\n"
       << "element vertex " << P << "\n"
       << "property float x\nproperty float y\nproperty float z\n"
       << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
-    for (int i = 0; i < IGS_SH_REST_VALUES; ++i) {
+    for (uint32_t i = 0; i < rest_vals; ++i) {
         f << "property float f_rest_" << i << "\n";
     }
     f << "property float opacity\n"
@@ -1636,19 +1803,20 @@ void MetalTrainer::export_ply(const std::string& path) const {
 
     std::vector<float> sc_baked, op_baked;
     bake_3d_filter_for_export(rast_, sc_baked, op_baked);
-    const float* xyz = rast_.means3D_buf().data_as<float>();
-    const float* dc = rast_.sh_dc_buf().data_as<float>();
-    const float* rest = rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr;
     const float* op = op_baked.empty() ? rast_.opacities_buf().data_as<float>() : op_baked.data();
     const float* sc = sc_baked.empty() ? rast_.scales_raw_buf().data_as<float>() : sc_baked.data();
     const float* rot = rast_.rotations_buf().data_as<float>();
-    const float zeros[IGS_SH_REST_VALUES] = {};
 
     for (uint32_t i = 0; i < P; ++i) {
         f.write(reinterpret_cast<const char*>(xyz + 3u * i), 3u * sizeof(float));
         f.write(reinterpret_cast<const char*>(dc + 3u * i), 3u * sizeof(float));
-        f.write(reinterpret_cast<const char*>(rest ? (rest + IGS_SH_REST_VALUES * i) : zeros),
-                IGS_SH_REST_VALUES * sizeof(float));
+        if (sh_dim > 0u) {
+            const float* g_rest = rest + size_t(IGS_SH_REST_VALUES) * i;
+            for (uint32_t ch = 0u; ch < 3u; ++ch) {
+                f.write(reinterpret_cast<const char*>(g_rest + ch * IGS_SH_REST_COEFFS),
+                        sh_dim * sizeof(float));
+            }
+        }
         f.write(reinterpret_cast<const char*>(op + i), sizeof(float));
         f.write(reinterpret_cast<const char*>(sc + 3u * i), 3u * sizeof(float));
         f.write(reinterpret_cast<const char*>(rot + 4u * i), 4u * sizeof(float));
@@ -1701,6 +1869,7 @@ static_assert(sizeof(SavedSceneSig) == 16, "SavedSceneSig size");
 
 constexpr uint32_t kTagBilaGrid = 0x42534749u;  // "IGSB"
 constexpr uint32_t kTagAppear   = 0x41534749u;  // "IGSA"
+constexpr uint32_t kTagPPISP    = 0x49534749u;  // "IGSI"
 constexpr uint32_t kTagRawGeom  = 0x52534749u;  // "IGSR"
 constexpr uint32_t kTagPoses    = 0x50534749u;  // "IGSP"
 constexpr uint32_t kTagPosesV2  = 0x51534749u;  // "IGSQ"
@@ -1785,7 +1954,16 @@ void MetalTrainer::save_optimizer_state(
         write_buf(m_sh_rest_, p45_m); write_buf(v_sh_rest_, p45_m);
 
         // Optional appearance or bilateral grid state tags for exact color-compensation resume.
-        if (bilagrid_views_ > 0u && bilagrid_grids_.valid()) {
+        if (ppisp_.enabled()) {
+            std::vector<uint8_t> pp_bytes;
+            ppisp_.serialize(pp_bytes);
+            if (!pp_bytes.empty()) {
+                const uint32_t tag_hdr[2] = {kTagPPISP, static_cast<uint32_t>(pp_bytes.size())};
+                f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
+                f.write(reinterpret_cast<const char*>(pp_bytes.data()),
+                        static_cast<std::streamsize>(pp_bytes.size()));
+            }
+        } else if (bilagrid_views_ > 0u && bilagrid_grids_.valid()) {
             const uint32_t tag_hdr[2] = {kTagBilaGrid, bilagrid_views_};
             const size_t grid_bytes = static_cast<size_t>(bilagrid_views_) * 16u * 16u * 8u * 12u * sizeof(float);
             f.write(reinterpret_cast<const char*>(tag_hdr), sizeof(tag_hdr));
@@ -1899,6 +2077,9 @@ bool MetalTrainer::load_optimizer_state(
     std::vector<uint32_t> app_steps_tmp;
     std::vector<uint8_t> app_p_tmp, app_m_tmp, app_v_tmp;
 
+    bool has_ppisp = false;
+    std::vector<uint8_t> ppisp_tmp;
+
     bool has_raw_geom = false;
     std::vector<uint8_t> raw_scales_tmp, raw_ops_tmp;
 
@@ -1927,7 +2108,19 @@ bool MetalTrainer::load_optimizer_state(
         const uint32_t count = tag_hdr[1];
         const uint64_t rem = total_size - offset;
 
-        if (tag == kTagBilaGrid) {
+        if (tag == kTagPPISP) {
+            if (rem < count) return false;
+            if (ppisp_.enabled()) {
+                ppisp_tmp.resize(count);
+                f.read(reinterpret_cast<char*>(ppisp_tmp.data()), static_cast<std::streamsize>(count));
+                if (!f) return false;
+                has_ppisp = true;
+            } else {
+                f.seekg(static_cast<std::streamoff>(count), std::ios::cur);
+                if (!f) return false;
+            }
+            offset += count;
+        } else if (tag == kTagBilaGrid) {
             constexpr uint64_t per_view = sizeof(uint32_t) + 3ull * 16u * 16u * 8u * 12u * sizeof(float);
             uint64_t payload = 0u;
             if (!checked_mul_u64(count, per_view, payload) || rem < payload) return false;
@@ -2061,6 +2254,9 @@ bool MetalTrainer::load_optimizer_state(
     copy_base(m_sh_dc_, p3);      copy_base(v_sh_dc_, p3);
     copy_base(m_sh_rest_, p45_m); copy_base(v_sh_rest_, p45_m);
 
+    if (has_ppisp) {
+        if (!ppisp_.deserialize(ppisp_tmp.data(), ppisp_tmp.size())) return false;
+    }
     if (has_bg) {
         bilagrid_steps_ = std::move(bg_steps_tmp);
         std::memcpy(bilagrid_grids_.data(), bg_grids_tmp.data(), bg_grids_tmp.size());
@@ -2109,8 +2305,9 @@ bool MetalTrainer::load_optimizer_state(
 
 void MetalTrainer::export_splat(const std::string& path) const {
     flush_async();
-    std::vector<float> sc_baked, op_baked;
+    std::vector<float> sc_baked, op_baked, dc_baked, rest_baked;
     bake_3d_filter_for_export(rast_, sc_baked, op_baked);
+    bake_ppisp_for_export(ppisp_, rast_, dc_baked, rest_baked);
     ExportGaussianData d{};
     d.count = rast_.gaussian_count();
     d.sh_degree = rast_.sh_degree();
@@ -2118,15 +2315,16 @@ void MetalTrainer::export_splat(const std::string& path) const {
     d.scales_raw = sc_baked.empty() ? rast_.scales_raw_buf().data_as<float>() : sc_baked.data();
     d.rotations = rast_.rotations_buf().data_as<float>();
     d.opacities = op_baked.empty() ? rast_.opacities_buf().data_as<float>() : op_baked.data();
-    d.sh_dc = rast_.sh_dc_buf().data_as<float>();
-    d.sh_rest_f = rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr;
+    d.sh_dc = dc_baked.empty() ? rast_.sh_dc_buf().data_as<float>() : dc_baked.data();
+    d.sh_rest_f = !rest_baked.empty() ? rest_baked.data() : (rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr);
     igs_metal::export_splat(path, d);
 }
 
 void MetalTrainer::export_spz(const std::string& path, uint8_t fractional_bits) const {
     flush_async();
-    std::vector<float> sc_baked, op_baked;
+    std::vector<float> sc_baked, op_baked, dc_baked, rest_baked;
     bake_3d_filter_for_export(rast_, sc_baked, op_baked);
+    bake_ppisp_for_export(ppisp_, rast_, dc_baked, rest_baked);
     ExportGaussianData d{};
     d.count = rast_.gaussian_count();
     d.sh_degree = rast_.sh_degree();
@@ -2134,15 +2332,16 @@ void MetalTrainer::export_spz(const std::string& path, uint8_t fractional_bits) 
     d.scales_raw = sc_baked.empty() ? rast_.scales_raw_buf().data_as<float>() : sc_baked.data();
     d.rotations = rast_.rotations_buf().data_as<float>();
     d.opacities = op_baked.empty() ? rast_.opacities_buf().data_as<float>() : op_baked.data();
-    d.sh_dc = rast_.sh_dc_buf().data_as<float>();
-    d.sh_rest_f = rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr;
+    d.sh_dc = dc_baked.empty() ? rast_.sh_dc_buf().data_as<float>() : dc_baked.data();
+    d.sh_rest_f = !rest_baked.empty() ? rest_baked.data() : (rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr);
     igs_metal::export_spz(path, d, fractional_bits);
 }
 
 void MetalTrainer::export_sog(const std::string& path, uint32_t sh_palette_size) const {
     flush_async();
-    std::vector<float> sc_baked, op_baked;
+    std::vector<float> sc_baked, op_baked, dc_baked, rest_baked;
     bake_3d_filter_for_export(rast_, sc_baked, op_baked);
+    bake_ppisp_for_export(ppisp_, rast_, dc_baked, rest_baked);
     ExportGaussianData d{};
     d.count = rast_.gaussian_count();
     d.sh_degree = rast_.sh_degree();
@@ -2150,8 +2349,8 @@ void MetalTrainer::export_sog(const std::string& path, uint32_t sh_palette_size)
     d.scales_raw = sc_baked.empty() ? rast_.scales_raw_buf().data_as<float>() : sc_baked.data();
     d.rotations = rast_.rotations_buf().data_as<float>();
     d.opacities = op_baked.empty() ? rast_.opacities_buf().data_as<float>() : op_baked.data();
-    d.sh_dc = rast_.sh_dc_buf().data_as<float>();
-    d.sh_rest_f = rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr;
+    d.sh_dc = dc_baked.empty() ? rast_.sh_dc_buf().data_as<float>() : dc_baked.data();
+    d.sh_rest_f = !rest_baked.empty() ? rest_baked.data() : (rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr);
     d.model = rast_.is_2dgs() ? "2dgs" : (rast_.filter_2d_var() > 0.0f ? "antialiased" : "");
     SogExportOptions opts{};
     opts.sh_palette_size = sh_palette_size;

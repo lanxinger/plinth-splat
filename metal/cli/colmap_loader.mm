@@ -5,6 +5,7 @@
 
 #include "metal/cli/colmap_loader.h"
 #include "metal/cli/heic_capture.h"
+#include "metal/cli/wide_lens.h"
 #include "metal/shaders/shader_types.h"
 
 #include <algorithm>
@@ -1878,7 +1879,9 @@ void decode_raw_view(
         const uint32_t dec_h = mask_before_resize ? img_h : H;
 
         std::vector<uint8_t> rgba(static_cast<size_t>(dec_w) * dec_h * 4u, 0);
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        // Always convert extended/linear/P3 inputs (e.g. EXR, 16-bit linear TIFF) into sRGB 8-bit.
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) cs = CGColorSpaceCreateDeviceRGB();
         const CGBitmapInfo alpha_info = use_alpha_mask
             ? static_cast<CGBitmapInfo>(kCGImageAlphaPremultipliedLast)
             : static_cast<CGBitmapInfo>(kCGImageAlphaNoneSkipLast);
@@ -2316,6 +2319,22 @@ ColmapScene load_colmap_impl(
     scene.dataset_type = "COLMAP";
     std::unordered_map<std::string, std::array<double, 3>> gravity_map;
     const bool has_gravity_json = load_gravity_map(root, gravity_map, scene.world_gravity);
+
+    // Wave 26: Load optional rig_manifest.json for 360°/fisheye frame grouping & PPISP lens mapping.
+    struct RigMetaEntry { int frame_idx; int lens_id; PpispViewPart part; };
+    std::unordered_map<std::string, RigMetaEntry> rig_map;
+    for (const fs::path& cand : {root / "rig_manifest.json", fs::path(sparse).parent_path() / "rig_manifest.json"}) {
+        if (!fs::is_regular_file(cand)) continue;
+        RigManifest rm{};
+        if (load_rig_manifest(cand.string(), rm)) {
+            for (const auto& fr : rm.frames) {
+                for (const auto& rv : fr.views) {
+                    rig_map[rv.name] = RigMetaEntry{fr.frame_idx, fr.lens_id, rv.fisheye_part};
+                }
+            }
+            break;
+        }
+    }
     const fs::path p3d_bin = fs::path(sparse) / "points3D.bin";
     const fs::path p3d_txt = fs::path(sparse) / "points3D.txt";
     const fs::path p3d_ply = fs::path(sparse) / "points3D.ply";
@@ -2382,7 +2401,14 @@ ColmapScene load_colmap_impl(
 
             ColmapView v;
             v.id = static_cast<int>(i);
+            v.camera_id = im.camera_id;
             v.name = im.name;
+            auto rig_it = rig_map.find(im.name);
+            if (rig_it != rig_map.end()) {
+                v.source_frame_id = rig_it->second.frame_idx;
+                v.camera_id = rig_it->second.lens_id;
+                v.ppisp_part = rig_it->second.part;
+            }
             v.stem = fs::path(im.name).stem().string();
             if (!seen_stems.insert(v.stem).second) {
                 throw std::runtime_error("Duplicate image stem in COLMAP scene: " + v.stem);
@@ -2439,7 +2465,10 @@ ColmapScene load_colmap_impl(
                 v.camera.cy_offset_frac = static_cast<float>((raw_cy - 0.5 * double(rc.height - 1u)) / double(rc.height));
             }
 
-            const bool is_test = opts.eval_split && (i % 8u == 0u);
+            // Keep sibling faces of a 360°/fisheye rig frame together during eval split.
+            const bool is_test = opts.eval_split && (v.source_frame_id >= 0
+                ? (v.source_frame_id % 8 == 0)
+                : (i % 8u == 0u));
             build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb, v.gpu_image_prep);
             if (is_test) test_views.push_back(std::move(v));
             else train_views.push_back(std::move(v));
@@ -3810,7 +3839,7 @@ ColmapScene load_colmap_scene(
     return load_scene(ctx, source_path, opts);
 }
 
-ExifExposureResult apply_exif_exposure_normalization(ColmapScene& scene) {
+ExifExposureResult apply_exif_exposure_normalization(ColmapScene& scene, bool mutate_pixels) {
     ExifExposureResult res{};
     if (scene.train_views.size() < 2) return res;
 
@@ -3894,11 +3923,13 @@ ExifExposureResult apply_exif_exposure_normalization(ColmapScene& scene) {
         v.exif_exposure_gain = g;
         min_g = std::min(min_g, g);
         max_g = std::max(max_g, g);
-        uint8_t lut[256];
-        build_exposure_lut(g, lut);
-        apply_lut_to_buffer(v.image_chw, lut);
-        apply_lut_to_buffer(v.image_chw_half, lut);
-        apply_lut_to_buffer(v.image_chw_quarter, lut);
+        if (mutate_pixels) {
+            uint8_t lut[256];
+            build_exposure_lut(g, lut);
+            apply_lut_to_buffer(v.image_chw, lut);
+            apply_lut_to_buffer(v.image_chw_half, lut);
+            apply_lut_to_buffer(v.image_chw_quarter, lut);
+        }
     };
     for (size_t i = 0; i < scene.train_views.size(); ++i) {
         if (!has_ev[i]) continue;

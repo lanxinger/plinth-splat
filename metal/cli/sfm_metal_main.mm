@@ -107,7 +107,7 @@ bool is_colmap_sparse_native_ext(const std::string& ext) {
 }
 
 bool is_input_photo_ext(const std::string& ext) {
-    return is_colmap_sparse_native_ext(ext) || ext == ".heif" || ext == ".tif" || ext == ".tiff" || ext == ".webp";
+    return is_colmap_sparse_native_ext(ext) || ext == ".heif" || ext == ".tif" || ext == ".tiff" || ext == ".webp" || ext == ".exr";
 }
 
 cm_sparse_camera_model parse_camera_model(const std::string& name) {
@@ -525,6 +525,7 @@ int run_sparse_reconstruct(
     const std::string& name_map_path,
     const std::string& plinth_meta_path,
     const std::string& pairs_file_path,
+    const std::string& rig_manifest_path,
     const std::string& rough_poses_path,
     const std::string& matcher,
     cm_sparse_camera_model model,
@@ -891,21 +892,22 @@ int run_sparse_reconstruct(
     emit_sfm_snapshot(sparse0, out_imgs);
 
     // Optional in-SfM (cx, cy) optimization + outlier pose retry loop.
-    if (refine_pp || pose_retry) {
+    if (refine_pp || pose_retry || !rig_manifest_path.empty()) {
         std::printf("SFM_PROGRESS stage=refining completed=0 total=1\n");
         std::fflush(stdout);
         igs_metal::SfmRefineOptions ropts;
         ropts.refine_principal_point = refine_pp;
         ropts.per_image_principal_point = refine_pp_per_image;
         ropts.pose_retry = pose_retry;
+        ropts.rig_manifest_path = rig_manifest_path;
         ropts.cancel_flag = &g_cancel_requested;
         const auto rr = igs_metal::refine_colmap_sparse_model(sparse0.string(), ropts);
         if (g_cancel_requested.load(std::memory_order_relaxed)) {
             std::cerr << "instantgs-sfm-metal: reconstruction cancelled\n";
             return 130;
         }
-        std::printf("SFM_REFINE retried=%zu recovered=%zu pruned_obs=%zu retriangulated=%zu reproj_before=%.4f reproj_after=%.4f max_pp_shift=%.3f\n",
-                    rr.retried_cameras, rr.recovered_cameras, rr.pruned_observations,
+        std::printf("SFM_REFINE retried=%zu recovered=%zu rig_completed=%zu pruned_obs=%zu retriangulated=%zu reproj_before=%.4f reproj_after=%.4f max_pp_shift=%.3f\n",
+                    rr.retried_cameras, rr.recovered_cameras, rr.rig_completed_views, rr.pruned_observations,
                     rr.retriangulated_points, rr.mean_reproj_before, rr.mean_reproj_after,
                     rr.max_pp_shift_px);
         std::printf("SFM_PROGRESS stage=refining completed=1 total=1\n");
@@ -1136,7 +1138,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_signal);
 
     std::string images_dir, out_dir, metallib_arg, name_map_path, plinth_meta_path, refine_qs_dir;
-    std::string pairs_file_path, rough_poses_path;
+    std::string pairs_file_path, rig_manifest_path, rough_poses_path;
     std::string camera_model = "SIMPLE_RADIAL";
     std::string matcher = "auto";
     bool shared_intrinsics = true;
@@ -1166,6 +1168,7 @@ int main(int argc, char** argv) {
         else if (a == "--name-map") name_map_path = next();
         else if (a == "--plinth-meta") plinth_meta_path = next();
         else if (a == "--pairs-file") pairs_file_path = next();
+        else if (a == "--rig-manifest") rig_manifest_path = next();
         else if (a == "--rough-poses") rough_poses_path = next();
         else if (a == "--camera-model") camera_model = next();
         else if (a == "--matcher") matcher = next();
@@ -1208,7 +1211,7 @@ int main(int argc, char** argv) {
     }
     return run_sparse_reconstruct(
         images_dir, out_dir, metallib, name_map_path, plinth_meta_path,
-        pairs_file_path, rough_poses_path, matcher,
+        pairs_file_path, rig_manifest_path, rough_poses_path, matcher,
         parse_camera_model(camera_model), shared_intrinsics, multi_lens,
         refine_pp, refine_pp_per_image, pose_retry,
         max_image_size, max_features, overlap, stride, min_reg_frac, threads);

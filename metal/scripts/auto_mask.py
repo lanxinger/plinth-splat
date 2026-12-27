@@ -304,7 +304,7 @@ def _resolve_case_insensitive_image(base_dir: Path, raw_fp: str) -> Optional[Pat
         want_stem = raw_p.stem.lower()
     if not search_dir.is_dir():
         return None
-    supported_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic", ".heif"}
+    supported_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic", ".heif", ".exr"}
     entries = sorted((e for e in search_dir.iterdir() if e.is_file()), key=lambda x: x.name)
     for e in entries:
         if e.name.lower() == want_name:
@@ -326,7 +326,7 @@ def _has_sparse_colmap(root: Path) -> bool:
 
 
 def _discover_colmap_images(base_dir: Path) -> list[tuple[str, Path]]:
-    supported_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic", ".heif"}
+    supported_exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".heic", ".heif", ".exr"}
     for cand_name in ("images", "images_2", "images_4", "images_8"):
         img_dir = base_dir / cand_name
         if img_dir.is_dir():

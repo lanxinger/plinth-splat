@@ -35,6 +35,7 @@ set(METAL_SHADER_SOURCES
     "${METAL_SHADER_DIR}/tsdf.metal"
     "${METAL_SHADER_DIR}/sog_gpu.metal"
     "${METAL_SHADER_DIR}/image_prep.metal"
+    "${METAL_SHADER_DIR}/ppisp.metal"
 )
 
 set(METAL_AIR_FILES "")
@@ -83,10 +84,13 @@ add_library(instantgs_metal STATIC
     metal/training/metal_structure_tensor.mm
     metal/training/metal_densification.mm
     metal/training/live_train_session.mm
+    metal/training/ppisp_state.mm
     metal/cli/colmap_loader.mm
     metal/cli/heic_capture.mm
     metal/cli/plinth_align.mm
     metal/cli/sfm_refine.mm
+    metal/cli/projection_meta.mm
+    metal/cli/wide_lens.mm
     metal/common/exporters.cpp
     metal/common/sog_io.mm
     metal/common/mesh_export.mm
@@ -108,6 +112,7 @@ target_link_libraries(instantgs_metal PUBLIC
     "-framework UniformTypeIdentifiers"
     "-framework Accelerate"
     "-framework AVFoundation"
+    "-framework CoreMedia"
     "-framework CoreVideo"
     z
     compression
@@ -632,12 +637,27 @@ if(INSTANTGS_BUILD_STUDIO)
             "-framework Accelerate"
         )
 
+        add_executable(instantgs-metal-wave26-test
+            metal/tests/test_wave26.mm
+        )
+        target_compile_options(instantgs-metal-wave26-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+        target_link_libraries(instantgs-metal-wave26-test PRIVATE
+            instantgs_studio_bridge
+            "-framework ImageIO"
+            "-framework CoreGraphics"
+            "-framework UniformTypeIdentifiers"
+            "-framework AVFoundation"
+            "-framework CoreMedia"
+            "-framework Accelerate"
+        )
+
         foreach(_t
             instantgs-studio-test
             instantgs-metal-wave22-test
             instantgs-metal-wave23-test
             instantgs-metal-wave24-test
             instantgs-metal-wave25-test
+            instantgs-metal-wave26-test
         )
             add_test(NAME "${_t}" COMMAND "${_t}" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
         endforeach()

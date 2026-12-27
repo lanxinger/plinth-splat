@@ -563,7 +563,7 @@ def _list_work_images(work_dir: Path) -> list[Path]:
     img_dir = work_dir / "images"
     if not img_dir.is_dir():
         raise FileNotFoundError(f"Expected images directory at {img_dir}")
-    exts = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+    exts = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".exr"}
     imgs = [p for p in sorted(img_dir.iterdir(), key=lambda x: x.name) if p.is_file() and p.suffix.lower() in exts]
     if len(imgs) < 2:
         raise RuntimeError(f"Need at least 2 staged images in {img_dir}, found {len(imgs)}")
@@ -790,7 +790,7 @@ def main() -> int:
 
     if args.backend == "vggtmu":
         img_root = args.images_dir.resolve() if args.images_dir else (args.work_dir.resolve() / "images")
-        exts = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+        exts = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".exr"}
         imgs = [p for p in sorted(img_root.iterdir(), key=lambda x: x.name) if p.is_file() and p.suffix.lower() in exts]
         if len(imgs) < 2:
             raise RuntimeError(f"Need at least 2 images in {img_root}, found {len(imgs)}")

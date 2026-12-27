@@ -513,7 +513,7 @@ final class StudioViewModel: ObservableObject {
             ingest(url: urls[0])
             return
         }
-        let imageExts: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff"]
+        let imageExts: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff", "exr"]
         let imgURLs = urls.filter { imageExts.contains($0.pathExtension.lowercased()) }
         // Ignore Live Photo companion .mov files when paired images are dropped.
         let imageStems = Set(imgURLs.map { $0.deletingPathExtension().lastPathComponent.lowercased() })
@@ -1786,6 +1786,7 @@ final class StudioViewModel: ObservableObject {
         cfg.lambdaNormal = params.use2DGS ? Float(params.lambdaNormal) : 0.0
         cfg.lambdaDistort = params.use2DGS ? Float(params.lambdaDistort) : 0.0
         cfg.useBilaGrid = params.useBilaGrid
+        cfg.usePPISP = params.usePPISP
         cfg.useAppearance = params.useAppearance
         cfg.useMCMC = params.useMCMC
         cfg.mcmcCap = UInt32(max(1000, params.mcmcCap))

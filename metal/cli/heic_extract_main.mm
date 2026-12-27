@@ -14,7 +14,7 @@ namespace {
 
 bool is_supported_img_ext(const std::string& ext) {
     return ext == ".heic" || ext == ".heif" || ext == ".jpg" || ext == ".jpeg" ||
-           ext == ".png" || ext == ".webp" || ext == ".tif" || ext == ".tiff";
+           ext == ".png" || ext == ".webp" || ext == ".tif" || ext == ".tiff" || ext == ".exr";
 }
 
 std::string to_lower(std::string s) {

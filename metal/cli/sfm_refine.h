@@ -17,6 +17,7 @@ struct SfmRefineOptions {
     double inlier_thresh_px = 4.0;
     double huber_delta_px = 2.0;
     double max_pp_shift_frac = 0.12;
+    std::string rig_manifest_path;  // Wave 26: optional rig_manifest.json for 360/fisheye rigid-rig completion & coupled BA
     const std::atomic<bool>* cancel_flag = nullptr;
     std::function<bool()> should_cancel;
 };
@@ -31,6 +32,7 @@ struct SfmRefineResult {
     size_t recovered_cameras = 0;
     size_t pruned_observations = 0;
     size_t retriangulated_points = 0;
+    size_t rig_completed_views = 0;
     double mean_reproj_before = 0.0;
     double mean_reproj_after = 0.0;
     double max_pp_shift_px = 0.0;

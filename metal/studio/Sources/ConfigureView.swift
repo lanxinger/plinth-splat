@@ -139,6 +139,23 @@ struct ConfigureInspectorView: View {
                         }
                     }
 
+                    if let pr, pr.projectionKind == "equirectangular" || pr.projectionKind == "fisheye" || pr.projectionKind == "unsupported" {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Lens Projection")
+                                .font(PlinthDesign.titleFont(13))
+                                .foregroundStyle(PlinthDesign.text)
+                            PlinthSegmentedPicker(
+                                selection: $vm.preprocess.lensMode,
+                                items: Array(LensMode.allCases),
+                                label: { $0.title }
+                            )
+                            .disabled(vm.isPreprocessing)
+                            if !pr.projectionNote.isEmpty {
+                                gossamerNote(pr.projectionNote)
+                            }
+                        }
+                    }
+
                     if let pr, pr.viewCount > 0 && pr.viewCount < 50 {
                         gossamerNote("With fewer than 50 photos, parts of the scene may be missing or blurry.")
                     }
@@ -287,6 +304,19 @@ struct ConfigureInspectorView: View {
                 case 2: return "Half"
                 case 1: return "Full"
                 default: return "Auto"
+                }
+            }
+
+            if vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Lens Projection")
+                        .font(.caption.weight(.medium))
+                    PlinthSegmentedPicker(
+                        selection: $vm.preprocess.lensMode,
+                        items: Array(LensMode.allCases),
+                        label: { $0.title }
+                    )
+                    .disabled(vm.isPreprocessing)
                 }
             }
 
@@ -645,10 +675,33 @@ struct ConfigureInspectorView: View {
                 .font(.caption)
             Toggle("Tail Annealing (cbm → 1.0)", isOn: $vm.params.annealCompactBox)
                 .font(.caption)
-            Toggle("Bilateral Grid Exposure", isOn: $vm.params.useBilaGrid)
-                .font(.caption)
-            Toggle("Per-View Affine Appearance", isOn: $vm.params.useAppearance)
-                .font(.caption)
+            Toggle("PPISP Camera ISP (Exposure, Vignette & Tone)", isOn: Binding(
+                get: { vm.params.usePPISP },
+                set: { on in
+                    vm.params.usePPISP = on
+                    if on {
+                        vm.params.useBilaGrid = false
+                        vm.params.useAppearance = false
+                    }
+                }
+            ))
+            .font(.caption)
+            Toggle("Bilateral Grid Exposure", isOn: Binding(
+                get: { vm.params.useBilaGrid },
+                set: { on in
+                    vm.params.useBilaGrid = on
+                    if on { vm.params.usePPISP = false }
+                }
+            ))
+            .font(.caption)
+            Toggle("Per-View Affine Appearance", isOn: Binding(
+                get: { vm.params.useAppearance },
+                set: { on in
+                    vm.params.useAppearance = on
+                    if on { vm.params.usePPISP = false }
+                }
+            ))
+            .font(.caption)
             Toggle("Final-Quarter Scale/Opacity EMA", isOn: $vm.params.emaFinal)
                 .font(.caption)
 

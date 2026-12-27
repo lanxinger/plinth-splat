@@ -78,12 +78,16 @@ inline void apply_gain_to_u8_chw(MetalBuffer& buf, uint32_t w, uint32_t h, const
 
 }  // namespace color_match_detail
 
-// Gossamer-inspired linear-light exposure & white-balance pre-pass across training views.
-// Projects shared 3D sparse points into unclipped (20..225) pixels, runs 6-round Cauchy IRLS
-// per RGB channel, and applies highlight-preserving shoulder rolloff in place.
-inline ColorMatchStats apply_linear_color_match(ColmapScene& scene, size_t max_points = 4096) {
+// Non-destructive linear-light exposure & white-balance gain estimator across training views.
+// Projects shared 3D sparse points into unclipped (20..225) pixels and runs 6-round Cauchy IRLS
+// per RGB channel. Returns per-view linear gains to multiply photos so they match (1,1,1 = unchanged).
+inline ColorMatchStats estimate_linear_color_match_gains(
+    const ColmapScene& scene,
+    std::vector<std::array<float, 3>>& out_gains,
+    size_t max_points = 4096) {
     ColorMatchStats stats{};
     const size_t V = scene.train_views.size();
+    out_gains.assign(V, {1.0f, 1.0f, 1.0f});
     const size_t P = scene.points_xyz.size() / 3u;
     if (V < 2u || P < 16u || V > 1024u) return stats;
 
@@ -208,11 +212,29 @@ inline ColorMatchStats apply_linear_color_match(ColmapScene& scene, size_t max_p
 
     float min_g = 1.0e9f, max_g = 0.0f;
     for (size_t i = 0; i < V; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            const float gain = static_cast<float>(std::exp(std::clamp(logs[c][i], -1.6, 1.6)));
+            out_gains[i][c] = gain;
+            min_g = std::min(min_g, gain);
+            max_g = std::max(max_g, gain);
+        }
+    }
+    stats.applied = true;
+    stats.min_gain = min_g;
+    stats.max_gain = max_g;
+    return stats;
+}
+
+// Gossamer-inspired linear-light exposure & white-balance pre-pass across training views.
+inline ColorMatchStats apply_linear_color_match(ColmapScene& scene, size_t max_points = 4096) {
+    std::vector<std::array<float, 3>> gains;
+    const ColorMatchStats stats = estimate_linear_color_match_gains(scene, gains, max_points);
+    if (!stats.applied) return stats;
+
+    for (size_t i = 0; i < scene.train_views.size(); ++i) {
         std::array<std::array<uint8_t, 256>, 3> lut{};
         for (int c = 0; c < 3; ++c) {
-            const double gain = std::exp(std::clamp(logs[c][i], -1.6, 1.6));
-            min_g = std::min(min_g, static_cast<float>(gain));
-            max_g = std::max(max_g, static_cast<float>(gain));
+            const double gain = gains[i][c];
             for (int v = 0; v < 256; ++v) {
                 const double l = color_match_detail::srgb_to_linear(double(v) / 255.0);
                 const double adj = color_match_detail::linear_to_srgb(color_match_detail::adjust_linear(l, gain));
@@ -226,9 +248,6 @@ inline ColorMatchStats apply_linear_color_match(ColmapScene& scene, size_t max_p
         color_match_detail::apply_gain_to_u8_chw(tv.image_chw_half, tv.width_half, tv.height_half, lut.data());
         color_match_detail::apply_gain_to_u8_chw(tv.image_chw_quarter, tv.width_quarter, tv.height_quarter, lut.data());
     }
-    stats.applied = true;
-    stats.min_gain = min_g;
-    stats.max_gain = max_g;
     return stats;
 }
 

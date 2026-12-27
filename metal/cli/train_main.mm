@@ -43,6 +43,7 @@ constexpr const char* kUsage =
     "[--lambda_depth F] [--depth_decay F] [--depth_scale F] "
     "[--async_pipeline | --no_async_pipeline] [--no_tile_slicing] "
     "[--bilagrid] [--bilagrid_lr F] [--bilagrid_tv F] "
+    "[--ppisp] [--ppisp_lr F] "
     "[--2dgs] [--lambda_normal F] [--normal_from_iter N] [--lambda_distort F] [--distort_from_iter N] "
     "[--mcmc] [--mcmc_cap N] [--mcmc_noise_lr F] [--mcmc_grad_weight F] "
     "[--opt_poses] [--pose_lr F] [--pose_lr_final F] [--pose_from_iter N] [--pose_reg F] [--gravity_reg F] "
@@ -270,6 +271,10 @@ int main(int argc, char** argv) {
                 cfg.bilagrid_lr = std::max(0.0f, std::stof(next()));
             } else if (a == "--bilagrid_tv") {
                 cfg.bilagrid_tv = std::max(0.0f, std::stof(next()));
+            } else if (a == "--ppisp") {
+                cfg.use_ppisp = true;
+            } else if (a == "--ppisp_lr") {
+                cfg.ppisp_lr = std::max(0.0f, std::stof(next()));
             } else if (a == "--2dgs") {
                 cfg.use_2dgs = true;
             } else if (a == "--lambda_normal") {
@@ -355,7 +360,11 @@ int main(int argc, char** argv) {
             if (!sched_ov.opacity_reg_explicit) cfg.lambda_opacity_reg = 5.0e-4f;
         }
         igs_metal::apply_training_schedule(cfg, sched_ov);
-        if (cfg.use_bilagrid && cfg.use_appearance) {
+        if (cfg.use_ppisp && (cfg.use_bilagrid || cfg.use_appearance)) {
+            std::cerr << "Note: --ppisp set; superseding --bilagrid/--appearance.\n";
+            cfg.use_bilagrid = false;
+            cfg.use_appearance = false;
+        } else if (cfg.use_bilagrid && cfg.use_appearance) {
             std::cerr << "Note: both --bilagrid and --appearance set; using --bilagrid.\n";
             cfg.use_appearance = false;
         }
@@ -378,7 +387,7 @@ int main(int argc, char** argv) {
         if (cfg.opt_poses && scene.gravity_view_count > 0 && !gravity_reg_explicit) {
             cfg.gravity_reg = 0.02f;
         }
-        if (cfg.exif_exposure) {
+        if (cfg.exif_exposure && !cfg.use_ppisp) {
             const auto ex = igs_metal::apply_exif_exposure_normalization(scene);
             if (ex.applied) {
                 std::printf("  EXIF Exposure: normalized %zu views (ref EV100=%.2f, gain range %.3fx..%.3fx)\n",
@@ -387,7 +396,7 @@ int main(int argc, char** argv) {
                 std::printf("  EXIF Exposure: skipped (views_with_ev=%zu)\n", ex.views_with_ev);
             }
         }
-        if (cfg.color_match) {
+        if (cfg.color_match && !cfg.use_ppisp) {
             if (load_opts.image_cache_mb > 0u) {
                 std::cerr << "Warning: --color_match adjusts in-memory images; with --low_vram / --image_cache_mb > 0, "
                           << "re-decoded full-res images will not receive the color-match LUT.\n";
@@ -406,7 +415,7 @@ int main(int argc, char** argv) {
         std::printf("Loaded %s scene: %zu train, %zu test, %u pts, extent=%.3f "
                     "(preset=%s, ssim=%s, cbm=%.2f->%.2f, bg_noise=%.2f, densify_until=%u, "
                     "masked=%zu, depths=%zu, gravity=%zu, undistorted=%zu, progressive=%s, fp16_sh=%s, "
-                    "app=%s, bilagrid=%s, 2dgs=%s, ln=%.3f, mip=%s, f2d=%.2f, async=%s, cache=%zuMB)\n",
+                    "app=%s, bilagrid=%s, ppisp=%s, 2dgs=%s, ln=%.3f, mip=%s, f2d=%.2f, async=%s, cache=%zuMB)\n",
                     scene.dataset_type.c_str(),
                     scene.train_views.size(), scene.test_views.size(), init_P, scene.cameras_extent,
                     igs_metal::effective_quality_mode(cfg) ? "quality" : "fast",
@@ -416,6 +425,7 @@ int main(int argc, char** argv) {
                     progressive ? "on" : "off", fp16_sh ? "on" : "off",
                     cfg.use_appearance ? "on" : "off",
                     cfg.use_bilagrid ? "on" : "off",
+                    cfg.use_ppisp ? "on" : "off",
                     cfg.use_2dgs ? "on" : "off", cfg.lambda_normal,
                     cfg.use_mip_splatting ? "on" : "off", cfg.filter_2d_var,
                     cfg.async_pipeline ? "on" : "off", load_opts.image_cache_mb);
@@ -502,7 +512,54 @@ int main(int argc, char** argv) {
 
         igs_metal::MetalTrainer trainer(ctx, rast);
         trainer.set_fp16_sh_moments(fp16_sh);
-        if (cfg.use_bilagrid) {
+        if (cfg.use_ppisp) {
+            const size_t V = scene.train_views.size();
+            std::vector<uint32_t> v2p(V), v2l(V);
+            std::vector<igs_metal::PpispViewPart> vparts(V);
+            std::unordered_map<int, uint32_t> frame_map, lens_map;
+            uint32_t next_p = 0u, next_l = 0u;
+            for (size_t i = 0; i < V; ++i) {
+                const auto& tv = scene.train_views[i];
+                if (tv.source_frame_id >= 0) {
+                    auto [it, ins] = frame_map.emplace(tv.source_frame_id, next_p);
+                    if (ins) ++next_p;
+                    v2p[i] = it->second;
+                } else {
+                    v2p[i] = next_p++;
+                }
+                auto [lit, lins] = lens_map.emplace(tv.camera_id, next_l);
+                if (lins) ++next_l;
+                v2l[i] = lit->second;
+                vparts[i] = tv.ppisp_part;
+            }
+            std::vector<std::array<float, 3>> init_gains(next_p, {1.0f, 1.0f, 1.0f});
+            bool seeded_from_exif = false;
+            if (cfg.exif_exposure) {
+                const auto ex = igs_metal::apply_exif_exposure_normalization(scene, false);
+                if (ex.applied) {
+                    for (size_t i = 0; i < V; ++i) {
+                        const float g = scene.train_views[i].exif_exposure_gain;
+                        if (std::abs(g - 1.0f) > 1.0e-4f) {
+                            init_gains[v2p[i]] = {g, g, g};
+                        }
+                    }
+                    seeded_from_exif = true;
+                    std::printf("  PPISP: seeded %u photos across %u lens(es) from EXIF EV100 (non-destructive)\n", next_p, next_l);
+                }
+            }
+            if (!seeded_from_exif) {
+                std::vector<std::array<float, 3>> cm_gains;
+                if (igs_metal::estimate_linear_color_match_gains(scene, cm_gains).applied) {
+                    for (size_t i = 0; i < V && i < cm_gains.size(); ++i) {
+                        init_gains[v2p[i]] = cm_gains[i];
+                    }
+                    std::printf("  PPISP: seeded %u photos across %u lens(es) from ColorMatch gains\n", next_p, next_l);
+                } else {
+                    std::printf("  PPISP: initialized %u photos across %u lens(es)\n", next_p, next_l);
+                }
+            }
+            trainer.init_ppisp(v2p, v2l, init_gains, vparts);
+        } else if (cfg.use_bilagrid) {
             trainer.init_bilagrid(static_cast<uint32_t>(scene.train_views.size()));
         } else if (cfg.use_appearance) {
             trainer.init_appearance(static_cast<uint32_t>(scene.train_views.size()));
@@ -664,6 +721,7 @@ int main(int argc, char** argv) {
             ac.appearance_reg = cfg.appearance_reg;
             ac.bilagrid_lr = cfg.bilagrid_lr;
             ac.bilagrid_tv = cfg.bilagrid_tv;
+            ac.ppisp_lr = igs_metal::ppisp_lr_at_iter(iter, cfg);
 
             std::vector<size_t> batch_ids;
             std::vector<uint32_t> view_ids_u32;
@@ -727,7 +785,7 @@ int main(int argc, char** argv) {
                 opts.depth_cfg.min_depth = cfg.depth_min;
             }
             opts.valid_pixels = &batch_vp;
-            opts.view_ids = (cfg.use_bilagrid || cfg.use_appearance) ? &view_ids_u32 : nullptr;
+            opts.view_ids = (cfg.use_ppisp || cfg.use_bilagrid || cfg.use_appearance) ? &view_ids_u32 : nullptr;
             opts.lambda_normal = (cfg.lambda_normal > 0.0f && iter >= cfg.normal_from_iter) ? cfg.lambda_normal : 0.0f;
             opts.lambda_distort = (cfg.lambda_distort > 0.0f && iter >= cfg.distort_from_iter) ? cfg.lambda_distort : 0.0f;
             const bool use_pose_iter = (cfg.opt_poses || cfg.opt_pp) && pose_opt.initialized() && iter >= cfg.pose_from_iter;

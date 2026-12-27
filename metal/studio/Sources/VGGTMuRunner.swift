@@ -688,7 +688,7 @@ enum VGGTMuRunner {
         }
         let cropped = cg.cropping(to: cropRect.integral) ?? cg
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         var rgba = [UInt8](repeating: 0, count: targetW * targetH * 4)
         guard let ctx = CGContext(
             data: &rgba, width: targetW, height: targetH,

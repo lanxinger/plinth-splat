@@ -18,6 +18,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSArray<NSString *> *previewImagePaths;
 @property (nonatomic, copy) NSString *recommendedOutputDir;
 @property (nonatomic, copy) NSString *detailSummary;
+@property (nonatomic, copy) NSString *projectionKind;  // "flat", "equirectangular", "fisheye", "unsupported"
+@property (nonatomic, copy) NSString *projectionNote;
 @end
 
 @interface IGSTrainConfig : NSObject
@@ -34,6 +36,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) float lambdaNormal;
 @property (nonatomic, assign) float lambdaDistort;
 @property (nonatomic, assign) BOOL useBilaGrid;
+@property (nonatomic, assign) BOOL usePPISP;
 @property (nonatomic, assign) BOOL useAppearance;
 @property (nonatomic, assign) BOOL useMCMC;
 @property (nonatomic, assign) uint32_t mcmcCap;
@@ -180,6 +183,24 @@ NS_ASSUME_NONNULL_BEGIN
                                                           poseRetry:(BOOL)poseRetry
                                                        shouldCancel:(BOOL (^ _Nullable)(void))shouldCancel
                                                               error:(NSError * _Nullable * _Nullable)error;
++ (nullable NSDictionary<NSString *, id> *)refineColmapSparseAtPath:(NSString *)workDir
+                                               refinePrincipalPoint:(BOOL)refinePP
+                                                          poseRetry:(BOOL)poseRetry
+                                                    rigManifestPath:(nullable NSString *)rigManifestPath
+                                                       shouldCancel:(BOOL (^ _Nullable)(void))shouldCancel
+                                                              error:(NSError * _Nullable * _Nullable)error;
++ (nullable NSDictionary<NSString *, id> *)prepareWideLensDatasetFromImagesDir:(NSString *)srcImagesDir
+                                                                  outImagesDir:(NSString *)outImagesDir
+                                                                   outMasksDir:(NSString *)outMasksDir
+                                                                       workDir:(NSString *)workDir
+                                                                          kind:(NSString *)kind
+                                                                   maxFaceEdge:(uint32_t)maxFaceEdge
+                                                                       ordered:(BOOL)ordered
+                                                                      circleCx:(float)circleCx
+                                                                      circleCy:(float)circleCy
+                                                                  circleRadius:(float)circleRadius
+                                                                       focal35:(double)focal35
+                                                                         error:(NSError * _Nullable * _Nullable)error;
 + (BOOL)writeNpyFloat32:(NSData *)floatData
                   width:(uint32_t)width
                  height:(uint32_t)height
@@ -189,6 +210,7 @@ NS_ASSUME_NONNULL_BEGIN
                                                   inputImagePaths:(nullable NSArray<NSString *> *)inputPaths
                                                   sharpnessByName:(nullable NSDictionary<NSString *, NSNumber *> *)sharpnessByName
                                             minFeatureDistByName:(nullable NSDictionary<NSString *, NSNumber *> *)minDistByName;
++ (NSDictionary<NSString *, id> *)probeProjectionAtPath:(NSString *)path allowHeuristic:(BOOL)allowHeuristic;
 
 // Scene & Training lifecycle
 - (BOOL)loadSparsePreviewAtColmapDir:(NSString *)dir error:(NSError * _Nullable * _Nullable)error;
