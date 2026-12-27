@@ -2262,6 +2262,8 @@ final class StudioViewModel: ObservableObject {
             stage = .configure
             return
         }
+        preparedDatasetURL = nil
+        preparedAlignmentSignature = nil
         if isVideo {
             clearGeneratedMasks()
         } else {
@@ -2441,6 +2443,8 @@ final class StudioViewModel: ObservableObject {
             )
             return
         }
+        preparedDatasetURL = nil
+        preparedAlignmentSignature = nil
         if isVideo {
             clearGeneratedMasks()
         } else {
