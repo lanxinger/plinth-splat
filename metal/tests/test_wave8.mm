@@ -640,24 +640,35 @@ void test_5_2dgs_export_parity(MetalContext& ctx) {
     tr.export_splat(splat_p);
     tr.export_spz(spz_p);
 
-    // Parse binary little-endian PLY written by MetalTrainer::export_ply (59 floats/vertex).
-    std::vector<float> p_xyz(P * 3), p_sc(P * 3), p_rot(P * 4), p_op(P), p_dc(P * 3), p_rest(P * 45);
+    // Parse binary little-endian SH-trimmed PLY written by MetalTrainer::export_ply (14 + 3*sh_dim floats/vertex).
+    std::vector<float> p_xyz(P * 3), p_sc(P * 3), p_rot(P * 4), p_op(P), p_dc(P * 3), p_rest(P * 45, 0.0f);
     {
         std::ifstream f(ply_p, std::ios::binary);
         check(bool(f), "failed to open exported 2DGS PLY");
         std::string line;
+        size_t f_rest_cnt = 0;
         while (std::getline(f, line)) {
+            if (line.rfind("property float f_rest_", 0) == 0) ++f_rest_cnt;
             if (line == "end_header") break;
         }
+        check(f_rest_cnt <= 45u && f_rest_cnt % 3u == 0u,
+              "unexpected f_rest property count in exported 2DGS PLY");
+        const size_t sh_dim = f_rest_cnt / 3u;
         for (uint32_t i = 0; i < P; ++i) {
             f.read(reinterpret_cast<char*>(p_xyz.data() + 3u * i), 3u * sizeof(float));
             f.read(reinterpret_cast<char*>(p_dc.data() + 3u * i), 3u * sizeof(float));
-            f.read(reinterpret_cast<char*>(p_rest.data() + 45u * i), 45u * sizeof(float));
+            if (sh_dim > 0u) {
+                for (size_t ch = 0u; ch < 3u; ++ch) {
+                    f.read(reinterpret_cast<char*>(p_rest.data() + 45u * i + ch * 15u),
+                           static_cast<std::streamsize>(sh_dim * sizeof(float)));
+                }
+            }
             f.read(reinterpret_cast<char*>(p_op.data() + i), sizeof(float));
             f.read(reinterpret_cast<char*>(p_sc.data() + 3u * i), 3u * sizeof(float));
             f.read(reinterpret_cast<char*>(p_rot.data() + 4u * i), 4u * sizeof(float));
             check(p_sc[3u * i + 2u] <= -12.0f, "exported 2DGS PLY scale_2 not planar (<= -12)");
         }
+        check(bool(f), "failed reading exported 2DGS PLY vertex data");
     }
 
     // Check .splat and .spz planar third scale as well.
