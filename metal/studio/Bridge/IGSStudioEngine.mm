@@ -1350,6 +1350,7 @@ static void load_plinth_exposure_map_studio(const fs::path& dataset_dir,
 
 @implementation IGSStudioEngine {
     std::recursive_mutex _mu;
+    std::mutex _cropMu;
     std::unique_ptr<igs_metal::MetalContext> _ctx;
     std::unique_ptr<igs_metal::MetalRasterizer> _rast;
     std::unique_ptr<igs_metal::LiveTrainSession> _live;
@@ -2218,8 +2219,11 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         _sceneName = fs::path(srcPath).filename().string();
         _hasScene = true;
         _hasSparsePreview = false;
-        _cropPreviewMode = 0;
-        _cropDirty = true;
+        {
+            std::lock_guard<std::mutex> clk(_cropMu);
+            _cropPreviewMode = 0;
+            _cropDirty = true;
+        }
         _frustumsDirty = true;
         _camIndex = 0;
 
@@ -2428,10 +2432,13 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     _frustumCamCount = 0;
     _sparsePointBuf = nil;
     _sparsePointCount = 0;
-    _cropPreviewMode = 0;
+    {
+        std::lock_guard<std::mutex> clk(_cropMu);
+        _cropPreviewMode = 0;
+        _cropDirty = false;
+    }
     _cropOverlayBuf = nil;
     _cropVertexCount = 0;
-    _cropDirty = false;
     _cachedSupportByName.clear();
     _sceneName.clear();
     _camIndex = 0;
@@ -2739,7 +2746,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
                    centerX:(float)cx centerY:(float)cy centerZ:(float)cz
                     radius:(float)radius
                 keepInside:(BOOL)keepInside {
-    std::lock_guard<std::recursive_mutex> lk(_mu);
+    std::lock_guard<std::mutex> clk(_cropMu);
     _cropPreviewMode = (mode == 1 || mode == 2) ? mode : 0;
     _cropMin[0] = std::min(minX, maxX);
     _cropMin[1] = std::min(minY, maxY);
@@ -3773,20 +3780,25 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     return (_cameraPSO && _cameraSelectedPSO && _linePSO && _pointPSO && _overlayDepthState && _alwaysDepthState);
 }
 
-- (void)_rebuildCropOverlayBuffer:(id<MTLDevice>)dev {
-    _cropDirty = false;
-    if (_cropPreviewMode == 0) {
+- (void)_rebuildCropOverlayBuffer:(id<MTLDevice>)dev
+                             mode:(NSInteger)mode
+                             minP:(const float[3])minP
+                             maxP:(const float[3])maxP
+                           center:(const float[3])center
+                           radius:(float)radius
+                       keepInside:(bool)keepInside {
+    if (mode == 0) {
         _cropOverlayBuf = nil;
         _cropVertexCount = 0;
         return;
     }
-    const float cr = _cropKeepInside ? 0.22f : 1.0f;
-    const float cg = _cropKeepInside ? 0.90f : 0.34f;
-    const float cb = _cropKeepInside ? 0.56f : 0.38f;
+    const float cr = keepInside ? 0.22f : 1.0f;
+    const float cg = keepInside ? 0.90f : 0.34f;
+    const float cb = keepInside ? 0.56f : 0.38f;
     std::vector<OverlayVertex> verts;
-    if (_cropPreviewMode == 1) {
-        const float x0 = _cropMin[0], y0 = _cropMin[1], z0 = _cropMin[2];
-        const float x1 = _cropMax[0], y1 = _cropMax[1], z1 = _cropMax[2];
+    if (mode == 1) {
+        const float x0 = minP[0], y0 = minP[1], z0 = minP[2];
+        const float x1 = maxP[0], y1 = maxP[1], z1 = maxP[2];
         const float c[8][3] = {
             {x0, y0, z0}, {x1, y0, z0}, {x1, y1, z0}, {x0, y1, z0},
             {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1},
@@ -3812,11 +3824,11 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         verts.push_back({x0, y0 + tick, z0, 0.25f, 1.0f, 0.35f});
         verts.push_back({x0, y0, z0, 0.30f, 0.60f, 1.0f});
         verts.push_back({x0, y0, z0 + tick, 0.30f, 0.60f, 1.0f});
-    } else if (_cropPreviewMode == 2) {
+    } else if (mode == 2) {
         constexpr int kSegs = 48;
         verts.reserve(kSegs * 6);
-        const float cx = _cropCenter[0], cy = _cropCenter[1], cz = _cropCenter[2];
-        const float r = _cropRadius;
+        const float cx = center[0], cy = center[1], cz = center[2];
+        const float r = radius;
         for (int plane = 0; plane < 3; ++plane) {
             for (int i = 0; i < kSegs; ++i) {
                 const float a0 = float(2.0 * M_PI * double(i) / double(kSegs));
@@ -3899,13 +3911,37 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         _frustumsDirty = false;
     }
 
-    if (_cropPreviewMode != 0 && (_cropDirty || !_cropOverlayBuf)) {
-        [self _rebuildCropOverlayBuffer:dev];
+    NSInteger cropMode = 0;
+    float cropMin[3] = {0, 0, 0};
+    float cropMax[3] = {0, 0, 0};
+    float cropCenter[3] = {0, 0, 0};
+    float cropRadius = 1.0f;
+    bool cropKeepInside = true;
+    bool cropDirty = false;
+    {
+        std::lock_guard<std::mutex> clk(_cropMu);
+        cropMode = _cropPreviewMode;
+        std::memcpy(cropMin, _cropMin, sizeof(cropMin));
+        std::memcpy(cropMax, _cropMax, sizeof(cropMax));
+        std::memcpy(cropCenter, _cropCenter, sizeof(cropCenter));
+        cropRadius = _cropRadius;
+        cropKeepInside = _cropKeepInside;
+        cropDirty = _cropDirty;
+        _cropDirty = false;
+    }
+    if (cropMode != 0 && (cropDirty || !_cropOverlayBuf)) {
+        [self _rebuildCropOverlayBuffer:dev
+                                   mode:cropMode
+                                   minP:cropMin
+                                   maxP:cropMax
+                                 center:cropCenter
+                                 radius:cropRadius
+                             keepInside:cropKeepInside];
     }
 
     const bool drawPts = showSparsePoints && _sparsePointBuf && _sparsePointCount > 0;
     const bool drawCams = showCameras && _frustumBuf && _frustumCamCount > 0;
-    const bool drawCrop = (_cropPreviewMode != 0 && _cropOverlayBuf && _cropVertexCount > 0);
+    const bool drawCrop = (cropMode != 0 && _cropOverlayBuf && _cropVertexCount > 0);
     if (!drawPts && !drawCams && !drawCrop && !clearBG) return NO;
 
     MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];

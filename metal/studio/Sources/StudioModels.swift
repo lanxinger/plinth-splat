@@ -518,6 +518,12 @@ struct MaskingSignature: Equatable {
     var maskErodePx: Int
     var maskCoremlPath: String
     var invertMasks: Bool
+    var videoFPS: Double
+    var maxFrames: Int
+    var photoMaxFrames: Int
+    var lensMode: LensMode
+    var sfmBlurFilter: Bool
+    var turntableMode: Bool
 
     init(preprocess p: PreprocessOptions, invertMasks: Bool) {
         self.maskBackend = p.maskBackend
@@ -528,6 +534,12 @@ struct MaskingSignature: Equatable {
         self.maskErodePx = p.maskErodePx
         self.maskCoremlPath = p.maskCoremlPath
         self.invertMasks = invertMasks
+        self.videoFPS = p.videoFPS
+        self.maxFrames = p.maxFrames
+        self.photoMaxFrames = p.photoMaxFrames
+        self.lensMode = p.lensMode
+        self.sfmBlurFilter = p.sfmBlurFilter
+        self.turntableMode = p.turntableMode
     }
 }
 

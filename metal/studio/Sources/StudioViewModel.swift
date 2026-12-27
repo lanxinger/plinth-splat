@@ -374,20 +374,24 @@ final class StudioViewModel: ObservableObject {
         MaskingSignature(preprocess: preprocess, invertMasks: params.invertMasks)
     }
 
-    private func clearStaleGeneratedMasksIfNeeded() {
-        guard !preprocessedMasksDir.isEmpty,
-              let sig = generatedMasksSignature,
-              sig != currentMaskingSignature() else {
-            return
-        }
+    private func clearGeneratedMasks() {
         let currentMasks = params.masksDir.trimmingCharacters(in: .whitespacesAndNewlines)
-        if currentMasks == preprocessedMasksDir {
+        if !preprocessedMasksDir.isEmpty && currentMasks == preprocessedMasksDir {
             params.masksDir = ""
         }
         preprocessedMasksDir = ""
         generatedMasksSignature = nil
         lastMaskBackendLabel = ""
         masksRevision &+= 1
+    }
+
+    private func clearStaleGeneratedMasksIfNeeded() {
+        guard !preprocessedMasksDir.isEmpty,
+              let sig = generatedMasksSignature,
+              sig != currentMaskingSignature() else {
+            return
+        }
+        clearGeneratedMasks()
     }
 
     private func currentAlignmentSignature() -> AlignmentSignature {
@@ -2245,7 +2249,11 @@ final class StudioViewModel: ObservableObject {
             stage = .configure
             return
         }
-        clearStaleGeneratedMasksIfNeeded()
+        if isVideo {
+            clearGeneratedMasks()
+        } else {
+            clearStaleGeneratedMasksIfNeeded()
+        }
         params.resumePath = ""
         let probeKind = probe?.kind ?? ""
         let opts = preprocess
@@ -2419,7 +2427,11 @@ final class StudioViewModel: ObservableObject {
             )
             return
         }
-        clearStaleGeneratedMasksIfNeeded()
+        if isVideo {
+            clearGeneratedMasks()
+        } else {
+            clearStaleGeneratedMasksIfNeeded()
+        }
         lastError = nil
         preprocessCancelled = false
         let prepEpoch = bumpSessionEpoch()
