@@ -73,6 +73,40 @@ struct CameraSolverTests {
         checkMatrix(actual, expected, "Camera blocks for \(rigs), shifts=\(shifts)")
     }
 
+    static func checkLenses(shifts: Bool) {
+        let size = shifts ? 8 : 6
+        let first = 3 * size, n = first + 8
+        var data = Fixture()
+        var actual = (0..<(n * n)).map { _ in data.value() }
+        var expected = actual
+        actual.withUnsafeMutableBufferPointer { matrix in
+            // Multiple observations, shared lenses, unaligned rows and the last four columns.
+            for (camera, lens) in [(0, first), (1, first + 4), (2, first), (0, first)] {
+                let at = camera * size
+                let a: Solver.Block = (data.matrix(), data.matrix(), data.matrix())
+                let c = data.matrix()
+                let reduced = simd_double4x3(columns: (c[0], c[1], c[2], data.matrix()[0]))
+                let x = SIMD4(data.value(), data.value(), data.value(), data.value())
+                let y = SIMD4(data.value(), data.value(), data.value(), data.value())
+                for row in Array(at..<(at + size)) + Array(lens..<(lens + 4)) {
+                    let u = data.value(), v = data.value()
+                    Solver.addLens(u * x + v * y, row: row, lens: lens, matrix: matrix, stride: n)
+                    for m in 0..<4 { expected[row * n + lens + m] += u * x[m] + v * y[m] }
+                }
+                for m in 0..<4 {
+                    let top = a.turn * reduced[m], bottom = a.shift * reduced[m], center = a.center * reduced[m]
+                    for k in 0..<3 {
+                        expected[(at + k) * n + lens + m] -= top[k]
+                        expected[(at + k + 3) * n + lens + m] -= bottom[k]
+                    }
+                    if shifts { for k in 0..<2 { expected[(at + k + 6) * n + lens + m] -= center[k] } }
+                }
+                Solver.subtractLens(a, at: at, reduced: reduced, lens: lens, shifts: shifts, matrix: matrix, stride: n)
+            }
+        }
+        checkMatrix(actual, expected, "Lens columns, shifts=\(shifts)")
+    }
+
     static func checkPanel(start: Int, width: Int, height: Int) {
         let columns = start..<(start + width)
         let first = columns.upperBound + 2
@@ -120,6 +154,19 @@ struct CameraSolverTests {
             m.canOverlap(photos: 168, lenses: 1, maxFeatures: 8192, remaining: remaining)
         }
         let large = memory(8 << 30)
+        func features(_ m: PlinthCameraMemory, _ pixels: Int = 1600 * 1200, _ limit: Int = 8192) -> Bool {
+            m.canOverlapFeatures(photos: 168, pixels: pixels, limit: limit, frames: 100)
+        }
+        precondition(features(large) && features(large, 1600 * 1600, 16384))
+        precondition(!features(memory(0)) && !features(memory(3 << 30)) && !features(memory(8 << 30, 2)))
+        precondition(!features(PlinthCameraMemory(physical: 8 << 30, available: 8 << 30, processors: 8)))
+        precondition(!features(large, .max) && !features(large, 0) && !features(large, 100, .max))
+        let active = memory(4 << 30)
+        precondition(!features(active))
+        precondition(active.canOverlapFeatures(photos: 168, pixels: 1600 * 1200, limit: 8192, frames: 100, allocated: 768 << 20))
+        precondition(!memory(2 << 30).canOverlapFeatures(photos: 168, pixels: 1600 * 1200, limit: 8192, frames: 100, allocated: .max))
+        precondition(!large.canOverlapFeatures(photos: .max, pixels: 1, limit: 1, frames: 1))
+        precondition(!large.canOverlapFeatures(photos: 4, pixels: 1, limit: 1, frames: 5))
         precondition(overlap(large) && !overlap(large, 0) && !overlap(large, .max))
         precondition(!overlap(memory(0)) && !overlap(memory(8 << 30, 2)))
         precondition(!overlap(memory(1 << 30)) && memory(1 << 30).canCache(points: 62660))
@@ -184,6 +231,7 @@ struct CameraSolverTests {
             checkOrder([0, -0.5, 0.5], count: count)
         }
         for shifts in [false, true] {
+            checkLenses(shifts: shifts)
             for rigs in [[0, 1], [1, 1], [6, 0, 4, 1, 4, 6], (0..<43).map { $0 * 5 % 17 }] {
                 checkBlocks(shifts: shifts, rigs: rigs)
             }

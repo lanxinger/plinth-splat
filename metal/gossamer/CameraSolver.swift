@@ -94,26 +94,6 @@ enum PlinthCameraSolver {
         let a = blocks[j], at = places[j]
         let size = shifts ? 8 : 6
         precondition(at >= 0 && at + size <= n && (at + size) * n <= matrix.count)
-        // Evaluate each product transposed so each SIMD column maps to a
-        // contiguous row. Keep the original order of the three dot-product terms.
-        @inline(__always)
-        func subtract(_ m: simd_double3x3, _ base: Int, _ height: Int = 3, _ width: Int = 3) {
-            let p = matrix.baseAddress! + base
-            p[0] -= m[0].x
-            p[1] -= m[0].y
-            p[n] -= m[1].x
-            p[n + 1] -= m[1].y
-            if width == 3 {
-                p[2] -= m[0].z
-                p[n + 2] -= m[1].z
-            }
-            if height == 3 {
-                p[2 * n] -= m[2].x
-                p[2 * n + 1] -= m[2].y
-                if width == 3 { p[2 * n + 2] -= m[2].z }
-            }
-        }
-
         let turn = (a.turn * inverse).transpose
         let shift = (a.shift * inverse).transpose
         let center = shifts ? (a.center * inverse).transpose : simd_double3x3(0)
@@ -122,17 +102,62 @@ enum PlinthCameraSolver {
         for k in blocks.indices where places[k] <= at {
             let b = blocks[k], to = places[k]
             precondition(to >= 0)
-            let offset = at * n + to
-            subtract(b.turn * turn, offset)
-            subtract(b.shift * turn, offset + 3)
-            subtract(b.turn * shift, offset + 3 * n)
-            subtract(b.shift * shift, offset + 3 * n + 3)
-            if shifts {
-                subtract(b.turn * center, offset + 6 * n, 2)
-                subtract(b.shift * center, offset + 6 * n + 3, 2)
-                subtract(b.center * center, offset + 6 * n + 6, 2, 2)
-                subtract(b.center * turn, offset + 6, 3, 2)
-                subtract(b.center * shift, offset + 3 * n + 6, 3, 2)
+            // Pack coefficients by output column, preserving each three-term
+            // dot product. The second group has only two live lanes without shifts.
+            @inline(__always)
+            func pack(_ axis: Int) -> (SIMD4<Double>, SIMD4<Double>) {
+                let v = b.turn[axis], w = b.shift[axis], u = b.center[axis]
+                return (SIMD4(v.x, v.y, v.z, w.x), SIMD4(w.y, w.z, u.x, u.y))
+            }
+            let x = pack(0), y = pack(1), z = pack(2)
+            let left = simd_double3x4(columns: (x.0, y.0, z.0))
+            let right = simd_double3x4(columns: (x.1, y.1, z.1))
+            let start = matrix.baseAddress! + at * n + to
+            @inline(__always)
+            func subtract(_ row: SIMD3<Double>, _ i: Int) {
+                // Six-parameter cameras can put a four-double group on a
+                // two-double boundary. Never touch the next block in that case.
+                let address = start + i * n
+                let low = UnsafeMutableRawPointer(address), high = UnsafeMutableRawPointer(address + 4)
+                let lo = left * row, hi = right * row
+                low.storeBytes(of: low.loadUnaligned(as: SIMD4<Double>.self) - lo, as: SIMD4<Double>.self)
+                if shifts {
+                    high.storeBytes(of: high.loadUnaligned(as: SIMD4<Double>.self) - hi, as: SIMD4<Double>.self)
+                } else {
+                    high.storeBytes(of: high.loadUnaligned(as: SIMD2<Double>.self) - hi.lowHalf, as: SIMD2<Double>.self)
+                }
+            }
+            subtract(turn[0], 0)
+            subtract(turn[1], 1)
+            subtract(turn[2], 2)
+            subtract(shift[0], 3)
+            subtract(shift[1], 4)
+            subtract(shift[2], 5)
+            if shifts { subtract(center[0], 6); subtract(center[1], 7) }
+        }
+    }
+
+    /// The four lens coefficients are adjacent in every row of the dense system.
+    @inline(__always)
+    static func addLens(_ delta: SIMD4<Double>, row: Int, lens: Int,
+                        matrix: UnsafeMutableBufferPointer<Double>, stride n: Int) {
+        let offset = row * n + lens
+        precondition(offset >= 0 && offset + 4 <= matrix.count)
+        let p = UnsafeMutableRawPointer(matrix.baseAddress! + offset)
+        p.storeBytes(of: p.loadUnaligned(as: SIMD4<Double>.self) + delta, as: SIMD4<Double>.self)
+    }
+
+    @inline(__always)
+    static func subtractLens(_ block: Block, at: Int, reduced: simd_double4x3, lens: Int,
+                             shifts: Bool, matrix: UnsafeMutableBufferPointer<Double>, stride n: Int) {
+        let columns = reduced.transpose
+        for i in 0..<3 {
+            addLens(-(columns * block.turn.transpose[i]), row: at + i, lens: lens, matrix: matrix, stride: n)
+            addLens(-(columns * block.shift.transpose[i]), row: at + 3 + i, lens: lens, matrix: matrix, stride: n)
+        }
+        if shifts {
+            for i in 0..<2 {
+                addLens(-(columns * block.center.transpose[i]), row: at + 6 + i, lens: lens, matrix: matrix, stride: n)
             }
         }
     }
