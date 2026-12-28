@@ -1,0 +1,132 @@
+import simd
+
+/// Inner loops for the pinned Gossamer camera refiner and bundle adjuster.
+enum PlinthCameraSolver {
+    typealias Link = (angle: Float, a: Int32, b: Int32)
+    typealias Block = (turn: simd_double3x3, shift: simd_double3x3, center: simd_double3x3)
+
+    static func orderLinks(_ links: inout [Link]) {
+        // The track builder consumes tied matches in their original order.
+        if links.count >= 4096, let sorted = bucketOrder(links) {
+            links = sorted
+        } else {
+            links.sort { $0.angle < $1.angle }
+        }
+    }
+
+    // The forward matcher usually produces a small set of repeated angles.
+    // Use buckets only as addresses. Two distinct angles in the same bucket
+    // require the original comparison sort, even if they differ by one ULP.
+    private static func bucketOrder(_ links: [Link]) -> [Link]? {
+        let capacity = 2048
+        var offsets = [Int](repeating: 0, count: capacity)
+        var angles = [Float](repeating: 0, count: capacity)
+        for link in links {
+            guard link.angle >= 0, link.angle < 1 else { return nil }
+            let bucket = Int(link.angle * Float(capacity))
+            if offsets[bucket] == 0 {
+                angles[bucket] = link.angle
+            } else if angles[bucket] != link.angle {
+                return nil
+            }
+            offsets[bucket] += 1
+        }
+        var start = 0
+        for i in offsets.indices {
+            let count = offsets[i]
+            offsets[i] = start
+            start += count
+        }
+        var sorted = [Link](repeating: (0, 0, 0), count: links.count)
+        for link in links {
+            let bucket = Int(link.angle * Float(capacity))
+            sorted[offsets[bucket]] = link
+            offsets[bucket] += 1
+        }
+        return sorted
+    }
+
+    /// Subtract one observation's camera blocks in the Schur complement.
+    /// The caller owns a private row-major matrix for this chunk of points.
+    @inline(__always)
+    static func subtractPoint(_ j: Int, blocks: [Block], places: [Int], inverse: simd_double3x3,
+                              shifts: Bool, matrix: UnsafeMutableBufferPointer<Double>, stride n: Int) {
+        let a = blocks[j], at = places[j]
+        let size = shifts ? 8 : 6
+        precondition(at >= 0 && at + size <= n && (at + size) * n <= matrix.count)
+        // Evaluate each product transposed so each SIMD column maps to a
+        // contiguous row. Keep the original order of the three dot-product terms.
+        @inline(__always)
+        func subtract(_ m: simd_double3x3, _ base: Int, _ height: Int = 3, _ width: Int = 3) {
+            let p = matrix.baseAddress! + base
+            p[0] -= m[0].x
+            p[1] -= m[0].y
+            p[n] -= m[1].x
+            p[n + 1] -= m[1].y
+            if width == 3 {
+                p[2] -= m[0].z
+                p[n + 2] -= m[1].z
+            }
+            if height == 3 {
+                p[2 * n] -= m[2].x
+                p[2 * n + 1] -= m[2].y
+                if width == 3 { p[2 * n + 2] -= m[2].z }
+            }
+        }
+
+        let turn = (a.turn * inverse).transpose
+        let shift = (a.shift * inverse).transpose
+        let center = shifts ? (a.center * inverse).transpose : simd_double3x3(0)
+        // Only the lower block triangle is consumed. Equal offsets can
+        // represent distinct observations from cameras on the same rig.
+        for k in blocks.indices where places[k] <= at {
+            let b = blocks[k], to = places[k]
+            precondition(to >= 0)
+            let offset = at * n + to
+            subtract(b.turn * turn, offset)
+            subtract(b.shift * turn, offset + 3)
+            subtract(b.turn * shift, offset + 3 * n)
+            subtract(b.shift * shift, offset + 3 * n + 3)
+            if shifts {
+                subtract(b.turn * center, offset + 6 * n, 2)
+                subtract(b.shift * center, offset + 6 * n + 3, 2)
+                subtract(b.center * center, offset + 6 * n + 6, 2, 2)
+                subtract(b.center * turn, offset + 6, 3, 2)
+                subtract(b.center * shift, offset + 3 * n + 6, 3, 2)
+            }
+        }
+    }
+
+    /// Solve the rows below a Cholesky diagonal block. Workers share the
+    /// read-only diagonal block and each write a disjoint range of rows.
+    static func solvePanel(_ matrix: UnsafeMutablePointer<Double>, stride n: Int,
+                           columns: Range<Int>, rows: Range<Int>) {
+        precondition(columns.lowerBound >= 0 && columns.upperBound <= rows.lowerBound && rows.upperBound <= n)
+        var i = rows.lowerBound
+        var stripe = [SIMD4<Double>](repeating: .zero, count: columns.count)
+        // Vectorize across independent rows, never across a reduction.
+        while i + 4 <= rows.upperBound {
+            let p = matrix + i * n
+            for j in stripe.indices {
+                let column = columns.lowerBound + j
+                var v = SIMD4(p[column], p[n + column], p[2 * n + column], p[3 * n + column])
+                let row = matrix + column * n + columns.lowerBound
+                for k in 0..<j { v -= stripe[k] * row[k] }
+                v /= row[j]
+                stripe[j] = v
+                p[column] = v[0]
+                p[n + column] = v[1]
+                p[2 * n + column] = v[2]
+                p[3 * n + column] = v[3]
+            }
+            i += 4
+        }
+        for row in i..<rows.upperBound {
+            for j in columns {
+                var v = matrix[row * n + j]
+                for k in columns.lowerBound..<j { v -= matrix[row * n + k] * matrix[j * n + k] }
+                matrix[row * n + j] = v / matrix[j * n + j]
+            }
+        }
+    }
+}

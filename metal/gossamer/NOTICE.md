@@ -4,4 +4,6 @@ Based on [Fabric-Project/Gossamer](https://github.com/Fabric-Project/Gossamer/tr
 
 Plinth builds a camera-only command-line entry point. Plinth changes the shader lookup in GPU.swift and PreviewScene.swift, splits a progress calculation in VGGTMu.swift for Swift type checking and retains measured feature observations in CameraRefiner.swift and ColmapScene.swift for export. Plinth adds a tiled Metal implementation in DescriptorMatcher.swift and DescriptorMatcher.metal to compute forward and reverse scores together. FeatureMatcher.swift selects this implementation when available. The MPS fallback scans each descriptor row across a SIMD group in Matching.metal. This preserves the candidate pairs, descriptor values, tie order and matching thresholds. The helper uses the original VGGT-μ inference, feature detection, placement and bundle adjustment algorithms.
 
+Plinth also modifies CameraRefiner.swift and BundleAdjuster.swift to use CameraSolver.swift. It preserves stable match order, writes transposed camera block products into contiguous rows and solves four independent rows per SIMD operation during Cholesky factorization.
+
 The optional [VGGT-μ](https://github.com/davnords/VGGT-Mu) weights are distributed separately. They are subject to the [DINOv3 license](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md).

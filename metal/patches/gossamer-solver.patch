@@ -1,0 +1,71 @@
+--- a/Refine/BundleAdjuster.swift
++++ b/Refine/BundleAdjuster.swift
+@@ -227,5 +227,5 @@
+                     }
+                     func add(_ v: SIMD3<Double>, _ i: Int, _ height: Int = 3) { for k in 0..<height { b[i + k] += v[k] } }
+-                    var rows: [Row] = [], places: [Int] = [], glass: [Int] = [], e: [(simd_double3x3, simd_double3x3, simd_double3x3)] = []
++                    var rows: [Row] = [], places: [Int] = [], glass: [Int] = [], e: [PlinthCameraSolver.Block] = []
+                     // Lenses times the point, one column per lens value. Most points are seen through one lens.
+                     var seen: [(at: Int, rows: simd_double4x3)] = [], reduced = seen
+@@ -238,8 +238,8 @@
+                         guard rows.count >= 2, let (inverse, g) = pointBlock(rows) else { continue }
+                         for ((r, at), l) in zip(zip(rows, places), glass) {
+                             let lens = first + l * 4
+-                            if !seen.contains(where: { $0.at == lens }) { seen.append((lens, simd_double4x3(0))) }
+-                            let own = seen.firstIndex { $0.at == lens }!
++                            let own = seen.firstIndex { $0.at == lens } ?? seen.count
++                            if own == seen.count { seen.append((lens, simd_double4x3(0))) }
+                             let turnShift = outer(r.turn, r.shift)
+                             add(outer(r.turn, r.turn), at, at)
+                             add(turnShift, at, at + 3)
+@@ -268,18 +268,10 @@
+                         }
+                         let solved = inverse * g
+                         for lens in seen { reduced.append((lens.at, inverse * lens.rows)) }
+-                        for (a, at) in zip(e, places) {
+-                            let w = (a.0 * inverse, a.1 * inverse)
+-                            for (c, to) in zip(e, places) where to <= at { // The solver reads only the lower half
+-                                let (t0, t1) = (c.0.transpose, c.1.transpose)
+-                                add(-(w.0 * t0), at, to); add(-(w.0 * t1), at, to + 3)
+-                                add(-(w.1 * t0), at + 3, to); add(-(w.1 * t1), at + 3, to + 3)
+-                                if shifts {
+-                                    let center = a.2 * inverse, t2 = c.2.transpose
+-                                    add(-(center * t0), at + 6, to, 2); add(-(center * t1), at + 6, to + 3, 2); add(-(center * t2), at + 6, to + 6, 2, 2)
+-                                    add(-(w.0 * t2), at, to + 6, 3, 2); add(-(w.1 * t2), at + 3, to + 6, 3, 2)
+-                                }
+-                            }
++                        for j in e.indices {
++                            let a = e[j], at = places[j]
++                            PlinthCameraSolver.subtractPoint(j, blocks: e, places: places, inverse: inverse,
++                                                             shifts: shifts, matrix: s, stride: n)
+                             for lens in reduced {
+                                 for m in 0..<4 {
+                                     let top = a.0 * lens.rows[m], bottom = a.1 * lens.rows[m]
+@@ -395,13 +387,9 @@
+             nonisolated(unsafe) let all = a.baseAddress!
+             let bands = max(1, min(rest / 32, 16))
+             DispatchQueue.concurrentPerform(iterations: bands) { band in
+-                for i in end + rest * band / bands..<end + rest * (band + 1) / bands {
+-                    for j in start..<end {
+-                        var v = all[i * n + j]
+-                        for k in start..<j { v -= all[i * n + k] * all[j * n + k] }
+-                        all[i * n + j] = v / all[j * n + j]
+-                    }
+-                }
++                let lower = end + rest * band / bands
++                let upper = end + rest * (band + 1) / bands
++                PlinthCameraSolver.solvePanel(all, stride: n, columns: start..<end, rows: lower..<upper)
+             }
+             panel = []
+             panel.reserveCapacity(rest * size)
+--- a/Refine/CameraRefiner.swift
++++ b/Refine/CameraRefiner.swift
+@@ -637,7 +637,7 @@
+         var links: [(angle: Float, a: Int32, b: Int32)] = []
+         links.reserveCapacity(matches.reduce(0) { $0 + $1.count })
+         for (pair, list) in zip(pairs, matches) { for m in list { links.append((m.angle, Int32(offsets[pair.0] + m.a), Int32(offsets[pair.1] + m.b))) } }
+-        links.sort { $0.angle < $1.angle }
++        PlinthCameraSolver.orderLinks(&links)
+         // A track is a chain that starts at its root. Chains are joined in place, for there are millions of links.
+         let n = offsets.last!
+         var parent = Array(0..<Int32(n)), last = parent, next = [Int32](repeating: -1, count: n), length = [Int32](repeating: 1, count: n)
