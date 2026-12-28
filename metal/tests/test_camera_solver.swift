@@ -1,3 +1,4 @@
+import Foundation
 import simd
 
 @main
@@ -94,7 +95,87 @@ struct CameraSolverTests {
         checkMatrix(actual, expected, "Panel \(columns) rows \(rows)")
     }
 
-    static func main() {
+    static func checkPairEquations() {
+        var fixture = Fixture()
+        var equations = Solver.PairEquations()
+        var ata = [Double](repeating: 0, count: 36), atb = [Double](repeating: 0, count: 6)
+        for i in 0..<257 {
+            let j = (0..<6).map { _ in fixture.value() }
+            let weight = i == 0 ? 0 : abs(fixture.value()), r = fixture.value()
+            equations.add(SIMD2(j[0], j[1]), SIMD2(j[2], j[3]), SIMD2(j[4], j[5]), weight: weight, residual: r)
+            for k in 0..<6 {
+                atb[k] -= weight * j[k] * r
+                for l in 0...k { ata[k * 6 + l] += weight * j[k] * j[l] }
+            }
+        }
+        checkMatrix(equations.matrix, ata, "Pair verification matrix")
+        checkMatrix(equations.rhs, atb, "Pair verification RHS")
+    }
+
+    static func checkMemory() {
+        func memory(_ available: UInt64, _ cpus: Int = 12) -> PlinthCameraMemory {
+            PlinthCameraMemory(physical: 24 << 30, available: available, processors: cpus)
+        }
+        func overlap(_ m: PlinthCameraMemory, _ remaining: Int = 1717) -> Bool {
+            m.canOverlap(photos: 168, lenses: 1, maxFeatures: 8192, remaining: remaining)
+        }
+        let large = memory(8 << 30)
+        precondition(overlap(large) && !overlap(large, 0) && !overlap(large, .max))
+        precondition(!overlap(memory(0)) && !overlap(memory(8 << 30, 2)))
+        precondition(!overlap(memory(1 << 30)) && memory(1 << 30).canCache(points: 62660))
+        precondition(!overlap(PlinthCameraMemory(physical: 4 << 30, available: 4 << 30, processors: 8)))
+        precondition(!memory(0).canCache(points: 100) && !large.canCache(points: .max))
+        precondition(!large.canOverlap(photos: .max, lenses: 1, maxFeatures: 8192, remaining: 10))
+        precondition(PlinthPointCache(count: .max) == nil && PlinthPointCache(count: 0) == nil)
+        let cache = PlinthPointCache(count: 2)!
+        precondition(!cache.blocks[0].valid)
+        cache.blocks[0] = .init(inverse: matrix_identity_double3x3, gradient: .zero)
+        precondition(cache.blocks[0].valid && !cache.blocks[1].valid)
+        cache.blocks[0] = .invalid
+        precondition(!cache.blocks[0].valid)
+    }
+
+    static func checkScheduling() throws {
+        let pairs = [(0, 1), (0, 2), (1, 2), (1, 3), (2, 3)]
+        let plan = PlinthPairPlan(pairs: pairs, placed: [true, false, true, true])
+        precondition(plan.initial == [1, 4] && plan.remaining == [0, 2, 3])
+        precondition(PlinthPairPlan(pairs: pairs, placed: [true, true, true, true]).remaining.isEmpty)
+        precondition(PlinthPairPlan(pairs: pairs, placed: [false, false, false, false]).initial.isEmpty)
+        var rows = [Int](repeating: -1, count: pairs.count)
+        PlinthPairPlan.restore([11, 14], at: plan.initial, into: &rows)
+        let job = PlinthMatchJob { check in try check(); return [10, 12, 13] }
+        let result = try job.finish(check: {}) { _ in fatalError("Unexpected retry") }
+        PlinthPairPlan.restore(result, at: plan.remaining, into: &rows)
+        precondition(rows == [10, 11, 12, 13, 14])
+
+        enum Failure: Error { case gpu }
+        let failed = PlinthMatchJob<Int> { _ in throw Failure.gpu }
+        var retries = 0
+        let recovered = try failed.finish(check: {}) { _ in retries += 1; return 42 }
+        precondition(retries == 1 && recovered == 42)
+
+        let cancelled = PlinthMatchJob<Int> { check in
+            for _ in 0..<1000 {
+                try check()
+                Thread.sleep(forTimeInterval: 0.001)
+            }
+            return 0
+        }
+        cancelled.cancelAndWait()
+        do {
+            _ = try cancelled.finish(check: {}) { _ in fatalError("Retried cancelled worker") }
+            fatalError("Cancellation ignored")
+        } catch is CancellationError {}
+        do {
+            _ = try failed.finish(check: { throw CancellationError() }) { _ in fatalError("Retried after cancellation") }
+            fatalError("Caller cancellation ignored")
+        } catch is CancellationError {}
+    }
+
+    static func main() throws {
+        checkPairEquations()
+        checkMemory()
+        try checkScheduling()
         for count in [0, 1, 4095, 4096, 10003] {
             checkOrder([Float(1).nextDown, 0.5, 0, 0.5, 0.25], count: count)
             checkOrder([0.5], count: count)
@@ -112,6 +193,6 @@ struct CameraSolverTests {
                 checkPanel(start: start, width: width, height: height)
             }
         }
-        print("Stable link order and bitwise camera block and panel comparisons passed.")
+        print("Camera scheduling, memory limits, fallback, cancellation and bitwise solver checks passed.")
     }
 }

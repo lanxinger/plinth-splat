@@ -8,4 +8,6 @@ Plinth modifies Refine/Features.swift to dispatch FeatureBlur.metal on adjacent 
 
 Plinth also modifies CameraRefiner.swift and BundleAdjuster.swift to use CameraSolver.swift. It preserves stable match order, writes transposed camera block products into contiguous rows and solves four independent rows per SIMD operation during Cholesky factorization.
 
+Plinth changes CameraRefiner.swift and FeatureMatcher.swift to allow matching the remaining image pairs concurrently with the initial solve. PairMatching.swift restores the original pair order before placement. CameraWork.swift limits this concurrency and the per-step point cache in BundleAdjuster.swift according to available memory. PairGeometry.swift uses the SIMD normal equations in CameraSolver.swift for the lower triangle of the six-parameter fit.
+
 The optional [VGGT-μ](https://github.com/davnords/VGGT-Mu) weights are distributed separately. They are subject to the [DINOv3 license](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md).
