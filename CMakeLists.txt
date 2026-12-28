@@ -559,6 +559,8 @@ if(INSTANTGS_BUILD_STUDIO)
                 "${_camera_dir}/DescriptorMatcher.swift" "${_camera_dir}/DescriptorMatcher.metal"
                 "${_camera_dir}/CameraSolver.swift" "${_camera_dir}/FeatureBlur.metal"
                 "${_camera_dir}/CameraWork.swift" "${_camera_dir}/PairMatching.swift"
+                "${_camera_dir}/FeatureExtraction.swift"
+                "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-features.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-work.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-camera.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-solver.patch"

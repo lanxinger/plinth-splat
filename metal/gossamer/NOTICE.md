@@ -10,4 +10,6 @@ Plinth also modifies CameraRefiner.swift and BundleAdjuster.swift to use CameraS
 
 Plinth changes CameraRefiner.swift and FeatureMatcher.swift to allow matching the remaining image pairs concurrently with the initial solve. PairMatching.swift restores the original pair order before placement. CameraWork.swift limits this concurrency and the per-step point cache in BundleAdjuster.swift according to available memory. PairGeometry.swift uses the SIMD normal equations in CameraSolver.swift for the lower triangle of the six-parameter fit.
 
+Plinth changes PhotoSet.swift, CameraFinder.swift and CameraRefiner.swift to support concurrent SIFT extraction and VGGT-μ inference. FeatureExtraction.swift reads a snapshot of cached photos when memory permits. BundleAdjuster.swift uses CameraSolver.swift to process groups of four adjacent camera and lens columns together.
+
 The optional [VGGT-μ](https://github.com/davnords/VGGT-Mu) weights are distributed separately. They are subject to the [DINOv3 license](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md).

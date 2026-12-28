@@ -1,0 +1,138 @@
+--- a/Photos/PhotoSet.swift
++++ b/Photos/PhotoSet.swift
+@@ -60,4 +60,15 @@
+     }
+
++    // A worker can share immutable DecodedPhoto buffers, never the mutable
++    // processor, queue or cache. Only accept complete, ordinary still sets.
++    func cachedSnapshot() -> (@Sendable (GPU) throws -> PhotoSet)? {
++        guard kept.count == infos.count, infos.allSatisfy({ $0.cut == nil && $0.time == nil }) else { return nil }
++        return { [infos, kept] gpu in
++            let local = PhotoSet(infos, processor: try ImageProcessor(gpu: gpu), room: 0)
++            local.kept = kept
++            return local
++        }
++    }
++
+     func forget() { (kept, used) = ([:], 0) }
+
+--- a/Photos/CameraFinder.swift
++++ b/Photos/CameraFinder.swift
+@@ -133,9 +133,40 @@
+         let core = min(settings.core ?? VGGTMu.typicalCount, able.count), chosen = (0..<core).map { able[$0 * able.count / core] }
+         try Interruption.check()
+-        let (predictions, embeddings) = try running!.predict(images, chosen: chosen) { try guessing(0.1 + 0.9 * $0) }
++        var worker = PlinthFeatureExtraction.start(photos, longestSide: settings.matchingSize,
++                                                   limit: settings.matches.details, frames: chosen.count)
++        defer { worker?.cancelAndWait() }
++        func predict() throws -> ([CameraNetwork.Prediction], [[Float]]) {
++            try running!.predict(images, chosen: chosen) { try guessing(0.1 + 0.9 * $0) }
++        }
++        let (predictions, embeddings): ([CameraNetwork.Prediction], [[Float]])
++        do {
++            (predictions, embeddings) = try predict()
++        } catch GossamerError.gpu(let reason) where worker != nil {
++            // If contention affected the network, release both sets of scratch
++            // and try the original sequential path once with a fresh network.
++            worker?.cancelAndWait()
++            worker = nil
++            try Interruption.check()
++            try? running?.wait()
++            running = nil
++            print("GOSSAMER_FEATURES retry network reason=\(reason)")
++            lap("failed overlap")
++            running = try load()
++            (predictions, embeddings) = try predict()
++        }
+         timings += running!.timings
+         running = nil
+         images = []
+         clock = Date()
++
++        let prepared = try worker?.finish(check: Interruption.check) { error in
++            // Discard any partial output and let the refiner extract all photos.
++            print("GOSSAMER_FEATURES retry sequential reason=\(error)")
++            return nil
++        }
++        if worker != nil {
++            worker = nil
++            lap("feature wait")
++        }
+
+         // From the network's image to the whole photo, then to the size where details are matched.
+@@ -170,5 +201,5 @@
+         show(guesses, [])
+         let pairs = CameraRefiner.similar(embeddings, core: chosen, neighbors: settings.neighbors, apart: rigOf)
+-        let found = try refiner.refine(shots, pairs: pairs, bends: true, count: settings.matches, retries: settings.retries, progress: placing, watch: { cameras, points in
++        let found = try refiner.refine(shots, prepared: prepared, pairs: pairs, bends: true, count: settings.matches, retries: settings.retries, progress: placing, watch: { cameras, points in
+             show(all.compactMap { i in cameras[i].map { (i, $0) } }, points)
+         }) { try photos.resized(all, longestSide: self.settings.matchingSize, $0) }
+--- a/Refine/CameraRefiner.swift
++++ b/Refine/CameraRefiner.swift
+@@ -82,5 +82,5 @@
+     /// With `bends`, also finds how the lenses distort. Photos that end up apart from the rest are placed again up to `retries`
+     /// times. `watch` sees the cameras and points as they improve.
+-    func refine(_ shots: [Shot], pairs: [(Int, Int)], bends: Bool, count: MatchCount = .fast, retries: Int = 1, progress report: @escaping (Double) throws -> Void = { _ in }, watch: (([Camera?], [ColmapScene.Point]) -> Void)? = nil,
++    func refine(_ shots: [Shot], prepared: [Features]? = nil, pairs: [(Int, Int)], bends: Bool, count: MatchCount = .fast, retries: Int = 1, progress report: @escaping (Double) throws -> Void = { _ in }, watch: (([Camera?], [ColmapScene.Point]) -> Void)? = nil,
+                 load: (([(photo: Int, image: PixelImage)]) throws -> Void) throws -> Void) throws -> Result {
+         let urls = shots.map(\.url), start = shots.map(\.start), lensOf = shots.map(\.lens), lensCount = lensOf.max()! + 1
+@@ -159,8 +159,12 @@
+
+         var features: [Features] = []
+-        let finder = try FeatureFinder(gpu: gpu)
+-        try load { batch in
+-            try progress(0.2 * Double(features.count) / Double(shots.count))
+-            features += try finder.find(batch.map(\.image), limit: count.details)
++        if let prepared {
++            features = prepared
++        } else {
++            let finder = try FeatureFinder(gpu: gpu)
++            try load { batch in
++                try progress(0.2 * Double(features.count) / Double(shots.count))
++                features += try finder.find(batch.map(\.image), limit: count.details)
++            }
+         }
+         precondition(features.count == shots.count)
+--- a/Refine/BundleAdjuster.swift
++++ b/Refine/BundleAdjuster.swift
+@@ -242,4 +242,8 @@
+             partial.s.withUnsafeMutableBufferPointer { s in
+                 partial.b.withUnsafeMutableBufferPointer { b in
++                    @inline(__always)
++                    func addLens(_ values: LensValues, _ row: Int, _ lens: Int) {
++                        PlinthCameraSolver.addLens(values, row: row, lens: lens, matrix: s, stride: n)
++                    }
+                     func add(_ m: simd_double3x3, _ i: Int, _ j: Int, _ height: Int = 3, _ width: Int = 3) {
+                         for r in 0..<height { for c in 0..<width { s[(i + r) * n + j + c] += m[c][r] } }
+@@ -276,13 +280,13 @@
+                                 add(outer(r.center, r.center), at + 6, at + 6, 2, 2)
+                                 add(-(r.center.0 * r.error.x + r.center.1 * r.error.y), at + 6, 2)
+-                                for m in 0..<4 { for k in 0..<2 { s[(at + 6 + k) * n + lens + m] += r.center.0[k] * r.lens.0[m] + r.center.1[k] * r.lens.1[m] } }
++                                for k in 0..<2 { addLens(r.center.0[k] * r.lens.0 + r.center.1[k] * r.lens.1, at + 6 + k, lens) }
++                            }
++                            for k in 0..<3 {
++                                addLens(r.turn.0[k] * r.lens.0 + r.turn.1[k] * r.lens.1, at + k, lens)
++                                addLens(r.shift.0[k] * r.lens.0 + r.shift.1[k] * r.lens.1, at + 3 + k, lens)
+                             }
+                             for m in 0..<4 {
+                                 let (lx, ly) = (r.lens.0[m], r.lens.1[m])
+-                                for k in 0..<3 {
+-                                    s[(at + k) * n + lens + m] += r.turn.0[k] * lx + r.turn.1[k] * ly
+-                                    s[(at + 3 + k) * n + lens + m] += r.shift.0[k] * lx + r.shift.1[k] * ly
+-                                }
+-                                for k in 0..<4 { s[(lens + m) * n + lens + k] += lx * r.lens.0[k] + ly * r.lens.1[k] }
++                                addLens(lx * r.lens.0 + ly * r.lens.1, lens + m, lens)
+                                 b[lens + m] -= lx * r.error.x + ly * r.error.y
+                                 seen[own].rows[m] += lx * r.point.0 + ly * r.point.1
+@@ -299,9 +303,6 @@
+                                                              shifts: shifts, matrix: s, stride: n)
+                             for lens in reduced {
+-                                for m in 0..<4 {
+-                                    let top = a.0 * lens.rows[m], bottom = a.1 * lens.rows[m]
+-                                    for k in 0..<3 { s[(at + k) * n + lens.at + m] -= top[k]; s[(at + 3 + k) * n + lens.at + m] -= bottom[k] }
+-                                    if shifts { let center = a.2 * lens.rows[m]; for k in 0..<2 { s[(at + 6 + k) * n + lens.at + m] -= center[k] } }
+-                                }
++                                PlinthCameraSolver.subtractLens(a, at: at, reduced: lens.rows, lens: lens.at,
++                                                                shifts: shifts, matrix: s, stride: n)
+                             }
+                             add(a.0 * solved, at)

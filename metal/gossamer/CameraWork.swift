@@ -27,6 +27,26 @@ struct PlinthCameraMemory {
 
     private var budget: UInt64 { min(physical / 8, available / 2) }
 
+    func canOverlapFeatures(photos: Int, pixels: Int, limit: Int, frames: Int, allocated: UInt64 = 0) -> Bool {
+        guard processors >= 4, (3...256).contains(photos), (1...min(100, photos)).contains(frames),
+              (1...1600 * 1600).contains(pixels), (1...16384).contains(limit) else { return false }
+        // Decoded images are already resident. Budget four doubled SIFT pyramids
+        // (six float planes, geometric series of octaves), two temporary planes
+        // and 16 resized RGBA photos. Scratch grows by up to 50% on replacement.
+        let planes = pixels * 4 * (4 * 6 * 4 / 3 + 2) * 4
+        let images = pixels * 16 * 4
+        let features = photos * limit * 160
+        let worker = UInt64(planes + planes / 2 + images + features + (128 << 20))
+        // Reserve additional space for VGGT-μ weights, encoder and attention
+        // batches at the pinned 256-pixel input size, alongside the worker.
+        let network = UInt64(768 + frames * 16) << 20
+        // Available memory already excludes resident buffers. Credit only growth
+        // since admission, capped at one set of planes. Keep the network reserve
+        // even if the device reports more allocations than are actually resident.
+        let remaining = worker - min(allocated, UInt64(planes))
+        return worker <= physical / 8 && remaining <= available / 2 && remaining + network <= available
+    }
+
     func canOverlap(photos: Int, lenses: Int, maxFeatures: Int, remaining: Int) -> Bool {
         // Bound the products by the helper's input limits. Include the descriptor bank,
         // active tile workspace, 32-pair output, worst-case remaining matches and the
@@ -70,13 +90,13 @@ struct PlinthPairPlan: Sendable {
 }
 
 /// One optional background batch stream. Only the worker touches its Metal
-/// queue and scratch. A synchronous caller joins before placement or unwinding.
+/// queue and scratch. The caller joins before consuming results or unwinding.
 final class PlinthMatchJob<Value: Sendable>: Sendable {
     private let done = DispatchGroup()
     private let stopped = Mutex(false)
     private let result = Mutex<Result<Value, Error>?>(nil)
 
-    init(_ work: @escaping @Sendable (_ check: @Sendable () throws -> Void) throws -> Value) {
+    init(_ work: @escaping @Sendable (_ check: @escaping @Sendable () throws -> Void) throws -> Value) {
         done.enter()
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             defer { done.leave() }

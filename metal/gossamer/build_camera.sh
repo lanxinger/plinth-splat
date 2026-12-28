@@ -30,11 +30,12 @@ patch -s -d "$core" -p1 < "$here/../patches/gossamer-camera.patch"
 patch -s -d "$core" -p1 < "$here/../patches/gossamer-solver.patch"
 patch -s -d "$core" -p1 < "$here/../patches/gossamer-blur.patch"
 patch -s -d "$core" -p1 < "$here/../patches/gossamer-work.patch"
+patch -s -d "$core" -p1 < "$here/../patches/gossamer-features.patch"
 xcrun -sdk macosx swiftc -swift-version 6 -parse-as-library -O -whole-module-optimization \
     -target arm64-apple-macosx15.0 -module-name GossamerCore \
     "$core"/*.swift "$core"/*/*.swift "$here/CameraReport.swift" "$here/PlinthCamera.swift" \
     "$here/DescriptorMatcher.swift" "$here/CameraSolver.swift" "$here/CameraWork.swift" \
-    "$here/PairMatching.swift" -o "$scratch/instantgs-gossamer"
+    "$here/PairMatching.swift" "$here/FeatureExtraction.swift" -o "$scratch/instantgs-gossamer"
 mkdir -p "$build/Gossamer"
 cp -R "$core/Shaders" "$build/Gossamer/"
 cp "$here/DescriptorMatcher.metal" "$here/FeatureBlur.metal" "$build/Gossamer/Shaders/"
