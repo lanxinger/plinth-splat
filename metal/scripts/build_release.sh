@@ -66,17 +66,9 @@ cmake --build "${BUILD_DIR}" --target \
     instantgs_metallib \
     -j
 
-# 2. Bundle & Developer-ID sign .app bundles
-WEBP_LIB=""
-SHARPYUV_LIB=""
-for cand in /opt/homebrew/opt/webp/lib/libwebp.a /usr/local/opt/webp/lib/libwebp.a; do
-    if [[ -f "${cand}" ]]; then WEBP_LIB="${cand}"; break; fi
-done
-for cand in /opt/homebrew/opt/webp/lib/libsharpyuv.a /usr/local/opt/webp/lib/libsharpyuv.a; do
-    if [[ -f "${cand}" ]]; then SHARPYUV_LIB="${cand}"; break; fi
-done
-
-bash "${ROOT_DIR}/metal/studio/build_studio_app.sh" "${BUILD_DIR}" "${ROOT_DIR}" "${WEBP_LIB}" "${SHARPYUV_LIB}"
+# 2. Build Studio through CMake so all enabled camera helpers, shaders
+# and notices are staged and signed together with the application.
+cmake --build "${BUILD_DIR}" --target instantgs-studio -j
 bash "${ROOT_DIR}/metal/macos/build_app_bundle.sh" "${BUILD_DIR}" "${ROOT_DIR}"
 
 # 3. Verify public-release font hygiene
@@ -105,6 +97,7 @@ check_no_homebrew_dylibs() {
 for b in \
     "${BUILD_DIR}/PlinthSplat.app/Contents/MacOS/PlinthSplat" \
     "${BUILD_DIR}/PlinthSplat.app/Contents/MacOS/instantgs-sfm-metal" \
+    "${BUILD_DIR}/PlinthSplat.app/Contents/MacOS/instantgs-gossamer" \
     "${BUILD_DIR}/InstantGS.app/Contents/MacOS/instantgs-viewer" \
     "${BUILD_DIR}/instantgs-train" \
     "${BUILD_DIR}/instantgs-viewer" \

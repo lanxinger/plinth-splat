@@ -3811,6 +3811,70 @@ void ViewImageCache::get_full_res(
     out_valid_pixels = h.valid_pixels;
 }
 
+bool inspect_reconstruction(const std::string& root_dir, ExistingReconstruction& result) {
+    try {
+        const fs::path root(root_dir);
+        ExistingReconstruction found;
+        if (!has_sparse_colmap(root, found.sparse_dir, found.binary)) return false;
+        const auto& d = found.sparse_dir;
+        const auto cameras = found.binary ? read_cameras_bin(d + "/cameras.bin") : read_cameras_txt(d + "/cameras.txt");
+        const auto images = found.binary ? read_images_bin(d + "/images.bin") : read_images_txt(d + "/images.txt");
+        if (images.size() < 2 || cameras.empty()) return false;
+
+        const fs::path photos = root / "images";
+        std::set<std::string> remaining, stems;
+        std::set<int> ids;
+        static const std::set<std::string> extensions = {
+            ".jpg", ".jpeg", ".png", ".heic", ".heif", ".tif", ".tiff", ".webp", ".exr"
+        };
+        for (fs::recursive_directory_iterator it(photos), end; it != end; ++it) {
+            const auto name = to_lower(it->path().filename().string());
+            if (name.front() == '.') { it.disable_recursion_pending(); continue; }
+            if (it->is_regular_file() && extensions.count(to_lower(it->path().extension().string())) &&
+                !name.ends_with("_depth.tif") && !name.ends_with("_depth.tiff")) {
+                remaining.insert(it->path().lexically_relative(photos).string());
+            }
+        }
+        if (remaining.size() != images.size()) return false;
+        for (const auto& im : images) {
+            // Only open names enumerated under images/. This also rejects
+            // duplicates, absolute paths and ../ references in a sidecar.
+            if (!remaining.erase(im.name) || !ids.insert(im.image_id).second ||
+                !stems.insert(fs::path(im.name).stem().string()).second) return false;
+            const auto& cam = cameras.at(im.camera_id);
+            const bool two_focal = cam.model_id == 1 || cam.model_id == 4 || cam.model_id == 5 || cam.model_id == 6;
+            const double norm = im.qw*im.qw + im.qx*im.qx + im.qy*im.qy + im.qz*im.qz;
+            if (!std::isfinite(norm) || std::abs(norm - 1) > 0.01 ||
+                !std::isfinite(im.tx) || !std::isfinite(im.ty) || !std::isfinite(im.tz) ||
+                !cam.width || !cam.height || cam.params[0] <= 0 || (two_focal && cam.params[1] <= 0) ||
+                !std::all_of(cam.params.begin(), cam.params.end(), [](double v) { return std::isfinite(v); })) return false;
+            @autoreleasepool {
+                const auto file = photos / im.name;
+                NSURL* url = [NSURL fileURLWithFileSystemRepresentation:file.c_str() isDirectory:NO relativeToURL:nil];
+                CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+                if (!src) return false;
+                NSDictionary* props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr));
+                CFRelease(src);
+                if ([props[(__bridge NSString*)kCGImagePropertyPixelWidth] unsignedIntValue] != cam.width ||
+                    [props[(__bridge NSString*)kCGImagePropertyPixelHeight] unsignedIntValue] != cam.height) return false;
+            }
+            found.fisheye |= is_fisheye_model(cam.model_id);
+        }
+        std::vector<float> xyz, rgb;
+        if (fs::is_regular_file(d + "/points3D.bin")) read_points3d_bin(d + "/points3D.bin", xyz, rgb);
+        else if (fs::is_regular_file(d + "/points3D.txt")) read_points3d_txt(d + "/points3D.txt", xyz, rgb);
+        else if (fs::is_regular_file(d + "/points3D.ply")) read_points3d_ply(d + "/points3D.ply", xyz, rgb);
+        else return false;
+        if (xyz.empty() || !std::all_of(xyz.begin(), xyz.end(), [](float v) { return std::isfinite(v); })) return false;
+        found.views = images.size();
+        result = std::move(found);
+        return true;
+    } catch (const std::exception&) {
+        // Reject incomplete camera output so Studio can retry with COLMAP.
+        return false;
+    }
+}
+
 bool resolve_colmap_sparse_dir(const std::string& root_dir, std::string& out_sparse_dir, bool& out_is_binary) {
     return has_sparse_colmap(fs::path(root_dir), out_sparse_dir, out_is_binary);
 }

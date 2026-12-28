@@ -9,7 +9,63 @@ struct PreparationTests {
         testPhotoDiagnostics()
         try testThumbnailCache()
         try testVideoMotion()
+        try testGossamer()
         print("Image preparation tests passed")
+    }
+
+    static func testGossamer() throws {
+        var p = PreprocessOptions()
+        func uses(_ n: Int, ordered: Bool = false, wide: Bool = false) -> Bool {
+            p.shouldTryGossamer(imageCount: n, ordered: ordered, isWideRig: wide)
+        }
+        precondition(!uses(32) && uses(33) && uses(256) && !uses(257))
+        p.sfmRefinePrincipalPoint = false
+        precondition(!uses(84))
+        p.sfmRefinePrincipalPoint = true
+        p.sfmMatcher = .visionPairs
+        precondition(!uses(84))
+        p.sfmMatcher = .auto
+        p.poseBackend = .colmapSparse
+        precondition(!uses(84))
+        p.poseBackend = .gossamer
+        precondition(!uses(2) && uses(3) && uses(16) && uses(256) && !uses(257))
+        precondition(!uses(84, ordered: true) && !uses(84, wide: true))
+        p.turntableMode = true
+        precondition(!uses(84))
+
+        func accepts(_ n: Int = 95, minimum: Int = 50, points: Int = 5000,
+                     error: Double = 0.4, low: Int = 80, median: Int = 150) -> Bool {
+            let r = GossamerCameraReport(input: 100, registered: n, points: points,
+                                         medianError: error, minSupport: low, medianSupport: median,
+                                         missing: (n..<100).map { "photo_\($0).jpg" })
+            return r.rejection(imageCount: 100, minimum: minimum) == nil
+        }
+        precondition(accepts() && accepts(100, minimum: 100))
+        precondition(!accepts(94) && !accepts(99, minimum: 100))
+        precondition(!accepts(points: 99) && !accepts(low: 29) && !accepts(median: 99))
+        precondition(!accepts(error: .nan) && !accepts(error: 1.51) && !accepts(error: -1))
+        let kind = CoreMLModelKind.gossamer
+        precondition(kind.requiresLicenseAcceptance && kind.expectedSHA256.count == 64)
+        precondition(kind.installFileName != CoreMLModelKind.vggtmu.installFileName)
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let images = dir.appendingPathComponent("images")
+        try fm.createDirectory(at: images, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let source = images.appendingPathComponent("input.jpg")
+        try Data([0, 1, 2]).write(to: source)
+        precondition(!NativeCoreMLRunner.isValidModel(kind, at: source))
+        do {
+            _ = try NativeCapturePipeline.runGossamer(workDir: dir, imageCount: 3, minimum: 2,
+                executable: URL(fileURLWithPath: "/usr/bin/false"), model: source,
+                cancelToken: NativePipelineCancelToken(), onStatus: { _ in }, onLog: { _ in }, onProgress: nil)
+            preconditionFailure("Accepted invalid model")
+        } catch {
+            precondition(error.localizedDescription.contains("checksum mismatch"))
+        }
+        let after = try fm.contentsOfDirectory(atPath: dir.path)
+        let unchanged = try Data(contentsOf: source)
+        precondition(after == ["images"] && unchanged == Data([0, 1, 2]))
     }
 
     static func testCameraOutputs() throws {

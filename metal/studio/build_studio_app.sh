@@ -63,6 +63,7 @@ SWIFT_FILES=(
     "${STUDIO_DIR}/Sources/QuickLookHelper.swift"
     "${STUDIO_DIR}/Sources/NativeCoreMLRunner.swift"
     "${STUDIO_DIR}/Sources/VGGTMuRunner.swift"
+    "${SRC_DIR}/metal/gossamer/CameraReport.swift"
     "${STUDIO_DIR}/Sources/NativeCapturePipeline.swift"
     "${STUDIO_DIR}/Sources/StudioViewModel.swift"
     "${STUDIO_DIR}/Sources/MetalViewportView.swift"
@@ -84,6 +85,7 @@ if [[ "${5:-}" == "--test-preparation" ]]; then
         "${STUDIO_DIR}/Sources/StudioModels.swift"
         "${STUDIO_DIR}/Sources/ThumbnailCache.swift"
         "${STUDIO_DIR}/Sources/NativeCoreMLRunner.swift"
+        "${SRC_DIR}/metal/gossamer/CameraReport.swift"
         "${STUDIO_DIR}/Sources/VGGTMuRunner.swift"
         "${STUDIO_DIR}/Sources/NativeCapturePipeline.swift"
         "${SRC_DIR}/metal/tests/test_preparation.swift"
@@ -121,6 +123,10 @@ fi
 if [[ -f "${BUILD_DIR}/instantgs-vision-mask" ]]; then
     cp "${BUILD_DIR}/instantgs-vision-mask" "${MACOS}/instantgs-vision-mask"
     chmod +x "${MACOS}/instantgs-vision-mask"
+fi
+if [[ "${INSTANTGS_BUILD_GOSSAMER:-ON}" == "ON" && -x "${BUILD_DIR}/instantgs-gossamer" ]]; then
+    cp "${BUILD_DIR}/instantgs-gossamer" "${MACOS}/instantgs-gossamer"
+    cp -R "${BUILD_DIR}/Gossamer" "${RESOURCES}/"
 fi
 if [[ -f "${BUILD_DIR}/instantgs-sfm-metal" ]]; then
     cp "${BUILD_DIR}/instantgs-sfm-metal" "${MACOS}/instantgs-sfm-metal"
@@ -218,7 +224,7 @@ else
     if [[ -f "${MACOS}/instantgs_metal.metallib" ]]; then
         codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${MACOS}/instantgs_metal.metallib"
     fi
-    for helper in instantgs-heic-extract instantgs-vision-mask instantgs-sfm-metal PlinthSplat; do
+    for helper in instantgs-heic-extract instantgs-vision-mask instantgs-sfm-metal instantgs-gossamer PlinthSplat; do
         if [[ -f "${MACOS}/${helper}" ]]; then
             codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${MACOS}/${helper}"
         fi

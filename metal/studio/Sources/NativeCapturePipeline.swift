@@ -171,6 +171,8 @@ enum NativeCapturePipeline {
             pipe.fileHandleForReading.readabilityHandler = nil
         }
         try proc.run()
+        // Close the cancellation race between registering and launching the child.
+        if cancelToken.isCancelled && proc.isRunning { proc.terminate() }
         proc.waitUntilExit()
         lineLock.lock()
         let rem = leftover
@@ -1156,6 +1158,73 @@ enum NativeCapturePipeline {
         return cands.first { fm.isReadableFile(atPath: $0.path) }
     }
 
+    // Work in a private directory until coverage, tracks and the exported
+    // COLMAP model have all passed validation. A failed helper must leave every
+    // staged image and all sensor metadata available to the fallback solver.
+    static func runGossamer(workDir: URL, imageCount: Int, minimum: Int,
+                            executable: URL, model: URL,
+                            cancelToken: NativePipelineCancelToken,
+                            onStatus: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
+                            onProgress: ((String, Int, Int) -> Void)?) throws -> GossamerCameraReport {
+        let fm = FileManager.default
+        let images = workDir.appendingPathComponent("images", isDirectory: true)
+        let trial = workDir.appendingPathComponent("_gossamer_\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: trial, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: trial) }
+        onStatus("Checking Gossamer camera weights…")
+        try NativeCoreMLRunner.verifyChecksum(of: model, for: .gossamer, cancelled: { cancelToken.isCancelled })
+        onStatus("Estimating cameras with Gossamer…")
+        let rc = try runSubprocess(executable: executable,
+            arguments: [images.path, model.path, trial.path, String(imageCount), "fast"],
+            cancelToken: cancelToken) { line in
+                if line.hasPrefix("GOSSAMER_PROGRESS "), let n = Int(line.dropFirst("GOSSAMER_PROGRESS ".count)) {
+                    onStatus("Gossamer cameras \(n)%…")
+                    onProgress?("Gossamer", n, 100)
+                } else {
+                    onLog(line)
+                }
+            }
+        guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
+        guard rc == 0 else { throw NativePipelineError.message("Gossamer exited with status \(rc)") }
+        let report = try JSONDecoder().decode(GossamerCameraReport.self,
+                                               from: Data(contentsOf: trial.appendingPathComponent("report.json")))
+        if let reason = report.rejection(imageCount: imageCount, minimum: minimum) {
+            throw NativePipelineError.message(reason)
+        }
+
+        // Give the native reader exactly the set of images the solver claims
+        // to have placed. Use only locally enumerated names for file operations.
+        let missing = Set(report.missing)
+        let check = trial.appendingPathComponent("images", isDirectory: true)
+        try fm.createDirectory(at: check, withIntermediateDirectories: false)
+        let files = NativeCoreMLRunner.discoverImages(in: images).map { $0.url }
+        guard files.count == imageCount, missing.count == report.missing.count,
+              missing.isSubset(of: Set(files.map(\.lastPathComponent))) else {
+            throw NativePipelineError.message("Inconsistent registered filenames")
+        }
+        for file in files where !missing.contains(file.lastPathComponent) {
+            if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
+            let target = check.appendingPathComponent(file.lastPathComponent)
+            // A symlink lives only in this temporary read-back directory.
+            try fm.createSymbolicLink(at: target, withDestinationURL: file)
+        }
+        guard let inspected = IGSStudioEngine.existingReconstruction(atPath: trial.path),
+              inspected["views"] as? Int == report.registered else {
+            throw NativePipelineError.message("Gossamer output failed camera and image validation")
+        }
+        guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
+        try fm.moveItem(at: trial.appendingPathComponent("sparse"), to: workDir.appendingPathComponent("sparse"))
+        let dropped = files.filter { missing.contains($0.lastPathComponent) }
+        // Only discard unplaced files in the newly staged copy. Source photos
+        // remain untouched. Unregistered views must not train or get masks.
+        for file in dropped {
+            try? fm.removeItem(at: file)
+            onLog("[native] Gossamer left \(file.lastPathComponent) unregistered")
+        }
+        onProgress?("Gossamer", 100, 100)
+        return report
+    }
+
     private static func runColmapSparse(
         workDir: URL,
         cameraModel: String,
@@ -1631,7 +1700,7 @@ enum NativeCapturePipeline {
         switch preprocess.poseBackend {
         case .colmapMetal, .glomap, .colmap:
             willUseColmapSparseLimit = false
-        case .colmapSparse, .vggtmuHybrid, .da3, .vggt:
+        case .colmapSparse, .vggtmuHybrid, .gossamer, .da3, .vggt:
             willUseColmapSparseLimit = true
         case .auto:
             willUseColmapSparseLimit = (colmapBin == nil)
@@ -1760,7 +1829,7 @@ enum NativeCapturePipeline {
             candidates = ["vggtmu-hybrid"]
         case .colmapMetal, .glomap, .colmap:
             candidates = ["desktop"]
-        case .auto:
+        case .auto, .gossamer:
             let csOK = (sfmMetal != nil) && colmapSparseModels.contains(camModel) && (2...256).contains(nImgs)
             let preferDesktop = (preprocess.turntableMode && colmapBin != nil) || (!ordered && nImgs > 128 && colmapBin != nil)
             var c: [String] = []
@@ -1770,6 +1839,16 @@ enum NativeCapturePipeline {
             } else {
                 if csOK { c.append("colmap-sparse") }
                 if colmapBin != nil { c.append("desktop") }
+            }
+            if preprocess.shouldTryGossamer(imageCount: nImgs, ordered: ordered, isWideRig: isWideRig) {
+                if findBundledBinary("instantgs-gossamer") != nil,
+                   NativeCoreMLRunner.installedModelURL(for: .gossamer) != nil {
+                    c.insert("gossamer", at: 0)
+                } else {
+                    onLog("[native] Gossamer helper or weights unavailable. Using COLMAP.")
+                }
+            } else if preprocess.poseBackend == .gossamer {
+                onLog("[native] Gossamer needs 3–256 ordinary stills. Using COLMAP for this capture.")
             }
             candidates = c
         case .da3, .vggt:
@@ -1786,7 +1865,20 @@ enum NativeCapturePipeline {
         for cand in candidates {
             if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
             do {
-                if cand == "vggtmu-hybrid" {
+                if cand == "gossamer" {
+                    guard let executable = findBundledBinary("instantgs-gossamer"),
+                          let model = NativeCoreMLRunner.installedModelURL(for: .gossamer) else {
+                        throw NativePipelineError.message("Gossamer is unavailable")
+                    }
+                    onLog("[native] Starting Gossamer for \(nImgs) staged photos")
+                    let report = try runGossamer(workDir: workDir, imageCount: nImgs, minimum: minRequired,
+                                                  executable: executable, model: model, cancelToken: cancelToken,
+                                                  onStatus: onStatus, onLog: onLog, onProgress: onProgress)
+                    regViews = report.registered
+                    usedTag = "Gossamer"
+                    onSparseSnapshot?(workDir.appendingPathComponent("sparse/0"), workDir.appendingPathComponent("images"), false)
+                    break
+                } else if cand == "vggtmu-hybrid" {
                     let sfmDir: URL? = try prePoseMasks.map {
                         try createMaskedSfmImages(imgDir: workDir.appendingPathComponent("images"), maskDir: $0, outDir: maskedImgDir, invert: invertMasks)
                     }
@@ -2022,6 +2114,10 @@ enum NativeCapturePipeline {
                 }
             } catch {
                 if cancelToken.isCancelled { throw error }
+                if cand == "gossamer" && candidates.count > 1 {
+                    onStatus("Retrying camera estimation with COLMAP…")
+                    onLog("[native] Gossamer rejected. Falling back to COLMAP with all \(nImgs) photos.")
+                }
                 lastErr = error
                 onLog("[native] SfM candidate '\(cand)' failed: \(error.localizedDescription)")
             }

@@ -192,6 +192,14 @@ private:
 // Shared COLMAP sparse layout resolver (prefers sparse/0, falls back to sparse/).
 bool resolve_colmap_sparse_dir(const std::string& root_dir, std::string& out_sparse_dir, bool& out_is_binary);
 
+struct ExistingReconstruction {
+    std::string sparse_dir;
+    size_t views = 0;
+    bool binary = false;
+    bool fisheye = false;
+};
+bool inspect_reconstruction(const std::string& root_dir, ExistingReconstruction& result);
+
 // Unified loader: auto-detects COLMAP (binary/text) or Nerfstudio/Instant-NGP transforms.json,
 // with optional lens undistortion, binary/alpha mask loading, progressive mips, and low-VRAM mode.
 ColmapScene load_scene(

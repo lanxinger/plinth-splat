@@ -446,7 +446,13 @@ struct ConfigureInspectorView: View {
             .font(.caption)
 
             if vm.preprocess.poseBackend == .auto {
-                gossamerNote("Tries Metal SfM first (with Vision pairs on unordered sets > 32); automatically falls back to DA3-Pose / VGGT-1B if SfM fails or registers < \(Int(vm.preprocess.minRegFrac * 100))% (≤ 64 views).")
+                gossamerNote("Auto tries Gossamer for 33–256 ordinary photos with default matching settings and installed weights. Otherwise it uses COLMAP. Video, turntables and wide-lens rigs keep their dedicated workflows.")
+            }
+
+            if vm.preprocess.poseBackend == .gossamer ||
+                (vm.preprocess.poseBackend == .auto && vm.probe?.isUnposedImages == true) {
+                modelDownloadControl(for: .gossamer)
+                gossamerNote("COLMAP retries automatically if Gossamer fails, places fewer than 95% of the photos or has weak geometry.")
             }
 
             if vm.preprocess.poseBackend == .vggtmuHybrid {
@@ -966,6 +972,8 @@ struct ConfigureInspectorView: View {
                 .disabled(vm.isPreprocessing)
                 if kind == .biRefNet {
                     gossamerNote("Optional — uses Apple Vision until downloaded.")
+                } else if kind == .gossamer {
+                    gossamerNote("Optional camera weights for the Metal solver. Photos stay on this Mac.")
                 } else if kind == .da3Depth {
                     gossamerNote("Optional — adds zero-LiDAR depth supervision on-device.")
                 } else {

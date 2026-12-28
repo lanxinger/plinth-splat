@@ -172,6 +172,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithMetallibPath:(nullable NSString *)metallibPath
                                         error:(NSError * _Nullable * _Nullable)error;
 
++ (nullable NSDictionary<NSString *, id> *)existingReconstructionAtPath:(NSString *)path;
 + (IGSProbeResult *)probeInputAtPath:(NSString *)path;
 + (NSDictionary<NSString *, NSNumber *> *)detectLocalTools;
 + (nullable NSDictionary<NSString *, id> *)alignColmapAtPath:(NSString *)workDir

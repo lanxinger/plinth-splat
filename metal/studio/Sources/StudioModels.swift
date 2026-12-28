@@ -225,6 +225,7 @@ enum BiRefNetPreset: String, CaseIterable, Identifiable {
 enum PoseBackend: String, CaseIterable, Identifiable {
     case auto = "auto"
     case colmapSparse = "colmap-sparse"
+    case gossamer = "gossamer"
     case vggtmuHybrid = "vggtmu-hybrid"
     case colmapMetal = "colmap-metal"
     case glomap = "glomap"
@@ -235,7 +236,8 @@ enum PoseBackend: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .auto: return "Auto (Metal SfM → colmap-metal → Neural)"
+        case .auto: return "Auto (Gossamer / COLMAP)"
+        case .gossamer: return "Gossamer (COLMAP fallback)"
         case .colmapSparse: return "Built-in Metal SfM (ColmapSparse)"
         case .vggtmuHybrid: return "VGGT-μ Rough → Exact (SIFT + BA)"
         case .colmapMetal: return "COLMAP-Metal (Global SfM)"
@@ -323,6 +325,16 @@ struct PreprocessOptions {
     var turntableMode: Bool = false
     var minRegFrac: Double = 0.5
     var refineQuickScanPoses: Bool = false
+
+    // CameraFinder expects one conventional still per image. Keep the existing
+    // rig, video and turntable pipelines, and respect explicit SfM overrides.
+    func shouldTryGossamer(imageCount: Int, ordered: Bool, isWideRig: Bool) -> Bool {
+        guard !ordered, !isWideRig, !turntableMode, (3...256).contains(imageCount) else { return false }
+        if poseBackend == .gossamer { return true }
+        return poseBackend == .auto && imageCount > 32 && sfmMatcher == .auto &&
+            sfmCameraModel == .opencv && sfmSharedIntrinsics && sfmMultiLensGrouping &&
+            sfmRefinePrincipalPoint && sfmPoseRetry
+    }
 }
 
 struct TrainingParams {

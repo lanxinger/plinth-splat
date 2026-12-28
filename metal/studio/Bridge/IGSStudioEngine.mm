@@ -1730,6 +1730,22 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     return YES;
 }
 
++ (NSDictionary<NSString *, id> *)existingReconstructionAtPath:(NSString *)path {
+    if (!path.length) return nil;
+    try {
+        fs::path root(path.fileSystemRepresentation);
+        igs_metal::ExistingReconstruction model;
+        if (igs_metal::inspect_reconstruction(root.string(), model)) {
+            return @{@"dataset":[NSString stringWithUTF8String:root.c_str()], @"kind":@"COLMAP",
+                     @"sparse":[NSString stringWithUTF8String:model.sparse_dir.c_str()],
+                     @"views":@(model.views), @"fisheye":@(model.fisheye)};
+        }
+    } catch (const std::exception&) {
+        return nil;
+    }
+    return nil;
+}
+
 + (IGSProbeResult *)probeInputAtPath:(NSString *)path {
     IGSProbeResult* res = [[IGSProbeResult alloc] init];
     if (!path || path.length == 0) return res;

@@ -17,7 +17,7 @@ struct ModelsManagerView: View {
                     Text("Models & Add-ons")
                         .font(PlinthDesign.titleFont(18))
                         .foregroundStyle(PlinthDesign.text)
-                    Text("Optional on-device CoreML models and external tools.")
+                    Text("Optional on-device models and external tools.")
                         .font(PlinthDesign.bodyFont(11))
                         .foregroundStyle(PlinthDesign.secondaryText)
                 }
@@ -67,9 +67,9 @@ struct ModelsManagerView: View {
                         )
                     }
 
-                    // On-Device CoreML Models
+                    // On-device models
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("ON-DEVICE COREML MODELS")
+                        Text("ON-DEVICE MODELS")
                             .font(PlinthDesign.bodyMediumFont(10.5))
                             .tracking(0.8)
                             .foregroundStyle(PlinthDesign.secondaryText)
@@ -354,7 +354,7 @@ struct ModelLicenseSheet: View {
                         Text("Please review and accept before downloading (\(kind.archiveSizeMB) MB).")
                             .font(PlinthDesign.bodyFont(11))
                             .foregroundStyle(PlinthDesign.secondaryText)
-                        if kind == .vggtmu {
+                        if kind.requiresLicenseAcceptance {
                             PlinthBadge(text: "Built with DINOv3", color: PlinthDesign.accentText)
                         }
                     }
@@ -366,8 +366,8 @@ struct ModelLicenseSheet: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    if kind == .vggtmu {
-                        Text("This CoreML bundle packages converted weights from:")
+                    if kind.requiresLicenseAcceptance {
+                        Text("This model uses weights from the following projects.")
                             .font(PlinthDesign.bodyMediumFont(11.5))
                             .foregroundStyle(PlinthDesign.text)
 
