@@ -1,0 +1,170 @@
+--- a/Refine/FeatureMatcher.swift
++++ b/Refine/FeatureMatcher.swift
+@@ -17,4 +17,5 @@
+     private let gpu: GPU
+     private let tiled: PlinthDescriptorMatcher?
++    var supportsOverlap: Bool { tiled?.usesTranspose == true }
+     private let bestInRow, sizeList, bestInColumn: MTLComputePipelineState
+     /// Compact bytes for GPU preparation or exact half values for the tiled and MPS fallbacks.
+--- a/Refine/CameraRefiner.swift
++++ b/Refine/CameraRefiner.swift
+@@ -176,6 +176,10 @@
+         gpu.forget()
+         lap("features")
+-        let raw = try FeatureMatcher(gpu: gpu, features: features).match(pairs) { try progress(0.2 + 0.4 * $0) }
+-        gpu.forget()
++        var matching = try PlinthPairMatching(gpu: gpu, features: features, pairs: pairs,
++                                               placed: start.map { $0 != nil }, lenses: lensCount,
++                                               ordinary: shots.allSatisfy { $0.rig == nil && $0.fisheye == nil }) {
++            try progress(0.2 + 0.4 * $0)
++        }
++        defer { matching.cancelAndWait() }
+         lap("matching")
+
+@@ -207,4 +211,5 @@
+         /// Checks the pairs that have cameras by now, and joins their matches.
+         func connect() throws -> [Track] {
++            let raw = matching.matches
+             let now = cameras, features = ideal, open = pairs.indices.filter { matches[$0] == nil && now[pairs[$0].0] != nil && now[pairs[$0].1] != nil }
+             let checked = try concurrentMap(open.count) { k -> [FeatureMatcher.Match] in
+@@ -282,4 +287,5 @@
+         for i in cameras.indices where cameras[i] != nil { cameras[i]!.focal = templates[i].focal }
+         if bends {
++            let raw = matching.matches
+             // A wrong guess here loses the matches near the edges, which show the distortion best. So try a few on some pairs.
+             for l in 0..<lensCount where !isExact[l] {
+@@ -340,4 +346,7 @@
+         }
+         lap("first solve")
++        try matching.finish(gpu: gpu, features: features, pairs: pairs)
++        let raw = matching.matches
++        lap("matching") // Only count the wait after solving, not concurrent GPU time twice.
+
+         /// Where the points of `tracks` put each group of photos, as the camera of its first one, and how many of its details agree. Nil if unknown,
+--- a/Refine/PairGeometry.swift
++++ b/Refine/PairGeometry.swift
+@@ -42,15 +42,16 @@
+                     return (essential(r, t), exp(-z))
+                 }
+-                var ata = [Double](repeating: 0, count: 36), atb = [Double](repeating: 0, count: 6), j = [Double](repeating: 0, count: 6)
++                var equations = PlinthCameraSolver.PairEquations()
+                 for i in p.indices {
+                     let r = error(now, scale, i)
+                     guard abs(r) < 2 * distance else { continue }
+                     let weight = 1 / (1 + r * r / (distance * distance / 4))
+-                    for k in 0..<6 { j[k] = (error(nudged[k].0, nudged[k].1, i) - r) / h }
+-                    for k in 0..<6 {
+-                        atb[k] -= weight * j[k] * r
+-                        for l in 0..<6 { ata[k * 6 + l] += weight * j[k] * j[l] }
++                    @inline(__always) func derivative(_ k: Int) -> Double {
++                        (error(nudged[k].0, nudged[k].1, i) - r) / h
+                     }
++                    equations.add(SIMD2(derivative(0), derivative(1)), SIMD2(derivative(2), derivative(3)),
++                                  SIMD2(derivative(4), derivative(5)), weight: weight, residual: r)
+                 }
++                var ata = equations.matrix, atb = equations.rhs
+                 // The start is off by a few degrees at most, and the focal length by a few percent.
+                 let doubt = [0.05, 0.05, 0.05, 0.3, 0.3, 0.03]
+--- a/Refine/BundleAdjuster.swift
++++ b/Refine/BundleAdjuster.swift
+@@ -103,7 +103,23 @@
+     mutating func solve(scale: Double, iterations: Int = 30, until: Double = 1e-6, progress: (Double) throws -> Void) rethrows {
+         let n = state.poses.count * size + state.lenses.count * 4, partials = (0..<Self.chunks).map { _ in Partial(n) }
++        let count = state.points.count
++        if count >= Self.chunks && PlinthCameraMemory.current.canCache(points: count) {
++            for (i, partial) in partials.enumerated() {
++                let length = count * (i + 1) / Self.chunks - count * i / Self.chunks
++                guard let cache = PlinthPointCache(count: length) else {
++                    for p in partials { p.cache = nil }
++                    break
++                }
++                partial.cache = cache
++            }
++        }
++        print("GOSSAMER_POINTS", partials[0].cache == nil ? "recompute" : "cached", count)
+         var damping = 1e-4, cost = self.cost(state, scale)
+         for i in 0..<iterations {
+             try progress(Double(i) / Double(iterations))
++            if partials[0].cache != nil && !PlinthCameraMemory.current.canCache(points: count) {
++                for p in partials { p.cache = nil }
++                print("GOSSAMER_POINTS recompute pressure")
++            }
+             var accepted = false, change = 0.0
+             for _ in 0..<8 {
+@@ -173,4 +189,6 @@
+     private final class Partial: @unchecked Sendable {
+         var s, b: [Double]
++        // Each split worker owns exactly one partial. Both passes use the same point range.
++        var cache: PlinthPointCache?
+         init(_ n: Int) { (s, b) = ([Double](repeating: 0, count: n * n), [Double](repeating: 0, count: n)) }
+
+@@ -221,4 +239,5 @@
+             let partial = partials[chunk]
+             partial.clear()
++            let cache = partial.cache?.blocks
+             partial.s.withUnsafeMutableBufferPointer { s in
+                 partial.b.withUnsafeMutableBufferPointer { b in
+@@ -236,5 +255,11 @@
+                             if let r = row(o, state.points[i]) { rows.append(r); places.append(rigOf[Int(photos[o])] * size); glass.append(lensOf[Int(photos[o])]) }
+                         }
+-                        guard rows.count >= 2, let (inverse, g) = pointBlock(rows) else { continue }
++                        // Overwrite every slot even on damping retries and skipped points.
++                        let offset = i - range.lowerBound
++                        guard rows.count >= 2, let (inverse, g) = pointBlock(rows) else {
++                            cache?[offset] = .invalid
++                            continue
++                        }
++                        cache?[offset] = .init(inverse: inverse, gradient: g)
+                         for ((r, at), l) in zip(zip(rows, places), glass) {
+                             let lens = first + l * 4
+@@ -340,22 +365,38 @@
+             if shifts { next.poses[i].center += SIMD2(b[j + 6], b[j + 7]) }
+         }
+-        next.points = parallel { range in
++        let updates = rigOf.indices.map { photo in
++            let at = rigOf[photo] * size, lens = first + lensOf[photo] * 4
++            let change = LensValues(solution[lens], solution[lens + 1], solution[lens + 2], solution[lens + 3])
++            let w = SIMD3(solution[at], solution[at + 1], solution[at + 2]), v = SIMD3(solution[at + 3], solution[at + 4], solution[at + 5])
++            let c = shifts ? SIMD3(solution[at + 6], solution[at + 7], 0) : .zero
++            return (change, w, v, c)
++        }
++        next.points = split(state.points.count) { chunk, range in
++            let cache = partials[chunk].cache?.blocks
+             var rows: [Row] = [], places: [Int] = []
+             return range.map { i -> SIMD3<Double> in
+-                let x = state.points[i]
+-                rows.removeAll(keepingCapacity: true); places.removeAll(keepingCapacity: true)
+-                for o in starts[i]..<starts[i + 1] { if let r = row(o, x) { rows.append(r); places.append(Int(photos[o])) } }
+-                guard rows.count >= 2, let (inverse, g) = pointBlock(rows) else { return x }
+-                var right = -g
+-                for (r, photo) in zip(rows, places) {
+-                    let at = rigOf[photo] * size, lens = first + lensOf[photo] * 4
+-                    let change = LensValues(solution[lens], solution[lens + 1], solution[lens + 2], solution[lens + 3])
+-                    let w = SIMD3(solution[at], solution[at + 1], solution[at + 2]), v = SIMD3(solution[at + 3], solution[at + 4], solution[at + 5])
+-                    let c = shifts ? SIMD3(solution[at + 6], solution[at + 7], 0) : .zero
++                let x = state.points[i], block: PlinthPointCache.Block
++                if let cache {
++                    block = cache[i - range.lowerBound]
++                    guard block.valid else { return x }
++                } else {
++                    rows.removeAll(keepingCapacity: true); places.removeAll(keepingCapacity: true)
++                    for o in starts[i]..<starts[i + 1] { if let r = row(o, x) { rows.append(r); places.append(Int(photos[o])) } }
++                    guard rows.count >= 2, let (inverse, g) = pointBlock(rows) else { return x }
++                    block = .init(inverse: inverse, gradient: g)
++                }
++                var right = -block.gradient
++                @inline(__always) func apply(_ r: Row, _ photo: Int) {
++                    let (change, w, v, c) = updates[photo]
+                     let dx = simd_dot(r.turn.0, w) + simd_dot(r.shift.0, v) + (r.lens.0 * change).sum() + simd_dot(r.center.0, c)
+                     let dy = simd_dot(r.turn.1, w) + simd_dot(r.shift.1, v) + (r.lens.1 * change).sum() + simd_dot(r.center.1, c)
+                     right -= r.point.0 * dx + r.point.1 * dy
+                 }
+-                return x + inverse * right
++                if cache != nil {
++                    for o in starts[i]..<starts[i + 1] { if let r = row(o, x) { apply(r, Int(photos[o])) } }
++                } else {
++                    for (r, photo) in zip(rows, places) { apply(r, photo) }
++                }
++                return x + block.inverse * right
+             }
+         }.flatMap { $0 }

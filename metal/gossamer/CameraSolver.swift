@@ -5,6 +5,46 @@ enum PlinthCameraSolver {
     typealias Link = (angle: Float, a: Int32, b: Int32)
     typealias Block = (turn: simd_double3x3, shift: simd_double3x3, center: simd_double3x3)
 
+    /// Normal equations for the six motion parameters in pair verification.
+    /// Each SIMD lane accumulates a separate entry in the original sample order.
+    struct PairEquations {
+        private var g0 = SIMD2<Double>.zero, g1 = SIMD2<Double>.zero, g2 = SIMD2<Double>.zero
+        private var a0 = SIMD2<Double>.zero, a1 = SIMD2<Double>.zero
+        private var a2 = SIMD4<Double>.zero, a3 = SIMD4<Double>.zero
+        private var a4 = SIMD4<Double>.zero, a5 = SIMD4<Double>.zero
+        private var a4hi = SIMD2<Double>.zero, a5hi = SIMD2<Double>.zero
+
+        @inline(__always)
+        mutating func add(_ j0: SIMD2<Double>, _ j1: SIMD2<Double>, _ j2: SIMD2<Double>,
+                          weight: Double, residual: Double) {
+            let lo = SIMD4(lowHalf: j0, highHalf: j1)
+            let w0 = weight * j0, w1 = weight * j1, w2 = weight * j2
+            g0 -= w0 * residual
+            g1 -= w1 * residual
+            g2 -= w2 * residual
+            a0 += w0.x * j0
+            a1 += w0.y * j0
+            a2 += w1.x * lo
+            a3 += w1.y * lo
+            a4 += w2.x * lo
+            a5 += w2.y * lo
+            a4hi += w2.x * j2
+            a5hi += w2.y * j2
+        }
+
+        // solveSymmetric reads only the lower triangle.
+        var matrix: [Double] {
+            [a0.x, 0,    0,    0,    0,      0,
+             a1.x, a1.y, 0,    0,    0,      0,
+             a2.x, a2.y, a2.z, 0,    0,      0,
+             a3.x, a3.y, a3.z, a3.w, 0,      0,
+             a4.x, a4.y, a4.z, a4.w, a4hi.x, 0,
+             a5.x, a5.y, a5.z, a5.w, a5hi.x, a5hi.y]
+        }
+
+        var rhs: [Double] { [g0.x, g0.y, g1.x, g1.y, g2.x, g2.y] }
+    }
+
     static func orderLinks(_ links: inout [Link]) {
         // The track builder consumes tied matches in their original order.
         if links.count >= 4096, let sorted = bucketOrder(links) {
