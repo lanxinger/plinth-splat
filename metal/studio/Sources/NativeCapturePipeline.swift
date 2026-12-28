@@ -228,10 +228,39 @@ enum NativeCapturePipeline {
         }
     }
 
-    private struct ScannedVideoFrame {
-        let time: CMTime
-        let way: Float
-        let sharpness: Float
+    // At video rates a slow pan can move less than half a grid cell per frame.
+    // As in Gossamer's FrameScorer, measure over up to a quarter second, using
+    // shorter spans to avoid searching beyond the grid's ±4-cell vertical reach.
+    private static let gridWidth = 64
+    private static let gridHeight = 36
+
+    struct VideoMotion {
+        private let spans: [Int]
+        private var history: [[Int32]]
+        private var frame = 0
+
+        init(frameRate: Double) {
+            let limit = frameRate.isFinite ? Int(min(60, max(1, (frameRate / 4).rounded()))) : 1
+            var steps = [1]
+            while let last = steps.last, last < limit { steps.append(min(4 * last, limit)) }
+            spans = steps
+            history = Array(repeating: [], count: limit)
+        }
+
+        mutating func add(_ grid: [Int32]) -> Float {
+            var distance: Float = 0
+            var measured = 1
+            for span in spans where span <= frame {
+                // Allow half a cell for rounding in the preceding measurement.
+                if (distance + 0.5) * Float(span) > 4 * Float(measured) { break }
+                let previous = history[(frame - span) % history.count]
+                distance = estimateGridShift(prev: previous, cur: grid)
+                measured = span
+            }
+            history[frame % history.count] = grid
+            frame += 1
+            return distance / Float(gridWidth * measured)
+        }
     }
 
     static func selectMotionSpacedFrames(
@@ -239,14 +268,14 @@ enum NativeCapturePipeline {
         maxFrames: Int,
         minFrames: Int = 60
     ) -> [Int] {
-        guard let totalWay = frames.last?.way, totalWay > 0 else {
+        guard maxFrames > 0 else { return [] }
+        guard maxFrames > 1, let totalWay = frames.last?.way, totalWay > 0 else {
             return frames.isEmpty ? [] : [0]
         }
         let spacing: Float = 0.05
         let smallestSpacing: Float = 0.015
-        let hi = max(1, maxFrames)
-        let lo = min(hi, minFrames)
-        let count = min(hi, max(lo, Int(totalWay / spacing)), max(2, Int(totalWay / smallestSpacing)))
+        // The loop includes both endpoints, so count is the number of intervals.
+        let count = min(maxFrames - 1, max(1, minFrames - 1, Int(totalWay / spacing)), max(2, Int(totalWay / smallestSpacing)))
         let step = totalWay / Float(count)
 
         var chosen: [Int] = []
@@ -283,7 +312,8 @@ enum NativeCapturePipeline {
         return filtered.count >= 2 ? filtered : chosen
     }
 
-    private static func yPlaneMotionGrid(base: UnsafePointer<UInt8>, width: Int, height: Int, stride: Int, gw: Int = 64, gh: Int = 36) -> [Int32] {
+    static func yPlaneMotionGrid(base: UnsafePointer<UInt8>, width: Int, height: Int, stride: Int) -> [Int32] {
+        let gw = gridWidth, gh = gridHeight
         var grid = [Int32](repeating: 0, count: gw * gh)
         for gy in 0..<gh {
             let sy = min(height - 1, (gy * height) / gh)
@@ -323,7 +353,8 @@ enum NativeCapturePipeline {
         return Float(max(0.0, sumSq / count - mean * mean))
     }
 
-    private static func estimateGridTravel(prev: [Int32], cur: [Int32], gw: Int = 64, gh: Int = 36) -> Float {
+    private static func estimateGridShift(prev: [Int32], cur: [Int32]) -> Float {
+        let gw = gridWidth, gh = gridHeight
         func sad(dx: Int, dy: Int) -> Int64 {
             var total: Int64 = 0
             var n: Int64 = 0
@@ -362,7 +393,7 @@ enum NativeCapturePipeline {
         if bestDx == 0 && bestDy == 0 { return 0.0 }
         // Require at least 5% SAD reduction vs zero-shift to reject pure flicker/noise.
         if Double(bestSAD) >= Double(zeroSAD) * 0.95 { return 0.0 }
-        return Float(hypot(Double(bestDx), Double(bestDy)) / Double(gw))
+        return Float(hypot(Double(bestDx), Double(bestDy)))
     }
 
     private static let sfmWorkMarker = ".instantgs_sfm_work"
@@ -398,6 +429,8 @@ enum NativeCapturePipeline {
         onStatus: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void
     ) throws -> (workDir: URL, frameCount: Int) {
+        guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
+        guard maxFrames >= 2 else { throw NativePipelineError.message("Video requires at least two frames") }
         let fm = FileManager.default
         let workDir = outDir.appendingPathComponent("video_work", isDirectory: true)
         let imgDir = workDir.appendingPathComponent("images", isDirectory: true)
@@ -412,17 +445,30 @@ enum NativeCapturePipeline {
         var durCM = CMTime.zero
         var videoTrack: AVAssetTrack?
         var natSize = CGSize.zero
+        var nominalRate = 0.0
+        var metadataError: Error?
         var canUseCursors = false
         Task {
-            durCM = (try? await asset.load(.duration)) ?? .zero
-            if let t = try? await asset.loadTracks(withMediaType: .video).first {
+            defer { metaSem.signal() }
+            do {
+                durCM = try await asset.load(.duration)
+                guard let t = try await asset.loadTracks(withMediaType: .video).first else { return }
                 videoTrack = t
                 natSize = (try? await t.load(.naturalSize)) ?? .zero
+                nominalRate = Double((try? await t.load(.nominalFrameRate)) ?? 0)
                 canUseCursors = (try? await t.load(.canProvideSampleCursors)) ?? false
+            } catch {
+                metadataError = error
             }
-            metaSem.signal()
         }
         metaSem.wait()
+        guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
+        if let metadataError {
+            throw NativePipelineError.message("Cannot read \(videoURL.lastPathComponent). \(metadataError.localizedDescription)")
+        }
+        guard let track = videoTrack else {
+            throw NativePipelineError.message("No video track in \(videoURL.lastPathComponent)")
+        }
         let durSec = CMTimeGetSeconds(durCM)
         guard durSec.isFinite && durSec > 0.05 else {
             throw NativePipelineError.message("Video duration could not be read from \(videoURL.lastPathComponent)")
@@ -434,7 +480,7 @@ enum NativeCapturePipeline {
         var totalWay: Float = 0.0
         var scannedCount = 0
         let useKeyframeScan = (max(natSize.width, natSize.height) >= 3840 || isEquirectangular) && durSec >= 8.0
-        if useKeyframeScan, let track = videoTrack {
+        if useKeyframeScan {
             onStatus("Scanning video keyframes…")
             var syncTimes: [CMTime] = []
             if canUseCursors, let cursor = track.makeSampleCursorAtFirstSampleInDecodeOrder() {
@@ -507,6 +553,7 @@ enum NativeCapturePipeline {
             let graySpace = CGColorSpaceCreateDeviceGray()
             let travelFloor: Float = isEquirectangular ? 0.0005 : 0.0
             for (idx, optCG) in decoded.enumerated() {
+                if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
                 guard let cg = optCG else { continue }
                 let iw = max(16, min(640, cg.width))
                 let ih = max(16, min(640, cg.height))
@@ -521,7 +568,7 @@ enum NativeCapturePipeline {
                         let grid = yPlaneMotionGrid(base: base, width: iw, height: ih, stride: iw)
                         let sharp = yPlaneLaplacianVariance(base: base, width: iw, height: ih, stride: iw)
                         if let prev = prevGrid {
-                            way += max(travelFloor, estimateGridTravel(prev: prev, cur: grid))
+                            way += max(travelFloor, estimateGridShift(prev: prev, cur: grid) / Float(gridWidth))
                         }
                         prevGrid = grid
                         scanned.append((time: candTimes[idx], way: way, sharpness: sharp))
@@ -534,8 +581,7 @@ enum NativeCapturePipeline {
                 let idxs = selectMotionSpacedFrames(frames: scanned, maxFrames: maxFrames, minFrames: min(maxFrames, isEquirectangular ? 24 : 60))
                 selectedTimes = idxs.map { scanned[$0].time }
             }
-        } else if let track = videoTrack, natSize.width > 0, natSize.height > 0,
-           let reader = try? AVAssetReader(asset: asset) {
+        } else if natSize.width > 0, natSize.height > 0 {
             let scale = min(1.0, 640.0 / max(natSize.width, natSize.height))
             let rw = max(16, Int(natSize.width * scale / 2.0) * 2)
             let rh = max(16, Int(natSize.height * scale / 2.0) * 2)
@@ -544,75 +590,90 @@ enum NativeCapturePipeline {
                 kCVPixelBufferWidthKey as String: rw,
                 kCVPixelBufferHeightKey as String: rh,
             ])
-            if reader.canAdd(output) {
+            do {
+                let reader = try AVAssetReader(asset: asset)
+                guard reader.canAdd(output) else { throw NativePipelineError.message("Unsupported video pixel format") }
                 let provider = reader.outputProvider(for: output)
-                if (try? reader.start()) != nil {
-                    onStatus("Scanning video motion & sharpness…")
-                    var scanned: [(time: CMTime, way: Float, sharpness: Float)] = []
-                    var prevGrid: [Int32]?
-                    var way: Float = 0.0
-                    var scanCancelled = false
-                    let scanSem = DispatchSemaphore(value: 0)
-                    Task {
-                        defer {
-                            reader.cancelReading()
-                            scanSem.signal()
-                        }
-                        do {
-                            while let sample = try await provider.next() {
-                                if cancelToken.isCancelled {
-                                    scanCancelled = true
-                                    break
-                                }
-                                autoreleasepool {
-                                    sample.withUnsafeSampleBuffer { sb in
-                                        guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
-                                        CVPixelBufferLockBaseAddress(pb, .readOnly)
-                                        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-                                        guard let base = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return }
-                                        let w = CVPixelBufferGetWidthOfPlane(pb, 0)
-                                        let h = CVPixelBufferGetHeightOfPlane(pb, 0)
-                                        let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
-                                        let ptr = base.assumingMemoryBound(to: UInt8.self)
-                                        let grid = yPlaneMotionGrid(base: ptr, width: w, height: h, stride: stride)
-                                        let sharp = yPlaneLaplacianVariance(base: ptr, width: w, height: h, stride: stride)
-                                        if let prev = prevGrid {
-                                            way += estimateGridTravel(prev: prev, cur: grid)
-                                        }
-                                        prevGrid = grid
-                                        let ts = CMSampleBufferGetPresentationTimeStamp(sb)
-                                        scanned.append((time: ts, way: way, sharpness: sharp))
-                                        if scanned.count % 30 == 1 {
-                                            let pct = Int(min(100.0, (CMTimeGetSeconds(ts) / max(durSec, 0.01)) * 100.0))
-                                            onStatus("Scanning video motion (\(pct)%)…")
-                                        }
+                try reader.start()
+                onStatus("Scanning video motion & sharpness…")
+                var scanned: [(time: CMTime, way: Float, sharpness: Float)] = []
+                var motion = VideoMotion(frameRate: nominalRate)
+                var way: Float = 0.0
+                var scanError: Error?
+                let scanSem = DispatchSemaphore(value: 0)
+                Task {
+                    defer {
+                        reader.cancelReading()
+                        scanSem.signal()
+                    }
+                    do {
+                        while let sample = try await provider.next() {
+                            if cancelToken.isCancelled { break }
+                            autoreleasepool {
+                                sample.withUnsafeSampleBuffer { sb in
+                                    guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+                                    CVPixelBufferLockBaseAddress(pb, .readOnly)
+                                    defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+                                    guard let base = CVPixelBufferGetBaseAddressOfPlane(pb, 0) else { return }
+                                    let w = CVPixelBufferGetWidthOfPlane(pb, 0)
+                                    let h = CVPixelBufferGetHeightOfPlane(pb, 0)
+                                    let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0)
+                                    let ptr = base.assumingMemoryBound(to: UInt8.self)
+                                    let grid = yPlaneMotionGrid(base: ptr, width: w, height: h, stride: stride)
+                                    let sharp = yPlaneLaplacianVariance(base: ptr, width: w, height: h, stride: stride)
+                                    way += motion.add(grid)
+                                    let ts = CMSampleBufferGetPresentationTimeStamp(sb)
+                                    guard ts.isNumeric else { return }
+                                    scanned.append((time: ts, way: way, sharpness: sharp))
+                                    if scanned.count % 30 == 1 {
+                                        let pct = Int(min(100.0, (CMTimeGetSeconds(ts) / max(durSec, 0.01)) * 100.0))
+                                        onStatus("Scanning video motion (\(pct)%)…")
                                     }
                                 }
                             }
-                        } catch {
-                            if cancelToken.isCancelled {
-                                scanCancelled = true
-                            }
                         }
-                    }
-                    scanSem.wait()
-                    if scanCancelled {
-                        throw NativePipelineError.message("Cancelled")
-                    }
-                    scannedCount = scanned.count
-                    totalWay = way
-                    if scanned.count >= 2 && totalWay >= 0.03 {
-                        let idxs = selectMotionSpacedFrames(frames: scanned, maxFrames: maxFrames, minFrames: min(maxFrames, 60))
-                        selectedTimes = idxs.map { scanned[$0].time }
+                    } catch {
+                        scanError = error
                     }
                 }
+                scanSem.wait()
+                if let scanError { throw scanError }
+                scannedCount = scanned.count
+                totalWay = way
+                if scanned.count >= 2 && totalWay >= 0.03 {
+                    let idxs = selectMotionSpacedFrames(frames: scanned, maxFrames: maxFrames, minFrames: min(maxFrames, 60))
+                    selectedTimes = idxs.map { scanned[$0].time }
+                }
+            } catch {
+                onLog("[native] Could not scan \(videoURL.lastPathComponent). \(error.localizedDescription) Trying time-based extraction.")
             }
         }
 
+        guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.requestedTimeToleranceBefore = .zero
         gen.requestedTimeToleranceAfter = .zero
+
+        var decodeFailure: String?
+        func decode(_ time: CMTime) throws -> CGImage? {
+            guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
+            let sem = DispatchSemaphore(value: 0)
+            var got: CGImage?
+            var failure: Error?
+            gen.generateCGImageAsynchronously(for: time) { cg, _, error in
+                got = cg
+                failure = error
+                sem.signal()
+            }
+            sem.wait()
+            guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
+            if got == nil, decodeFailure == nil, let failure {
+                decodeFailure = failure.localizedDescription
+                onLog("[native] Could not decode a frame of \(videoURL.lastPathComponent). \(failure.localizedDescription)")
+            }
+            return got
+        }
 
         var saved = 0
         if selectedTimes.count >= 2 {
@@ -620,15 +681,7 @@ enum NativeCapturePipeline {
                          totalWay, scannedCount, selectedTimes.count))
             onStatus("Extracting \(selectedTimes.count) motion-spaced frames…")
             for (idx, cm) in selectedTimes.enumerated() {
-                if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
-                let sem = DispatchSemaphore(value: 0)
-                var got: CGImage?
-                gen.generateCGImageAsynchronously(for: cm) { cg, _, _ in
-                    got = cg
-                    sem.signal()
-                }
-                sem.wait()
-                if let cg = got {
+                if let cg = try decode(cm) {
                     saved += 1
                     try saveJPEG(cg, to: imgDir.appendingPathComponent(String(format: "frame_%05d.jpg", saved)), quality: 0.95)
                 }
@@ -652,14 +705,7 @@ enum NativeCapturePipeline {
                     let frac = (Double(s) + 0.5) / Double(samplesPerBin)
                     let t = min(max(0.0, t0 + (t1 - t0) * frac), max(0.0, durSec - 0.01))
                     let cm = CMTime(seconds: t, preferredTimescale: 600)
-                    let sem = DispatchSemaphore(value: 0)
-                    var got: CGImage?
-                    gen.generateCGImageAsynchronously(for: cm) { cg, _, _ in
-                        got = cg
-                        sem.signal()
-                    }
-                    sem.wait()
-                    if let cg = got {
+                    if let cg = try decode(cm) {
                         let score = (samplesPerBin == 1) ? 1.0 : laplacianVariance(cg: cg)
                         if score > bestScore {
                             bestScore = score
@@ -677,7 +723,8 @@ enum NativeCapturePipeline {
             }
         }
         guard saved >= 2 else {
-            throw NativePipelineError.message("Video yielded fewer than 2 frames (\(saved))")
+            let reason = decodeFailure.map { " " + $0 } ?? ""
+            throw NativePipelineError.message("\(videoURL.lastPathComponent) yielded fewer than 2 frames (\(saved)).\(reason)")
         }
         return (workDir, saved)
     }

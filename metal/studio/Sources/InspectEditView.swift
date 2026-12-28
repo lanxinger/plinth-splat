@@ -19,11 +19,10 @@ struct ReadySidebarView: View {
                 }
                 let trainCount = Int(s.cameraCount)
                 let testCount = Int(s.testCameraCount)
-                let totalPhotos = max(trainCount + testCount, vm.probe?.viewCount ?? 0, vm.photoDiagnostics.count, vm.displayPhotoPaths.count)
-                if totalPhotos > 0 && !isOpenedScene {
+                if trainCount > 0 && !isOpenedScene {
                     let photoLine = testCount > 0
-                        ? "\(Int(s.aliveCount).formatted()) splats from \(totalPhotos.formatted()) photos (\(testCount) held out for test)"
-                        : "\(Int(s.aliveCount).formatted()) splats from \(totalPhotos.formatted()) photos"
+                        ? "\(Int(s.aliveCount).formatted()) splats from \(trainCount.formatted()) training views · \(testCount) held out"
+                        : "\(Int(s.aliveCount).formatted()) splats from \(trainCount.formatted()) photos"
                     Text(photoLine)
                         .font(PlinthDesign.bodyFont(11.5))
                         .foregroundStyle(PlinthDesign.secondaryText)
@@ -76,15 +75,15 @@ struct ReadySidebarView: View {
                 detailGridRow("Photo match", formatPSNRWithQuality(Double(e.trainPSNR), decimals: 2))
                 detailGridRow("Train SSIM", String(format: "%.4f", e.trainSSIM))
                 if e.testViews > 0 {
-                    detailGridRow("Test PSNR", formatPSNRWithQuality(Double(e.testPSNR), decimals: 2))
-                    detailGridRow("Test SSIM", String(format: "%.4f", e.testSSIM))
+                    detailGridRow("Held-out PSNR", formatPSNRWithQuality(Double(e.testPSNR), decimals: 2))
+                    detailGridRow("Held-out SSIM", String(format: "%.4f", e.testSSIM))
                 }
             } else if s.psnr > 0 {
                 detailGridRow("Photo match", formatPSNRWithQuality(Double(s.psnr), decimals: 1))
             }
             if let lastEval = vm.evalCurveHistory.last, vm.evalResult == nil {
-                detailGridRow("Test PSNR", formatPSNRWithQuality(lastEval.testPSNR, decimals: 2))
-                detailGridRow("Test SSIM", String(format: "%.4f", lastEval.testSSIM))
+                detailGridRow("Held-out PSNR", formatPSNRWithQuality(lastEval.testPSNR, decimals: 2))
+                detailGridRow("Held-out SSIM", String(format: "%.4f", lastEval.testSSIM))
             }
             detailGridRow("SH degree", "L\(s.shDegree)")
             if s.elapsedSec > 0 {

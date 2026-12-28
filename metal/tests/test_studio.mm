@@ -90,6 +90,75 @@ void test_compare_projection(IGSStudioEngine* eng, const fs::path& root) {
     std::printf("[Studio Test] Comparison projection and principal point refinement OK\n");
 }
 
+void test_holdout_and_cancellation(IGSStudioEngine* eng, const fs::path& root) {
+    // Reuse the comparison fixture. The loader sorts these photos by stem.
+    const auto images = root / "images";
+    {
+        std::ofstream poses(root / "sparse/0/images.txt");
+        for (int i = 0; i < 10; ++i) {
+            const auto name = std::to_string(i) + ".png";
+            fs::copy_file(images / "photo.png", images / name);
+            poses << i + 1 << " 1 0 0 0 " << 0.01 * i << " 0 3 1 " << name << "\n\n";
+        }
+    }
+    IGSTrainConfig* cfg = [IGSTrainConfig new];
+    cfg.sourcePath = [NSString stringWithUTF8String:root.c_str()];
+    cfg.iterations = 6;
+    cfg.resolution = 1;
+    cfg.progressive = NO;
+    cfg.evalSplit = YES;
+    cfg.evalEvery = 0;
+    __block int remaining = 1;
+    cfg.shouldCancel = ^BOOL{ return remaining-- <= 0; };
+    NSError* error = nil;
+    check(![eng startTrainingWithConfig:cfg error:&error] && [error.localizedDescription containsString:@"Cancelled"],
+          "Cancellation during image loading should stop the replacement");
+    check(eng.currentSnapshot.iteration == 4, "Cancelled load must preserve the previous session");
+
+    error = nil;
+    remaining = 100;
+    check([eng startTrainingWithConfig:cfg error:&error], "Start holdout test");
+    auto photos = [eng currentViewDiagnostics];
+    check(photos.count == 10 && eng.trainViewImagePaths.count == 8, "Include test views only in diagnostics");
+    NSInteger camera = 0;
+    for (NSUInteger i = 0; i < photos.count; ++i) {
+        auto d = photos[i];
+        const bool held = i == 0 || i == 8;
+        check(d.fileName.integerValue == (NSInteger)i && (d.status == 4) == held, "Wrong holdout or photo order");
+        check(d.cameraIndex == (held ? -1 : camera++), "Held-out photos must not shift viewport indices");
+    }
+    remaining = 2;
+    auto s = [eng stepTraining:6 error:&error];
+    check(s && s.iteration == 2 && !s.isFinished && !s.lastEvalIter, "Stop inside a multi-step training batch");
+    remaining = 100;
+    s = [eng stepTraining:6 error:&error];
+    check(s && s.isFinished && s.testCameraCount == 2 && s.lastEvalIter == 6 &&
+          std::isfinite(s.lastEvalPSNR) && s.lastEvalPSNR > 0 && std::isfinite(s.lastEvalSSIM),
+          "Final holdout score must be available with periodic evaluation off");
+    auto metrics = [eng evaluateSession:&error];
+    check(metrics && metrics.testViews == 2 && metrics.trainViews == 8 &&
+          std::abs(metrics.testPSNR - s.lastEvalPSNR) < 0.01f &&
+          std::abs(metrics.testSSIM - s.lastEvalSSIM) < 0.001f, "Automatic and manual holdout scores disagree");
+    remaining = 1;
+    check(![eng evaluateSession:&error] && [error.localizedDescription containsString:@"Cancelled"],
+          "Do not return partial metrics after cancellation");
+    error = nil;
+    remaining = 100;
+    cfg.iterations = 1;
+    check([eng startTrainingWithConfig:cfg error:&error], "Start interrupted holdout test");
+    remaining = 2;  // Finish one training step and evaluate just the first of two test views.
+    s = [eng stepTraining:1 error:&error];
+    check(s && s.isFinished && remaining < 0 && !s.lastEvalIter, "Discard interrupted automatic holdout scores");
+
+    cfg.evalSplit = NO;
+    cfg.shouldCancel = nil;
+    check([eng startTrainingWithConfig:cfg error:&error], "Start without a holdout");
+    s = [eng stepTraining:1 error:&error];
+    check(s && s.isFinished && !s.testCameraCount && !s.lastEvalIter && s.cameraCount == 10,
+          "Training on all images should skip final evaluation");
+    std::printf("[Studio Test] Final holdout, diagnostics and cancellation OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -191,6 +260,7 @@ int main() {
                 check([sEng sceneBounds].aliveCount == 2, "Undo after inverted box crop must restore both splats");
                 std::printf("[Studio Test] Inverted box crop normalization OK\n");
                 test_compare_projection(sEng, fs::path(synthDir) / "compare");
+                test_holdout_and_cancellation(sEng, fs::path(synthDir) / "compare");
                 fs::remove_all(synthDir);
             }
 
@@ -304,6 +374,8 @@ int main() {
             check(ev != nil, err ? [err.localizedDescription UTF8String] : "evaluateSession failed");
             check(std::isfinite(ev.trainPSNR) && ev.trainPSNR > 5.0f && ev.trainViews > 0, "invalid train eval");
             check(std::isfinite(ev.testPSNR) && ev.testPSNR > 5.0f && ev.testViews > 0, "invalid test eval");
+            check(snap.lastEvalIter == snap.iteration && std::abs(ev.testPSNR - snap.lastEvalPSNR) < 0.01f &&
+                  std::abs(ev.testSSIM - snap.lastEvalSSIM) < 0.001f, "Final holdout mismatch on playroom");
             std::printf("[Studio Test] Eval: Train=%.2f dB / %.4f (%ld)  Test=%.2f dB / %.4f (%ld)  %.2fs\n",
                         ev.trainPSNR, ev.trainSSIM, (long)ev.trainViews,
                         ev.testPSNR, ev.testSSIM, (long)ev.testViews, ev.elapsedSec);

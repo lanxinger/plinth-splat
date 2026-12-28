@@ -2282,6 +2282,10 @@ void populate_view_heic_and_gravity(
     }
 }
 
+static void check_load_cancelled(const SceneLoadOptions& opts) {
+    if (opts.should_cancel && opts.should_cancel()) throw std::runtime_error("Cancelled");
+}
+
 ColmapScene load_colmap_impl(
     MetalContext& ctx,
     const std::string& source_path,
@@ -2355,6 +2359,7 @@ ColmapScene load_colmap_impl(
     train_views.reserve(raw_imgs.size());
 
     for (size_t i = 0; i < raw_imgs.size(); ++i) {
+        check_load_cancelled(opts);
         @autoreleasepool {
             const auto& im = raw_imgs[i];
             auto cit = raw_cams.find(im.camera_id);
@@ -2617,6 +2622,7 @@ void append_views_from_transforms_json(
         });
 
         for (size_t frame_idx = 0; frame_idx < sorted_frames.size(); ++frame_idx) {
+            check_load_cancelled(opts);
             @autoreleasepool {
                 const auto& pf = sorted_frames[frame_idx];
                 NSDictionary* fd = pf.dict;
@@ -3098,6 +3104,7 @@ ColmapScene load_polycam_keyframes_impl(
     std::vector<ColmapView> train_views, test_views;
 
     for (size_t i = 0; i < cam_files.size(); ++i) {
+        check_load_cancelled(opts);
         @autoreleasepool {
             const fs::path& cf = cam_files[i];
             const std::string stem = cf.stem().string();
@@ -3281,6 +3288,7 @@ ColmapScene load_record3d_impl(
         const bool do_undistort = opts.undistort && needs_remap;
 
         for (NSUInteger i = 0; i < [poses count]; ++i) {
+            check_load_cancelled(opts);
             @autoreleasepool {
                 fs::path img_path;
                 const std::string idx_str = std::to_string(i);
@@ -3443,6 +3451,7 @@ ColmapScene load_arquickscan_impl(
         NSArray* frames = (NSArray*)frames_obj;
 
         for (NSUInteger i = 0; i < [frames count]; ++i) {
+            check_load_cancelled(opts);
             @autoreleasepool {
                 id f_obj = frames[i];
                 if (![f_obj isKindOfClass:[NSDictionary class]]) continue;

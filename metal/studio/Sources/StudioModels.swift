@@ -788,6 +788,7 @@ enum PhotoDiagnosticStatus: Int {
     case used = 1
     case doubtful = 2
     case leftOut = 3
+    case heldOut = 4
 
     var symbol: String? {
         switch self {
@@ -795,6 +796,7 @@ enum PhotoDiagnosticStatus: Int {
         case .used: return "checkmark.circle.fill"
         case .doubtful: return "exclamationmark.triangle.fill"
         case .leftOut: return "xmark.circle.fill"
+        case .heldOut: return "eye.slash.circle.fill"
         }
     }
 
@@ -804,6 +806,7 @@ enum PhotoDiagnosticStatus: Int {
         case .used: return PlinthDesign.success
         case .doubtful: return PlinthDesign.warning
         case .leftOut: return PlinthDesign.coral
+        case .heldOut: return PlinthDesign.accentText
         }
     }
 }
@@ -822,6 +825,7 @@ struct PhotoDiagnosticItem: Identifiable {
         switch status {
         case .waiting: return "Pending"
         case .used: return "Used"
+        case .heldOut: return "Held out for testing"
         case .doubtful:
             return reason == "exposure" ? "Used, exposed differently" : "Used, loosely placed"
         case .leftOut:
@@ -837,6 +841,8 @@ struct PhotoDiagnosticItem: Identifiable {
         switch status {
         case .waiting, .used:
             return nil
+        case .heldOut:
+            return "This photo has a camera pose. Studio measures the splat against it without using it for training."
         case .doubtful:
             if reason == "exposure" {
                 return "More than 2× brighter or darker than the median frame. Enable EXIF Exposure Compensation or lock exposure when capturing."
@@ -856,6 +862,37 @@ struct PhotoDiagnosticItem: Identifiable {
 
     var needsAttention: Bool {
         status == .doubtful || status == .leftOut
+    }
+
+    // A rescaled training image may come from images_2 instead of images.
+    // Only fall back to a filename when it identifies a single live view.
+    static func trainingDiagnostics(_ views: [IGSPhotoDiagnostic], previous: [PhotoDiagnosticItem]) -> [PhotoDiagnosticItem] {
+        func item(_ view: IGSPhotoDiagnostic, preview: PhotoDiagnosticItem? = nil) -> PhotoDiagnosticItem {
+            let path = preview?.imagePath ?? view.imagePath
+            let weakPose = view.status == PhotoDiagnosticStatus.used.rawValue && preview?.reason == "few_points"
+            return PhotoDiagnosticItem(
+                id: path, imagePath: path, fileName: view.fileName,
+                status: weakPose ? .doubtful : (PhotoDiagnosticStatus(rawValue: view.status) ?? .waiting),
+                reason: weakPose ? "few_points" : view.reason,
+                supportPoints: max(preview?.supportPoints ?? 0, view.supportPoints),
+                exposureGain: view.exposureGain, cameraIndex: view.cameraIndex
+            )
+        }
+        if previous.isEmpty { return views.map { item($0) } }
+        let paths = Dictionary(grouping: views.indices, by: { views[$0].imagePath })
+        let names = Dictionary(grouping: views.indices, by: { views[$0].fileName })
+        var matched = Set<Int>()
+        var result: [PhotoDiagnosticItem] = []
+        for preview in previous {
+            let candidates = paths[preview.imagePath] ?? names[preview.fileName]
+            if let candidates, candidates.count == 1, let i = candidates.first, matched.insert(i).inserted {
+                result.append(item(views[i], preview: preview))
+            } else if preview.status == .leftOut {
+                result.append(preview)
+            }
+        }
+        for i in views.indices where !matched.contains(i) { result.append(item(views[i])) }
+        return result
     }
 }
 

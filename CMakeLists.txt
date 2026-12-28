@@ -584,6 +584,12 @@ if(INSTANTGS_BUILD_STUDIO)
     )
 
     if(INSTANTGS_BUILD_TESTS)
+        add_test(NAME instantgs-preparation-test
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/build_studio_app.sh"
+                "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+                "${STUDIO_WEBP_LIB}" "${STUDIO_SHARPYUV_LIB}" --test-preparation
+        )
+
         add_executable(instantgs-studio-test
             metal/tests/test_studio.mm
         )

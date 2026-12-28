@@ -721,6 +721,7 @@ struct ConfigureInspectorView: View {
 
             Toggle("Hold out test photos (every 8th)", isOn: $vm.params.evalSplit)
                 .font(PlinthDesign.bodyFont(11))
+                .help("Measure new views at the end of training. Held-out photos can still help estimate the cameras. A dataset’s own test split takes precedence.")
             Toggle("Progressive Mips", isOn: $vm.params.progressive)
                 .font(PlinthDesign.bodyFont(11))
             Toggle("White Background", isOn: $vm.params.whiteBackground)
@@ -862,9 +863,10 @@ struct ConfigureInspectorView: View {
             Stepper("Batch Size: \(vm.params.batchSize == 0 ? "Auto" : "\(vm.params.batchSize)")",
                     value: $vm.params.batchSize, in: 0...8, step: 1)
                 .font(PlinthDesign.bodyFont(11))
-            Stepper("Test Eval: \(vm.params.evalEvery == 0 ? "Off" : "every \(vm.params.evalEvery)")",
+            Stepper("Test Eval: \(vm.params.evalEvery == 0 ? "Final only" : "every \(vm.params.evalEvery)")",
                     value: $vm.params.evalEvery, in: 0...5000, step: 250)
                 .font(PlinthDesign.bodyFont(11))
+                .disabled(!vm.params.evalSplit)
 
             Divider()
 

@@ -22,9 +22,6 @@ for req in "${BRIDGE_LIB}" "${CORE_LIB}" "${METALLIB}"; do
     fi
 done
 
-rm -rf "${APP}"
-mkdir -p "${MACOS}" "${RESOURCES}"
-
 LINK_ARGS=(
     "${BRIDGE_LIB}"
     "${CORE_LIB}"
@@ -62,6 +59,7 @@ fi
 SWIFT_FILES=(
     "${STUDIO_DIR}/Sources/PlinthDesign.swift"
     "${STUDIO_DIR}/Sources/StudioModels.swift"
+    "${STUDIO_DIR}/Sources/ThumbnailCache.swift"
     "${STUDIO_DIR}/Sources/QuickLookHelper.swift"
     "${STUDIO_DIR}/Sources/NativeCoreMLRunner.swift"
     "${STUDIO_DIR}/Sources/VGGTMuRunner.swift"
@@ -79,6 +77,24 @@ SWIFT_FILES=(
     "${STUDIO_DIR}/Sources/InstantGSStudioApp.swift"
 )
 
+# Exercise the same Swift code and bridge as Studio, without touching the app bundle.
+if [[ "${5:-}" == "--test-preparation" ]]; then
+    SWIFT_FILES=(
+        "${STUDIO_DIR}/Sources/PlinthDesign.swift"
+        "${STUDIO_DIR}/Sources/StudioModels.swift"
+        "${STUDIO_DIR}/Sources/ThumbnailCache.swift"
+        "${STUDIO_DIR}/Sources/NativeCoreMLRunner.swift"
+        "${STUDIO_DIR}/Sources/VGGTMuRunner.swift"
+        "${STUDIO_DIR}/Sources/NativeCapturePipeline.swift"
+        "${SRC_DIR}/metal/tests/test_preparation.swift"
+    )
+    OUTPUT="${BUILD_DIR}/instantgs-preparation-test"
+else
+    rm -rf "${APP}"
+    mkdir -p "${MACOS}" "${RESOURCES}"
+    OUTPUT="${MACOS}/PlinthSplat"
+fi
+
 SDK_VER="$(xcrun -sdk macosx --show-sdk-version)"
 xcrun -sdk macosx swiftc \
     -O \
@@ -89,8 +105,12 @@ xcrun -sdk macosx swiftc \
     -import-objc-header "${STUDIO_DIR}/Bridge/InstantGSStudio-Bridging-Header.h" \
     -I "${STUDIO_DIR}/Bridge" \
     "${SWIFT_FILES[@]}" \
-    -o "${MACOS}/PlinthSplat" \
+    -o "${OUTPUT}" \
     "${LINK_ARGS[@]}"
+
+if [[ "${5:-}" == "--test-preparation" ]]; then
+    exec "${OUTPUT}"
+fi
 
 chmod +x "${MACOS}/PlinthSplat"
 cp "${METALLIB}" "${MACOS}/instantgs_metal.metallib"

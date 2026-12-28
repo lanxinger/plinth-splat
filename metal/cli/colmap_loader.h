@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <memory>
 #include <string>
@@ -100,6 +101,7 @@ struct SceneLoadOptions {
     bool exif_exposure = false;         // Wave 23: normalize exposure drift using EXIF EV100 tags
     bool gpu_image_prep = true;         // Wave 25: Metal 4.1 GPU RGBA->CHW, undistortion & 2x mip gen
     size_t image_cache_mb = 0;          // 0 = keep full-res in RAM; >0 = release full-res after mips and stream via ViewImageCache
+    std::function<bool()> should_cancel;  // Checked between image decodes in Studio.
 };
 
 struct ColmapScene {
