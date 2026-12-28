@@ -55,6 +55,7 @@ namespace fs = std::filesystem;
         _detailSummary = @"";
         _projectionKind = @"flat";
         _projectionNote = @"";
+        _reconstructionKind = @"";
     }
     return self;
 }
@@ -1011,6 +1012,93 @@ void enrich_probe_with_heic_meta(
     }
 }
 
+static bool fisheye_model(id name) {
+    return [name isKindOfClass:NSString.class] &&
+        [@[@"FISHEYE", @"OPENCV_FISHEYE", @"SIMPLE_RADIAL_FISHEYE", @"RADIAL_FISHEYE"] containsObject:name];
+}
+
+// Only select a sibling transforms file automatically if its poses refer to
+// the complete selection. Explicit JSON imports still support subsets/splits.
+static NSDictionary* matching_transforms(const fs::path& root, const fs::path& tf) {
+    NSString* path = [NSString stringWithUTF8String:tf.c_str()];
+    NSData* data = [NSData dataWithContentsOfFile:path];
+    NSDictionary* object = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![object isKindOfClass:NSDictionary.class]) return nil;
+    NSArray* frames = object[@"frames"];
+    if (![frames isKindOfClass:NSArray.class] || frames.count < 2) return nil;
+    const auto dir = root / "images";
+    std::set<std::string> photos, stems;
+    for (fs::recursive_directory_iterator it(dir), end; it != end; ++it) {
+        const auto name = it->path().filename().string();
+        if (name.front() == '.') { it.disable_recursion_pending(); continue; }
+        if (it->is_regular_file() && is_image_ext(to_lower(it->path().extension().string())) &&
+            !igs_metal::is_plinth_sidecar_depth_file(name)) photos.insert(it->path().string());
+    }
+    if (frames.count != photos.size()) return nil;
+    bool fisheye = false;
+    for (NSDictionary* frame in frames) {
+        if (![frame isKindOfClass:NSDictionary.class]) return nil;
+        NSString* file = frame[@"file_path"];
+        if (![file isKindOfClass:NSString.class] || file.length == 0) return nil;
+        fs::path photo = (root / file.UTF8String).lexically_normal();
+        if (!photo.has_extension()) {
+            for (const char* ext : {".jpg", ".jpeg", ".png", ".heic"}) {
+                if (photos.count(photo.string() + ext)) { photo += ext; break; }
+            }
+        }
+        if (!photos.erase(photo.string()) || !stems.insert(photo.stem().string()).second) return nil;
+        NSArray* matrix = frame[@"transform_matrix"];
+        if (![matrix isKindOfClass:NSArray.class] || matrix.count != 4) return nil;
+        for (NSArray* row in matrix) {
+            if (![row isKindOfClass:NSArray.class] || row.count != 4) return nil;
+            for (NSNumber* x in row) if (![x isKindOfClass:NSNumber.class] || !std::isfinite(x.doubleValue)) return nil;
+        }
+        // Only accept homogeneous camera poses with orthonormal rotation.
+        for (int i = 0; i < 4; ++i) {
+            if (std::abs([matrix[3][i] doubleValue] - (i == 3)) > 1e-5) return nil;
+        }
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j <= i; ++j) {
+                double dot = 0;
+                for (int k = 0; k < 3; ++k) dot += [matrix[i][k] doubleValue] * [matrix[j][k] doubleValue];
+                if (!std::isfinite(dot) || std::abs(dot - (i == j)) > 0.01) return nil;
+            }
+        }
+        auto value = [&](NSString* key) {
+            id n = frame[key] ?: object[key];
+            return [n isKindOfClass:NSNumber.class] ? [n doubleValue] : 0.;
+        };
+        if (value(@"fl_x") <= 0 && value(@"camera_angle_x") <= 0) return nil;
+        NSURL* url = [NSURL fileURLWithFileSystemRepresentation:photo.c_str() isDirectory:NO relativeToURL:nil];
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+        if (!src) return nil;
+        NSDictionary* props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr));
+        CFRelease(src);
+        if (!props || (value(@"w") && value(@"w") != [props[(__bridge NSString*)kCGImagePropertyPixelWidth] doubleValue]) ||
+            (value(@"h") && value(@"h") != [props[(__bridge NSString*)kCGImagePropertyPixelHeight] doubleValue])) return nil;
+        fisheye |= fisheye_model(frame[@"camera_model"] ?: object[@"camera_model"]);
+    }
+    return @{@"dataset":path, @"kind":@"Transforms", @"views":@(frames.count), @"fisheye":@(fisheye)};
+}
+
+static igs_metal::ProjectionProbeResult photo_set_projection(const std::vector<std::string>& photos) {
+    using namespace igs_metal;
+    if (photos.empty()) return {};
+    // Sample across the capture. A single dark/vignetted frame should not
+    // trigger five tangent views per photo. Explicit metadata takes priority.
+    const size_t n = std::min<size_t>(photos.size(), 5);
+    ProjectionProbeResult first, circular;
+    size_t circles = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const auto p = probe_photo_projection(photos[n == 1 ? 0 : i * (photos.size() - 1) / (n - 1)], true);
+        if (i == 0) first = p;
+        if (p.from_tag || p.kind == ProjectionKind::Unsupported) return p;
+        if (p.is_circular_fisheye) { circular = p; ++circles; }
+    }
+    if (2 * circles > n) return circular;
+    return first.is_circular_fisheye ? ProjectionProbeResult{} : first;
+}
+
 void populate_transforms_probe(
     const fs::path& tf_path,
     const fs::path& base_dir,
@@ -1028,6 +1116,14 @@ void populate_transforms_probe(
             if ([frames isKindOfClass:[NSArray class]]) {
                 NSArray* arr = (NSArray*)frames;
                 res.viewCount = static_cast<NSInteger>(arr.count);
+                for (id frame in arr) {
+                    if ([frame isKindOfClass:NSDictionary.class] &&
+                        fisheye_model(frame[@"camera_model"] ?: obj[@"camera_model"])) {
+                        res.projectionKind = @"fisheye";
+                        res.projectionNote = @"Using calibrated fisheye cameras";
+                        break;
+                    }
+                }
                 if (!res.hasMasks) {
                     for (id item in arr) {
                         if (![item isKindOfClass:[NSDictionary class]]) continue;
@@ -1094,12 +1190,18 @@ static void build_studio_frustum(OverlayVertex* out, const igs::CameraEntry& cam
 }
 
 static bool find_sparse_dir_studio(const fs::path& root, fs::path& out_dir, bool& out_binary) {
-    for (const fs::path& cand : {root / "sparse" / "0", root / "sparse", root}) {
-        if (fs::is_regular_file(cand / "images.bin") && fs::is_regular_file(cand / "cameras.bin")) {
-            out_dir = cand; out_binary = true; return true;
-        }
-        if (fs::is_regular_file(cand / "images.txt") && fs::is_regular_file(cand / "cameras.txt")) {
-            out_dir = cand; out_binary = false; return true;
+    std::string resolved;
+    if (igs_metal::resolve_colmap_sparse_dir(root.string(), resolved, out_binary)) {
+        out_dir = resolved;
+        return true;
+    }
+    // Progress snapshots can point directly at the sparse directory.
+    for (const char* ext : {".bin", ".txt"}) {
+        if (fs::is_regular_file(root / (std::string("images") + ext)) &&
+            fs::is_regular_file(root / (std::string("cameras") + ext))) {
+            out_dir = root;
+            out_binary = std::string(ext) == ".bin";
+            return true;
         }
     }
     return false;
@@ -1734,14 +1836,24 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     if (!path.length) return nil;
     try {
         fs::path root(path.fileSystemRepresentation);
+        if (root.filename().empty()) root = root.parent_path();
+        if (root.filename() == "images" && !fs::is_directory(root / "images")) root = root.parent_path();
+        if (!fs::is_directory(root / "images") || fs::exists(root / "ARQuickScan.json")) return nil;
         igs_metal::ExistingReconstruction model;
         if (igs_metal::inspect_reconstruction(root.string(), model)) {
             return @{@"dataset":[NSString stringWithUTF8String:root.c_str()], @"kind":@"COLMAP",
                      @"sparse":[NSString stringWithUTF8String:model.sparse_dir.c_str()],
                      @"views":@(model.views), @"fisheye":@(model.fisheye)};
         }
+        if (!fs::exists(root / "transforms_train.json")) {
+            for (const char* name : {"transforms.json", "transforms_open.json"}) {
+                if (fs::is_regular_file(root / name)) {
+                    if (NSDictionary* tf = matching_transforms(root, root / name)) return tf;
+                }
+            }
+        }
     } catch (const std::exception&) {
-        return nil;
+        // Sidecars are optional. A read failure should leave the photos usable.
     }
     return nil;
 }
@@ -1924,8 +2036,18 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         [nsPrev addObject:[NSString stringWithUTF8String:s.c_str()]];
     }
     res.previewImagePaths = nsPrev;
-    if (res.isUnposedImages && !previews.empty()) {
-        const auto proj = igs_metal::probe_photo_projection(previews.front(), true);
+    if (res.isUnposedImages || [res.kind isEqualToString:@"COLMAP"]) {
+        NSDictionary* model = [self existingReconstructionAtPath:path];
+        if (model) {
+            res.reconstructionKind = model[@"kind"];
+            if ([model[@"fisheye"] boolValue]) {
+                res.projectionKind = @"fisheye";
+                res.projectionNote = @"Calibrated fisheye cameras detected";
+            }
+        }
+    }
+    if (res.isUnposedImages && !previews.empty() && !res.reconstructionKind.length) {
+        const auto proj = photo_set_projection(previews);
         res.projectionKind = [NSString stringWithUTF8String:igs_metal::projection_kind_name(proj.kind)];
         if (proj.kind == igs_metal::ProjectionKind::Equirectangular) {
             res.projectionNote = proj.from_tag ? @"360° equirectangular photos (tagged)" : @"360° equirectangular photos (detected)";
@@ -1942,7 +2064,16 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     if (!path || path.length == 0) {
         return @{@"kind": @"flat", @"fromTag": @NO, @"isCircular": @NO, @"circleCx": @0.5, @"circleCy": @0.5, @"circleRadius": @0.0, @"focal35": @0.0, @"lensName": @"", @"rejectReason": @""};
     }
-    const auto proj = igs_metal::probe_media_projection([path UTF8String], allowHeuristic == YES);
+    igs_metal::ProjectionProbeResult proj;
+    const fs::path source(path.fileSystemRepresentation);
+    if (fs::is_directory(source)) {
+        std::vector<std::string> photos;
+        collect_preview_images(fs::is_directory(source / "images") ? source / "images" : source, photos, 5);
+        if (allowHeuristic) proj = photo_set_projection(photos);
+        else if (!photos.empty()) proj = igs_metal::probe_photo_projection(photos.front(), false);
+    } else {
+        proj = igs_metal::probe_media_projection([path UTF8String], allowHeuristic == YES);
+    }
     return @{
         @"kind": [NSString stringWithUTF8String:igs_metal::projection_kind_name(proj.kind)],
         @"fromTag": @(proj.from_tag),
@@ -2124,6 +2255,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         lo.undistort = config.undistort;
         lo.alpha_masks = config.alphaMasks;
         lo.invert_masks = config.invertMasks;
+        lo.recover_vision_masks = config.transparentBackground && config.visualHullCull;
         lo.image_cache_mb = static_cast<size_t>(config.lowVramMB);
         lo.depth_scale = std::max(0.0f, config.depthScale);
         lo.native_principal_point = config.nativePrincipalPoint;

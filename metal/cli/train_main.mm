@@ -385,6 +385,7 @@ int main(int argc, char** argv) {
         rast.set_tile_slicing(tile_slicing);
 
         std::printf("InstantGS Metal Trainer on %s\n", ctx.device_name().c_str());
+        load_opts.recover_vision_masks = cfg.transparent_background && cfg.visual_hull_cull;
         auto scene = igs_metal::load_scene(ctx, source_path, load_opts);
         if (cfg.opt_poses && scene.gravity_view_count > 0 && !gravity_reg_explicit) {
             cfg.gravity_reg = 0.02f;

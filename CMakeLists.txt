@@ -14,6 +14,7 @@ option(INSTANTGS_BUILD_VIEWER "Build native Metal viewer (requires GLFW3)" ON)
 option(INSTANTGS_BUILD_CLI "Build standalone native training CLI" ON)
 option(INSTANTGS_BUILD_TESTS "Build C++ Metal verification tests" ON)
 option(INSTANTGS_USE_COLMAP_SPARSE "Build built-in Metal SfM CLI (instantgs-sfm-metal) using ColmapSparse" ON)
+option(INSTANTGS_PARALLEL_SFM "Pipeline pair verification with a compatible ColmapSparse macOS source build" ON)
 set(INSTANTGS_COLMAP_SPARSE_DIR "" CACHE PATH "Optional path to colmap-metal checkout or ColmapSparse.xcframework")
 
 # Compile Metal shaders into a single metallib placed alongside executables.
@@ -364,6 +365,7 @@ if(INSTANTGS_BUILD_CLI)
 
     # Optional built-in Metal SfM CLI (ColmapSparse from lanxinger/colmap-metal).
     set(COLMAP_SPARSE_FOUND OFF)
+    set(_cs_source_root "")
     if(INSTANTGS_USE_COLMAP_SPARSE)
         set(_cs_roots "")
         if(INSTANTGS_COLMAP_SPARSE_DIR)
@@ -379,6 +381,7 @@ if(INSTANTGS_BUILD_CLI)
         foreach(_r ${_cs_roots})
             if(EXISTS "${_r}/build-ios/slices/macosx-arm64/lib/libColmapSparseNative.a" AND
                EXISTS "${_r}/build-ios/slices/macosx-arm64/resources/sift.metallib")
+                set(_cs_source_root "${_r}")
                 set(COLMAP_SPARSE_LIB "${_r}/build-ios/slices/macosx-arm64/lib/libColmapSparseNative.a")
                 set(COLMAP_SPARSE_INCLUDE_DIR "${_r}/build-ios/slices/macosx-arm64/include")
                 set(COLMAP_SPARSE_METALLIB "${_r}/build-ios/slices/macosx-arm64/resources/sift.metallib")
@@ -413,12 +416,16 @@ if(INSTANTGS_BUILD_CLI)
         add_executable(instantgs-sfm-metal
             metal/cli/sfm_metal_main.mm
         )
+        if(INSTANTGS_PARALLEL_SFM AND _cs_source_root)
+            include(metal/patches/ColmapSparse.cmake)
+            instantgs_enable_parallel_sfm("${_cs_source_root}")
+        endif()
         target_include_directories(instantgs-sfm-metal PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}"
             "${COLMAP_SPARSE_INCLUDE_DIR}"
         )
         target_compile_options(instantgs-sfm-metal PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
-        target_link_libraries(instantgs-sfm-metal PRIVATE
+        set(_sfm_libraries
             instantgs_metal
             "${COLMAP_SPARSE_LIB}"
             sqlite3
@@ -429,6 +436,16 @@ if(INSTANTGS_BUILD_CLI)
             "-framework Metal"
             "-framework UniformTypeIdentifiers"
         )
+        target_link_libraries(instantgs-sfm-metal PRIVATE ${_sfm_libraries})
+        if(INSTANTGS_BUILD_TESTS AND TARGET instantgs_colmap_bridge)
+            add_executable(instantgs-sfm-matching-test metal/tests/test_sfm_matching.mm)
+            target_compile_options(instantgs-sfm-matching-test PRIVATE -fobjc-arc)
+            target_include_directories(instantgs-sfm-matching-test PRIVATE "${COLMAP_SPARSE_INCLUDE_DIR}")
+            target_link_libraries(instantgs-sfm-matching-test PRIVATE instantgs_colmap_bridge ${_sfm_libraries})
+            add_test(NAME instantgs-sfm-matching-test
+                COMMAND instantgs-sfm-matching-test "${CMAKE_CURRENT_BINARY_DIR}/sift.metallib")
+            set_tests_properties(instantgs-sfm-matching-test PROPERTIES TIMEOUT 60)
+        endif()
     else()
         message(STATUS "ColmapSparse Metal SfM: disabled (ColmapSparse.xcframework not found)")
     endif()
@@ -526,14 +543,28 @@ if(INSTANTGS_BUILD_STUDIO)
     if(INSTANTGS_BUILD_GOSSAMER)
         set(_camera_dir "${CMAKE_CURRENT_SOURCE_DIR}/metal/gossamer")
         set(_camera_bin "${CMAKE_CURRENT_BINARY_DIR}/instantgs-gossamer")
+        set(_matcher_shader "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/Shaders/DescriptorMatcher.metal")
         add_custom_command(
-            OUTPUT "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md"
+            OUTPUT "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md" "${_matcher_shader}"
             COMMAND bash "${_camera_dir}/build_camera.sh" "${CMAKE_CURRENT_BINARY_DIR}"
             DEPENDS "${_camera_dir}/build_camera.sh" "${_camera_dir}/PlinthCamera.swift"
                 "${_camera_dir}/CameraReport.swift" "${_camera_dir}/NOTICE.md"
+                "${_camera_dir}/DescriptorMatcher.swift" "${_camera_dir}/DescriptorMatcher.metal"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-camera.patch"
             COMMENT "Building Gossamer camera helper" VERBATIM)
-        add_custom_target(instantgs-gossamer-helper DEPENDS "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md")
+        add_custom_target(instantgs-gossamer-helper DEPENDS "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md" "${_matcher_shader}")
+        if(INSTANTGS_BUILD_TESTS)
+            set(_descriptor_test "${CMAKE_CURRENT_BINARY_DIR}/instantgs-metal-descriptor-test")
+            add_custom_command(OUTPUT "${_descriptor_test}"
+                COMMAND xcrun -sdk macosx swiftc -swift-version 6 -parse-as-library -O
+                    "${_camera_dir}/DescriptorMatcher.swift" "${CMAKE_CURRENT_SOURCE_DIR}/metal/tests/test_descriptors.swift"
+                    -o "${_descriptor_test}"
+                DEPENDS "${_camera_dir}/DescriptorMatcher.swift" "${CMAKE_CURRENT_SOURCE_DIR}/metal/tests/test_descriptors.swift"
+                VERBATIM)
+            add_custom_target(instantgs-descriptor-tests ALL DEPENDS "${_descriptor_test}")
+            add_dependencies(instantgs-descriptor-tests instantgs-gossamer-helper)
+            add_test(NAME instantgs-metal-descriptor-test COMMAND "${_descriptor_test}" "${_matcher_shader}")
+        endif()
     endif()
     add_library(instantgs_studio_bridge STATIC
         metal/studio/Bridge/IGSStudioEngine.mm

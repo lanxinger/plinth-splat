@@ -31,6 +31,12 @@ struct ColmapView {
     std::string stem;                   // filename without extension (cameras.json img_name)
     std::string image_path;
     std::string mask_path;
+    // Nonempty only for an unreliable automatic mask. These cells supply
+    // interior training samples, never positive or negative silhouette labels.
+    static constexpr uint32_t support_side = 64;
+    std::vector<uint8_t> interior_support;
+    bool vision_mask_missing = false;
+    bool skip_silhouette() const { return vision_mask_missing || !interior_support.empty(); }
     SilhouetteTarget silhouette_target(const MetalBuffer* mask, uint32_t valid_count) const;
     uint32_t width = 0;
     uint32_t height = 0;
@@ -101,6 +107,7 @@ struct SceneLoadOptions {
     bool exif_exposure = false;         // Wave 23: normalize exposure drift using EXIF EV100 tags
     bool gpu_image_prep = true;         // Wave 25: Metal 4.1 GPU RGBA->CHW, undistortion & 2x mip gen
     size_t image_cache_mb = 0;          // 0 = keep full-res in RAM; >0 = release full-res after mips and stream via ViewImageCache
+    bool recover_vision_masks = false;  // Transparent object training only
     std::function<bool()> should_cancel;  // Checked between image decodes in Studio.
 };
 
@@ -189,9 +196,9 @@ private:
     std::unordered_map<const ColmapView*, std::list<std::pair<const ColmapView*, std::shared_ptr<Entry>>>::iterator> map_;
 };
 
-// Shared COLMAP sparse layout resolver (prefers sparse/0, falls back to sparse/).
+// Opening a dataset explicitly can use a partial model. Automatic reuse for a
+// photo selection additionally requires an exact match and usable sparse points.
 bool resolve_colmap_sparse_dir(const std::string& root_dir, std::string& out_sparse_dir, bool& out_is_binary);
-
 struct ExistingReconstruction {
     std::string sparse_dir;
     size_t views = 0;

@@ -1,71 +1,28 @@
 import CoreMedia
 import CoreML
 import Foundation
+import ImageIO
+import Metal
+import UniformTypeIdentifiers
 
 @main
 struct PreparationTests {
     static func main() throws {
+        testPresets()
+        testMatchingScope()
         try testCameraOutputs()
         testPhotoDiagnostics()
         try testThumbnailCache()
         try testVideoMotion()
+        try testMaskWriter()
+        try testParallelStaging()
+        try testMaskPrefetch()
+        try testMatchRows()
         try testGossamer()
+        try testFisheyeConsensus()
+        try testCameraReuse()
+        testDepthPercentile()
         print("Image preparation tests passed")
-    }
-
-    static func testGossamer() throws {
-        var p = PreprocessOptions()
-        func uses(_ n: Int, ordered: Bool = false, wide: Bool = false) -> Bool {
-            p.shouldTryGossamer(imageCount: n, ordered: ordered, isWideRig: wide)
-        }
-        precondition(!uses(32) && uses(33) && uses(256) && !uses(257))
-        p.sfmRefinePrincipalPoint = false
-        precondition(!uses(84))
-        p.sfmRefinePrincipalPoint = true
-        p.sfmMatcher = .visionPairs
-        precondition(!uses(84))
-        p.sfmMatcher = .auto
-        p.poseBackend = .colmapSparse
-        precondition(!uses(84))
-        p.poseBackend = .gossamer
-        precondition(!uses(2) && uses(3) && uses(16) && uses(256) && !uses(257))
-        precondition(!uses(84, ordered: true) && !uses(84, wide: true))
-        p.turntableMode = true
-        precondition(!uses(84))
-
-        func accepts(_ n: Int = 95, minimum: Int = 50, points: Int = 5000,
-                     error: Double = 0.4, low: Int = 80, median: Int = 150) -> Bool {
-            let r = GossamerCameraReport(input: 100, registered: n, points: points,
-                                         medianError: error, minSupport: low, medianSupport: median,
-                                         missing: (n..<100).map { "photo_\($0).jpg" })
-            return r.rejection(imageCount: 100, minimum: minimum) == nil
-        }
-        precondition(accepts() && accepts(100, minimum: 100))
-        precondition(!accepts(94) && !accepts(99, minimum: 100))
-        precondition(!accepts(points: 99) && !accepts(low: 29) && !accepts(median: 99))
-        precondition(!accepts(error: .nan) && !accepts(error: 1.51) && !accepts(error: -1))
-        let kind = CoreMLModelKind.gossamer
-        precondition(kind.requiresLicenseAcceptance && kind.expectedSHA256.count == 64)
-        precondition(kind.installFileName != CoreMLModelKind.vggtmu.installFileName)
-        let fm = FileManager.default
-        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let images = dir.appendingPathComponent("images")
-        try fm.createDirectory(at: images, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: dir) }
-        let source = images.appendingPathComponent("input.jpg")
-        try Data([0, 1, 2]).write(to: source)
-        precondition(!NativeCoreMLRunner.isValidModel(kind, at: source))
-        do {
-            _ = try NativeCapturePipeline.runGossamer(workDir: dir, imageCount: 3, minimum: 2,
-                executable: URL(fileURLWithPath: "/usr/bin/false"), model: source,
-                cancelToken: NativePipelineCancelToken(), onStatus: { _ in }, onLog: { _ in }, onProgress: nil)
-            preconditionFailure("Accepted invalid model")
-        } catch {
-            precondition(error.localizedDescription.contains("checksum mismatch"))
-        }
-        let after = try fm.contentsOfDirectory(atPath: dir.path)
-        let unchanged = try Data(contentsOf: source)
-        precondition(after == ["images"] && unchanged == Data([0, 1, 2]))
     }
 
     static func testCameraOutputs() throws {
@@ -185,6 +142,509 @@ struct PreparationTests {
             } catch {
                 precondition(error.localizedDescription.contains(cancelled ? "Cancelled" : movie.lastPathComponent))
             }
+        }
+    }
+
+    static func testParallelStaging() throws {
+        guard let helper = NativeCapturePipeline.findBundledBinary("instantgs-heic-extract") else { return }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.png")
+        try NativeCoreMLRunner.saveGrayscalePNG(Array(0...255), width: 16, height: 16, to: source)
+        func run(_ name: String, parallel: Bool, fail: Bool = false) throws -> [Data] {
+            let dir = root.appendingPathComponent(name)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let files = (0..<13).map { dir.appendingPathComponent("img_\($0).jpg") }
+            let items = files.enumerated().map { i, file in
+                ["src": fail && i == 7 ? dir.appendingPathComponent("absent.png").path : source.path,
+                 "dst_image": file.path, "stem": "img_\(i)"]
+            }
+            let manifest = dir.appendingPathComponent("jobs.json")
+            let meta = dir.appendingPathComponent("meta.json")
+            try JSONSerialization.data(withJSONObject: items).write(to: manifest)
+            let rc = try NativeCapturePipeline.runSubprocess(executable: helper,
+                arguments: ["--batch-manifest", manifest.path, "--out-meta", meta.path] + (parallel ? ["--parallel"] : []),
+                cancelToken: NativePipelineCancelToken())
+            if fail {
+                precondition(rc != 0 && !fm.fileExists(atPath: meta.path))
+                return []
+            }
+            precondition(rc == 0)
+            return try (files + [meta]).map { try Data(contentsOf: $0) }
+        }
+        let serial = try run("serial", parallel: false)
+        let parallel = try run("parallel", parallel: true)
+        precondition(serial == parallel)
+        _ = try run("failed", parallel: true, fail: true)
+    }
+
+    static func testMaskPrefetch() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let scratch = root.appendingPathComponent("trial")
+        let output = root.appendingPathComponent("ready")
+        defer { try? fm.removeItem(at: root) }
+        let masks = NativeCapturePipeline.VisionMaskPrefetch { _ in
+            try fm.createDirectory(at: scratch, withIntermediateDirectories: true)
+            for name in ["kept", "dropped"] {
+                try Data([1]).write(to: scratch.appendingPathComponent(name + ".png"))
+            }
+            return scratch
+        }
+        try masks.publish(to: output, excluding: [root.appendingPathComponent("dropped.jpg")])
+        let contents = try fm.contentsOfDirectory(atPath: output.path)
+        precondition(contents == ["kept.png"])
+        let stopped = DispatchSemaphore(value: 0)
+        let cancelled = NativeCapturePipeline.VisionMaskPrefetch { stop in
+            while !stop() { Thread.sleep(forTimeInterval: 0.001) }
+            stopped.signal()
+            throw NativePipelineError.message("cancelled")
+        }
+        cancelled.cancelAndWait()
+        precondition(stopped.wait(timeout: .now()) == .success)
+        do {
+            try cancelled.publish(to: scratch, excluding: [])
+            preconditionFailure("Published a cancelled mask job")
+        } catch {
+            precondition(!fm.fileExists(atPath: scratch.path))
+        }
+    }
+
+    static func testMatchRows() throws {
+        #if arch(arm64)
+        guard let helper = NativeCapturePipeline.findBundledBinary("instantgs-gossamer") else { return }
+        let dir = helper.deletingLastPathComponent().appendingPathComponent("Gossamer/Shaders")
+        let source = try ["Common", "Matching"].map {
+            try String(contentsOf: dir.appendingPathComponent($0 + ".metal"), encoding: .utf8)
+        }.joined(separator: "\n")
+        let device = MTLCreateSystemDefaultDevice()!
+        let library = try device.makeLibrary(source: source, options: nil)
+        let pipeline = try device.makeComputePipelineState(function: library.makeFunction(name: "bestInRow")!)
+        let queue = device.makeCommandQueue()!
+        precondition(pipeline.threadExecutionWidth == 32)
+        struct Match { var index: UInt32; var best, second: Float }
+        // Odd row counts, incomplete four-column packs, tied scores in different
+        // lanes and a runner-up in the same lane as the winner.
+        for width in [1, 3, 5, 127, 128, 129, 263, 8192] {
+            var data = [Float16](repeating: 0.25, count: 3 * width)
+            data[width - 1] = 1
+            data[width] = 1
+            data[2 * width - 1] = 1
+            if width > 128 { data[2 * width + 128] = 0.75 }
+            data[2 * width] = 1
+            let input = device.makeBuffer(bytes: data, length: data.count * 2, options: .storageModeShared)!
+            let output = device.makeBuffer(length: 3 * MemoryLayout<Match>.stride, options: .storageModeShared)!
+            let list = device.makeBuffer(length: 12, options: .storageModeShared)!
+            let counter = device.makeBuffer(length: 4, options: .storageModeShared)!
+            counter.contents().storeBytes(of: UInt32(0), as: UInt32.self)
+            let buffer = queue.makeCommandBuffer()!
+            let encoder = buffer.makeComputeCommandEncoder()!
+            var size = SIMD2<UInt32>(3, UInt32(width))
+            var limits = SIMD2<Float>(0.8, 0.85) * 1.001
+            encoder.setComputePipelineState(pipeline)
+            encoder.setBuffer(input, offset: 0, index: 0)
+            encoder.setBytes(&size, length: 8, index: 1)
+            encoder.setBuffer(output, offset: 0, index: 2)
+            encoder.setBytes(&limits, length: 8, index: 4)
+            encoder.setBuffer(list, offset: 0, index: 5)
+            encoder.setBuffer(counter, offset: 0, index: 6)
+            encoder.dispatchThreads(.init(width: 96, height: 1, depth: 1),
+                                    threadsPerThreadgroup: .init(width: 64, height: 1, depth: 1))
+            encoder.endEncoding()
+            buffer.commit()
+            buffer.waitUntilCompleted()
+            precondition(buffer.status == .completed)
+            let rows = output.contents().assumingMemoryBound(to: Match.self)
+            for i in 0..<3 {
+                let values = Array(data[i * width..<(i + 1) * width])
+                let ordered = values.sorted(by: >)
+                precondition(Int(rows[i].index) == values.firstIndex(of: ordered[0]))
+                precondition(rows[i].best == Float(ordered[0]) && rows[i].second == (width == 1 ? -1 : Float(ordered[1])))
+            }
+            precondition(counter.contents().load(as: UInt32.self) == (width == 1 ? 3 : 2))
+        }
+        #endif
+    }
+
+    static func testMaskWriter() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let writer = NativeCoreMLRunner.MaskWriter()
+        let pixels: [UInt8] = [255, 0, 0, 255]
+        let first = root.appendingPathComponent("first.png")
+        let second = root.appendingPathComponent("second.png")
+        try writer.submit(pixels, width: 2, height: 2, to: first)
+        try writer.submit(pixels, width: 2, height: 2, to: second)
+        precondition(fm.fileExists(atPath: first.path))
+        try writer.finish()
+        let a = try Data(contentsOf: first)
+        let b = try Data(contentsOf: second)
+        precondition(!a.isEmpty && a == b)
+        // The parent is an ordinary file. A deferred failure must prevent
+        // both further work and publication of a successful cache manifest.
+        try writer.submit(pixels, width: 2, height: 2, to: first.appendingPathComponent("bad.png"))
+        do {
+            try writer.finish()
+            preconditionFailure("Failed mask write was not surfaced")
+        } catch { }
+        do {
+            try writer.submit(pixels, width: 2, height: 2, to: second)
+            preconditionFailure("Accepted another mask after a write failure")
+        } catch { }
+    }
+
+    static func testGossamer() throws {
+        var p = PreprocessOptions()
+        func uses(_ n: Int, ordered: Bool = false, wide: Bool = false) -> Bool {
+            p.shouldTryGossamer(imageCount: n, ordered: ordered, isWideRig: wide)
+        }
+        precondition(!uses(15) && uses(16) && uses(32) && uses(33) && uses(256) && !uses(257))
+        precondition(!uses(16, ordered: true) && !uses(16, wide: true))
+        p.reuseReconstruction = false
+        precondition(uses(16) && uses(84))
+        p.apply(.balanced)
+        precondition(!uses(84))
+        p.apply(.maximumQuality)
+        precondition(!uses(84))
+        p.apply(.fast)
+        p.sfmRefinePrincipalPoint = false
+        precondition(!uses(84))
+        p.sfmRefinePrincipalPoint = true
+        p.sfmMatcher = .visionPairs
+        precondition(!uses(84))
+        p.sfmMatcher = .auto
+        p.poseBackend = .colmapSparse
+        precondition(!uses(84))
+        p.poseBackend = .gossamer
+        precondition(!uses(2) && uses(3) && uses(16) && uses(256) && !uses(257))
+        precondition(!uses(84, ordered: true) && !uses(84, wide: true))
+        p.turntableMode = true
+        precondition(!uses(84))
+        precondition(!p.canReuseReconstruction)
+
+        func accepts(_ n: Int = 95, of count: Int = 100, minimum: Int = 2, points: Int = 5000,
+                     error: Double = 0.4, low: Int = 80, median: Int = 150) -> Bool {
+            let r = GossamerCameraReport(input: count, registered: n, points: points,
+                                         medianError: error, minSupport: low, medianSupport: median,
+                                         missing: (n..<count).map { "photo_\($0).jpg" })
+            return r.rejection(imageCount: count, minimum: minimum) == nil
+        }
+        precondition(!accepts(14, of: 15) && accepts(15, of: 15))
+        precondition(accepts(15, of: 16) && !accepts(14, of: 16) && !accepts(15, of: 16, minimum: 16))
+        precondition(!accepts(15, of: 16, low: 29) && !accepts(15, of: 16, error: 1.51))
+        precondition(accepts(18, of: 19) && accepts(19, of: 20) && !accepts(18, of: 20))
+        precondition(!accepts(37, of: 39) && accepts(38, of: 40))
+        precondition(accepts() && accepts(100, minimum: 100))
+        precondition(!accepts(94) && !accepts(99, minimum: 100))
+        precondition(!accepts(points: 99) && !accepts(low: 29) && !accepts(median: 99))
+        precondition(!accepts(error: .nan) && !accepts(error: 1.51) && !accepts(error: -1))
+        let kind = CoreMLModelKind.gossamer
+        precondition(kind.requiresLicenseAcceptance && kind.expectedSHA256.count == 64)
+        precondition(kind.installFileName != CoreMLModelKind.vggtmu.installFileName)
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let images = dir.appendingPathComponent("images")
+        try fm.createDirectory(at: images, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let source = images.appendingPathComponent("input.jpg")
+        try Data([0, 1, 2]).write(to: source)
+        precondition(!NativeCoreMLRunner.isValidModel(kind, at: source))
+        do {
+            _ = try NativeCapturePipeline.runGossamer(workDir: dir, imageCount: 3, minimum: 2,
+                executable: URL(fileURLWithPath: "/usr/bin/false"), model: source,
+                cancelToken: NativePipelineCancelToken(), onStatus: { _ in }, onLog: { _ in }, onProgress: nil)
+            preconditionFailure("Accepted invalid model")
+        } catch {
+            precondition(error.localizedDescription.contains("checksum mismatch"))
+        }
+        let after = try fm.contentsOfDirectory(atPath: dir.path)
+        let unchanged = try Data(contentsOf: source)
+        precondition(after == ["images"] && unchanged == Data([0, 1, 2]))
+    }
+
+    static func testFisheyeConsensus() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let ctx = CGContext(data: nil, width: 256, height: 256, bitsPerComponent: 8,
+                            bytesPerRow: 256, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
+        func frame(_ i: Int, circular: Bool) {
+            let file = root.appendingPathComponent("\(i).png")
+            let dst = CGImageDestinationCreateWithURL(file as CFURL, UTType.png.identifier as CFString, 1, nil)!
+            ctx.setFillColor(gray: circular ? 0 : 1, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: 256, height: 256))
+            ctx.setFillColor(gray: 1, alpha: 1)
+            ctx.fillEllipse(in: CGRect(x: 24, y: 24, width: 208, height: 208))
+            CGImageDestinationAddImage(dst, ctx.makeImage()!, nil)
+            precondition(CGImageDestinationFinalize(dst))
+        }
+        for i in 0..<5 { frame(i, circular: i == 0) }
+        func projection() -> String {
+            IGSStudioEngine.probeProjection(atPath: root.path, allowHeuristic: true)["kind"] as! String
+        }
+        precondition(projection() == "flat")
+        frame(0, circular: false)
+        for i in 2..<5 { frame(i, circular: true) }
+        precondition(projection() == "fisheye")
+    }
+
+    static func testCameraReuse() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let photos = root.appendingPathComponent("images")
+        let sparse = root.appendingPathComponent("colmap/sparse/0")
+        let work = root.appendingPathComponent("out/sfm_work")
+        defer { try? fm.removeItem(at: root) }
+        for dir in [photos, sparse, work] { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+        let context = CGContext(data: nil, width: 64, height: 48, bitsPerComponent: 8,
+                                bytesPerRow: 64, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
+        func photo(_ name: String, lens: String = "") {
+            let file = photos.appendingPathComponent(name)
+            let dst = CGImageDestinationCreateWithURL(file as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
+            let props = [kCGImagePropertyExifDictionary: [kCGImagePropertyExifLensModel: lens]]
+            CGImageDestinationAddImage(dst, context.makeImage()!, props as CFDictionary)
+            precondition(CGImageDestinationFinalize(dst))
+        }
+        photo("a.jpg")
+        photo("b.jpg", lens: "8mm Fish-Eye")
+        let info = IGSStudioEngine.probeProjection(atPath: photos.path, allowHeuristic: true)
+        precondition(info["kind"] as? String == "fisheye")
+        photo("b.jpg")
+        let cameras = sparse.appendingPathComponent("cameras.txt")
+        let poses = sparse.appendingPathComponent("images.txt")
+        let points = sparse.appendingPathComponent("points3D.txt")
+        let camera = "1 OPENCV_FISHEYE 64 48 30 30 32 24 0 0 0 0\n"
+        let lines = "1 1 0 0 0 0 0 0 1 a.jpg\n20 20 1\n2 1 0 0 0 -1 0 0 1 b.jpg\n10 20 1\n"
+        try Data(camera.utf8).write(to: cameras)
+        try Data(lines.utf8).write(to: poses)
+        func detected() -> Bool { IGSStudioEngine.existingReconstruction(atPath: photos.path) != nil }
+        precondition(!detected())
+        try Data("1 0 0 3 120 90 60 0.1 1 0 2 0\n".utf8).write(to: points)
+        precondition(detected())
+        let selected = IGSStudioEngine.probeInput(atPath: photos.path)
+        precondition(selected.reconstructionKind == "COLMAP" && selected.projectionKind == "fisheye")
+        let parent = IGSStudioEngine.probeInput(atPath: root.path)
+        precondition(parent.kind == "COLMAP" && parent.hasSparsePoints && parent.viewCount == 2)
+        let token = NativePipelineCancelToken()
+        var options = PreprocessOptions()
+        options.autoMaskMode = .off
+        func reuse() throws -> NativePrepResult {
+            try NativeCapturePipeline.runNativePreparation(
+                src: photos, outDir: root.appendingPathComponent("out"), probeKind: "UnposedImages",
+                isVideo: false, preprocess: options, explicitMasksDir: "", invertMasks: false,
+                cancelToken: token, onStatus: { _ in }, onLog: { _ in })
+        }
+        let result = try reuse()
+        precondition(result.captureKind == "Existing+COLMAP" && result.registeredViews == 2)
+        precondition(result.datasetDir.standardizedFileURL.path == root.standardizedFileURL.path)
+        precondition(result.depthsDir == nil && result.depthMode == nil)
+
+        // Opening images/ must preserve the depth representation without re-running alignment.
+        let depths = root.appendingPathComponent("depths")
+        try fm.createDirectory(at: depths, withIntermediateDirectories: false)
+        let raster = depths.appendingPathComponent("a.npy")
+        let pixels = [Float](repeating: 2, count: 64 * 48)
+        try IGSStudioEngine.writeNpyFloat32(pixels.withUnsafeBytes { Data($0) }, width: 64, height: 48, toPath: raster.path)
+        let originalDepth = try Data(contentsOf: raster)
+        let meta = root.appendingPathComponent("plinth_meta.json")
+        func writeMetadata(metric: Bool, disparity: Bool) throws {
+            let frame = ["has_depth": true, "is_metric_depth": metric, "is_disparity": disparity]
+            let capture: [String: Any] = ["has_depth": true, "has_metric_depth": metric, "by_stem": ["a": frame]]
+            try JSONSerialization.data(withJSONObject: capture).write(to: meta)
+        }
+        func checkMode(_ expected: String) throws {
+            let reused = try reuse()
+            precondition(reused.depthsDir?.path == depths.path)
+            precondition(reused.depthMode == expected, "Expected \(expected), got \(reused.depthMode ?? "nil")")
+            let saved = try Data(contentsOf: root.appendingPathComponent("out/_prepared_dataset.json"))
+            let json = try JSONSerialization.jsonObject(with: saved) as? [String: Any]
+            precondition(json?["depth_mode"] as? String == expected)
+        }
+        try writeMetadata(metric: true, disparity: false)
+        try checkMode("metric")
+        // Even a metric sensor can have an unscaled solve. Its saved alignment result wins.
+        let prepared = root.appendingPathComponent("_prepared_dataset.json")
+        var saved = ["dataset_dir": root.path, "depths_dir": depths.path, "depth_mode": "pearson"]
+        try JSONSerialization.data(withJSONObject: saved).write(to: prepared)
+        try checkMode("pearson")
+        saved["dataset_dir"] = work.path
+        try JSONSerialization.data(withJSONObject: saved).write(to: prepared)
+        try checkMode("metric")
+        try writeMetadata(metric: false, disparity: false)
+        try checkMode("pearson")
+        try writeMetadata(metric: false, disparity: true)
+        try checkMode("pearson_disp")
+        let afterDepth = try Data(contentsOf: raster)
+        precondition(originalDepth == afterDepth)
+        try fm.removeItem(at: prepared)
+        // A copied Studio solve can retain its cache record without its parent manifest.
+        let cached = CameraReuse(input: "original", output: try CameraReuse.outputKey(root, cancel: token),
+                                 imageCount: 2, registeredViews: 2, depthMode: "inv", hasGravity: false, solver: "test")
+        let recordURL = root.appendingPathComponent(CameraReuse.filename)
+        try JSONEncoder().encode(cached).write(to: recordURL)
+        try checkMode("inv")
+        try fm.removeItem(at: meta)
+        try checkMode("pearson") // Changed outputs invalidate the record.
+        try fm.removeItem(at: recordURL)
+        let da3 = depths.appendingPathComponent(".da3_cache_manifest.json")
+        try Data("{}".utf8).write(to: da3)
+        try checkMode("pearson_disp")
+        try fm.removeItem(at: raster)
+        let empty = try reuse()
+        precondition(empty.depthsDir == nil && empty.depthMode == nil)
+        let after = try String(contentsOf: poses, encoding: .utf8)
+        precondition(after == lines)
+        photo("extra.jpg")
+        precondition(!detected())
+        try fm.removeItem(at: photos.appendingPathComponent("extra.jpg"))
+        for invalid in ["a.jpg", "../b.jpg", "missing.jpg"] {
+            try Data(lines.replacingOccurrences(of: "b.jpg", with: invalid).utf8).write(to: poses)
+            precondition(!detected())
+        }
+        try Data(lines.utf8).write(to: poses)
+        try Data(camera.replacingOccurrences(of: "64 48", with: "32 48").utf8).write(to: cameras)
+        precondition(!detected())
+        try fm.removeItem(at: sparse)
+        let tf = root.appendingPathComponent("transforms.json")
+        let matrix = [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]
+        for names in [["a.jpg"], ["a.jpg", "b.jpg"]] {
+            let frames = names.map { ["file_path": "images/" + $0, "transform_matrix": matrix] as [String: Any] }
+            let obj: [String: Any] = ["frames": frames, "fl_x": 42, "camera_model": "OPENCV_FISHEYE",
+                                      "depth_unit_scale_factor": 0.001]
+            try JSONSerialization.data(withJSONObject: obj).write(to: tf)
+            precondition(detected() == (names.count == 2))
+        }
+        let singular = root.appendingPathComponent("depth")
+        try fm.createDirectory(at: singular, withIntermediateDirectories: false)
+        try originalDepth.write(to: singular.appendingPathComponent("a.npy"))
+        let transforms = try reuse()
+        precondition(transforms.captureKind == "Existing+Transforms" && transforms.datasetDir.path == tf.path)
+        precondition(transforms.depthMode == "metric" && transforms.depthsDir?.path == singular.path)
+        var invalidMatrix = matrix
+        invalidMatrix[2] = invalidMatrix[0]
+        let invalidFrames = ["a.jpg", "b.jpg"].map {
+            ["file_path": "images/" + $0, "transform_matrix": invalidMatrix] as [String: Any]
+        }
+        let invalid: [String: Any] = ["frames": invalidFrames, "fl_x": 42]
+        try JSONSerialization.data(withJSONObject: invalid).write(to: tf)
+        precondition(!detected())
+        let signature = AlignmentSignature(preprocess: options, invertMasks: false)
+        precondition(options.canReuseReconstruction)
+        options.reuseReconstruction = false
+        precondition(!options.canReuseReconstruction && signature != AlignmentSignature(preprocess: options, invertMasks: false))
+        options.reuseReconstruction = true
+        options.lensMode = .normal
+        precondition(!options.canReuseReconstruction)
+        options.lensMode = .auto
+        let input = try CameraReuse.inputKey(photos, options: options, cancel: token)
+        options.apply(.balanced)
+        let balanced = try CameraReuse.inputKey(photos, options: options, cancel: token)
+        precondition(input == balanced)
+        options.apply(.maximumQuality)
+        let full = try CameraReuse.inputKey(photos, options: options, cancel: token)
+        precondition(input != full)
+        options.apply(.fast)
+        try Data("gravity".utf8).write(to: photos.appendingPathComponent("a_gravity.TXT"))
+        let changed = try CameraReuse.inputKey(photos, options: options, cancel: token)
+        precondition(input != changed)
+        let output = try CameraReuse.outputKey(work, cancel: token)
+        let record = CameraReuse(input: input, output: output, imageCount: 2, registeredViews: 2,
+                                 depthMode: nil, hasGravity: false, solver: "test")
+        try JSONEncoder().encode(record).write(to: work.appendingPathComponent(CameraReuse.filename))
+        precondition(CameraReuse.load(work, input: input, cancel: token) != nil)
+        precondition(CameraReuse.load(work, input: changed, cancel: token) == nil)
+        try Data("changed".utf8).write(to: work.appendingPathComponent("gravity.json"))
+        precondition(CameraReuse.load(work, input: input, cancel: token) == nil)
+    }
+
+    static func testPresets() {
+        var options = PreprocessOptions()
+        precondition(options.imagePreparationPreset == .fast)
+        precondition(options.limitVisionPairs && options.limitSIFTFeatures)
+        precondition(options.maskBackend == .appleVision && options.monoDepthMode == .off)
+
+        options.apply(.balanced)
+        precondition(options.imagePreparationPreset == .balanced)
+        precondition(options.limitVisionPairs && options.limitSIFTFeatures)
+        precondition(options.maskBackend == .birefnet && options.monoDepthMode == .auto)
+
+        func signature() -> AlignmentSignature {
+            AlignmentSignature(preprocess: options, invertMasks: false)
+        }
+        let balanced = signature()
+        options.limitVisionPairs = false
+        precondition(options.imagePreparationPreset == nil && signature() != balanced)
+        options.limitVisionPairs = true
+        options.limitSIFTFeatures = false
+        precondition(options.imagePreparationPreset == nil && signature() != balanced)
+
+        options.apply(.maximumQuality)
+        precondition(options.imagePreparationPreset == .maximumQuality)
+        precondition(!options.limitVisionPairs && !options.limitSIFTFeatures)
+        precondition(options.maskBackend == .birefnet && options.monoDepthMode == .auto)
+        options.apply(.balanced)
+        precondition(signature() == balanced)
+
+        options.sfmMatcher = .sequential
+        precondition(options.imagePreparationPreset == nil)
+        options.sfmMatcher = .auto
+        options.poseBackend = .vggtmuHybrid
+        precondition(options.imagePreparationPreset == nil)
+        options.autoMaskMode = .off  // Environment capture
+        options.photoMaxFrames = 75
+        options.apply(.fast)
+        precondition(options.imagePreparationPreset == .fast)
+        precondition(options.poseBackend == .auto && options.sfmMatcher == .auto)
+        precondition(options.limitVisionPairs && options.limitSIFTFeatures)
+        precondition(options.maskBackend == .appleVision && options.monoDepthMode == .off)
+        precondition(options.autoMaskMode == .off && options.photoMaxFrames == 75)
+        options.maskBackend = .birefnet
+        precondition(options.imagePreparationPreset == nil)
+        options.monoDepthMode = .auto
+        precondition(options.imagePreparationPreset == .balanced)
+    }
+
+    static func testMatchingScope() {
+        var options = PreprocessOptions()
+        func eligible(_ count: Int, ordered: Bool = false, wide: Bool = false) -> Bool {
+            options.canLimitVisionMatching(imageCount: count, ordered: ordered, isWideRig: wide)
+        }
+        precondition(!eligible(32) && eligible(33) && eligible(256) && !eligible(257))
+        precondition(!eligible(82, ordered: true) && !eligible(82, wide: true))
+        options.turntableMode = true
+        precondition(!eligible(82))
+        options.turntableMode = false
+        for backend in PoseBackend.allCases {
+            options.poseBackend = backend
+            for matcher in SfMMatcher.allCases {
+                options.sfmMatcher = matcher
+                let expected = [.auto, .colmapSparse].contains(backend) && [.auto, .visionPairs].contains(matcher)
+                precondition(eligible(82) == expected)
+            }
+        }
+    }
+
+    static func testDepthPercentile() {
+        func check(_ input: [Float]) {
+            let valid = input.filter { $0.isFinite && $0 > 0 }.sorted()
+            let expected: Float = valid.isEmpty ? 1 : valid[valid.count / 100]
+            precondition(NativeCoreMLRunner.positiveDepthP1(input).bitPattern == expected.bitPattern)
+        }
+        check([])
+        check([.nan, .infinity, -.infinity, -1, 0, -0.0])
+        check([.leastNonzeroMagnitude, .greatestFiniteMagnitude, .infinity, .nan])
+        var seed: UInt32 = 7478
+        for count in [1, 2, 43, 99, 100, 101, 200, 1_000, 10_000, 100_000, 2_000_000] {
+            check(Array(repeating: 1, count: count))
+            check((0..<count).map { _ in
+                seed = 1664525 &* seed &+ 1013904223
+                return Float(bitPattern: seed)
+            })
+            check((0..<count).map { Float(bitPattern: 1 + UInt32($0 % 17)) })
         }
     }
 }

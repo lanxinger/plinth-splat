@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <vector>
 
@@ -239,6 +240,103 @@ static bool write_jpeg_with_exif(const fs::path& path, uint8_t gray_val, double 
     return ok;
 }
 
+static bool test_vision_mask_recovery() {
+    using namespace igs_metal;
+    std::printf("Testing automatic masks against training-only foreground support...\n");
+    const auto root = fs::temp_directory_path() / NSUUID.UUID.UUIDString.UTF8String;
+    const auto images = root / "images", masks = root / "masks", sparse = root / "sparse";
+    fs::create_directories(images);
+    fs::create_directories(masks);
+    fs::create_directories(sparse);
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
+    } cleanup{root};
+    constexpr int w = 256;
+    auto write = [&](const fs::path& file, int lo, int hi) {
+        std::vector<uint8_t> pixels(w * w);
+        for (int y = lo; y < hi; ++y) std::fill_n(pixels.data() + w*y + lo, hi-lo, 255);
+        auto space = CGColorSpaceCreateDeviceGray();
+        auto bitmap = CGBitmapContextCreate(pixels.data(), w, w, 8, w, space, kCGImageAlphaNone);
+        auto image = CGBitmapContextCreateImage(bitmap);
+        auto url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:file.c_str()]];
+        auto dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
+                                                    (__bridge CFStringRef)UTTypePNG.identifier, 1, nullptr);
+        CGImageDestinationAddImage(dest, image, nullptr);
+        const bool ok = CGImageDestinationFinalize(dest);
+        CFRelease(dest);
+        CGImageRelease(image);
+        CGContextRelease(bitmap);
+        CGColorSpaceRelease(space);
+        return ok;
+    };
+    std::ofstream(sparse / "cameras.txt") << "1 PINHOLE 256 256 128 128 127.5 127.5\n";
+    std::ofstream poses(sparse / "images.txt"), points(sparse / "points3D.txt");
+    for (int y = 0; y < 24; ++y) {
+        for (int x = 0; x < 24; ++x) {
+            points << 1+x+y*24 << " " << (x-11.5)/8 << " " << (y-11.5)/8 << " 0 255 255 255 0\n";
+        }
+    }
+    points.close();
+    auto map = [NSMutableDictionary dictionary];
+    for (int i = 0; i < 13; ++i) {
+        auto name = std::to_string(100+i) + ".png";
+        poses << i+1 << " 1 0 0 0 " << (i-6)*0.01 << " 0 4 1 " << name << "\n\n";
+        if (!write(images/name, 0, w)) return false;
+        // Two held-out views have full masks too. Only the training camera
+        // with a failed detection and the wrong corner subject need repair.
+        const bool full = i == 0 || i == 8 || i == 1;
+        if (!write(masks/name, full || i == 2 ? 0 : 64, full ? w : (i == 2 ? 32 : 192))) return false;
+        map[[NSString stringWithUTF8String:(images/name).c_str()]] = [NSString stringWithUTF8String:name.c_str()];
+    }
+    poses.close();
+    auto manifest = masks / ".birefnet_cache_manifest.json";
+    auto json = [NSJSONSerialization dataWithJSONObject:@{@"mask_map":map, @"config":@{@"backend":@"apple_vision"}}
+                                               options:0 error:nil];
+    if (![json writeToFile:[NSString stringWithUTF8String:manifest.c_str()] atomically:YES]) return false;
+    MetalContext ctx("build/instantgs_metal.metallib");
+    SceneLoadOptions opts{};
+    opts.eval_split = true;
+    opts.masks_dir = masks.string();
+    opts.recover_vision_masks = true;
+    for (int streaming : {0, 1}) {
+        opts.image_cache_mb = streaming;
+        opts.gpu_image_prep = !streaming;
+        auto scene = load_scene(ctx, root.string(), opts);
+        if (scene.train_views.size() != 11 || scene.test_views.size() != 2) return false;
+        for (const auto& v : scene.test_views) if (v.skip_silhouette()) return false;
+        ViewImageCache cache(1024 * 1024);
+        for (const auto& v : scene.train_views) {
+            const bool repaired = v.id == 1 || v.id == 2;
+            if (v.interior_support.empty() == repaired) return false;
+            auto h = cache.acquire_full_res(ctx, v);
+            if (!h.mask || !h.valid_pixels || h.valid_pixels >= w*w/2) return false;
+            if (!h.mask->data_as<uint8_t>()[128*w+128] || h.mask->data_as<uint8_t>()[0]) return false;
+            if (!v.mask_chw_quarter.data_as<uint8_t>()[32*64+32]) return false;
+            if (bool(v.silhouette_target(h.mask, h.valid_pixels).mask) == repaired) return false;
+        }
+    }
+    // Too few points to localize the subject. A failed automatic mask must
+    // never tell the optimizer to fill the entire image with opaque splats.
+    std::ofstream(sparse / "points3D.txt") << "1 0 0 0 255 255 255 0\n";
+    {
+        auto scene = load_scene(ctx, root.string(), opts);
+        const auto& v = scene.train_views.front();
+        if (!v.vision_mask_missing || !v.interior_support.empty() ||
+            v.silhouette_target(&v.mask_chw_half, v.valid_pixels_half).mask) return false;
+        if (scene.train_views[1].skip_silhouette()) return false;
+    }
+    // Both an explicit opt-out and an ordinary user mask folder must preserve the input.
+    for (bool enabled : {false, true}) {
+        if (enabled) fs::remove(manifest);
+        opts.recover_vision_masks = enabled;
+        auto scene = load_scene(ctx, root.string(), opts);
+        for (const auto& v : scene.train_views) if (v.skip_silhouette()) return false;
+    }
+    std::printf("  PASS: bad Vision masks use interior samples, including streamed images and mips.\n");
+    return true;
+}
+
 static uint8_t lin_to_srgb_u8(float lin) {
     const float s = (lin <= 0.0031308f) ? (12.92f * lin) : (1.055f * std::pow(lin, 1.0f / 2.4f) - 0.055f);
     return static_cast<uint8_t>(std::clamp(std::lround(s * 255.0f), 0l, 255l));
@@ -396,6 +494,7 @@ static bool test_turntable_mp4_export() {
 int main() {
     @autoreleasepool {
         if (!test_visual_hull_culling()) return 1;
+        if (!test_vision_mask_recovery()) return 1;
         if (!test_exif_exposure_compensation()) return 1;
         if (!test_turntable_mp4_export()) return 1;
         std::printf("\nAll Wave 23 tests PASSED!\n");

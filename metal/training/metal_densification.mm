@@ -721,8 +721,13 @@ DensityEventStats DensityManager::run_visual_hull_prune(
 
     // Gather indices of masked views, evenly sampled up to max_views.
     std::vector<size_t> masked_idx;
+    size_t unreliable = 0;
     for (size_t i = 0; i < views.size(); ++i) {
         const auto& view = views[i];
+        if (view.skip_silhouette()) {
+            ++unreliable;
+            continue;
+        }
         // Lens undistortion can create a validity mask even for an unmasked scene.
         if (view.has_mask && (!view.needs_undistort || !view.mask_path.empty() || view.use_alpha_mask))
             masked_idx.push_back(i);
@@ -802,7 +807,9 @@ DensityEventStats DensityManager::run_visual_hull_prune(
     // Missing coverage in a subset is inconclusive. Only require multi-view
     // support when a complete, densely photographed object has been checked.
     uint32_t min_support = 0;
-    if (full_pass && sampled == views.size() && sampled >= 8) {
+    // The full object pass still needs a majority of measured outlines.
+    // Generated interior cells never count as a camera vote.
+    if (full_pass && sampled + unreliable == views.size() && sampled > unreliable && sampled >= 8) {
         // Adapt to camera overlap: sparse captures may only see each surface twice.
         std::vector<size_t> histogram(sampled + 1);
         for (auto v : votes) ++histogram[v.visible - v.outside];

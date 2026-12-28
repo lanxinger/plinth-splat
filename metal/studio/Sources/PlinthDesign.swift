@@ -470,6 +470,7 @@ struct PlinthSegmentedPicker<Value: Hashable>: View {
     let items: [Value]
     let label: (Value) -> String
     var compact: Bool = false
+    var fitLabels: Bool = false
 
     var body: some View {
         HStack(spacing: 2) {
@@ -484,6 +485,8 @@ struct PlinthSegmentedPicker<Value: Hashable>: View {
                         .font(PlinthDesign.bodyMediumFont(compact ? 10.5 : 11.5))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
+                        .fixedSize(horizontal: fitLabels, vertical: false)
+                        .padding(.horizontal, fitLabels ? 6 : 0)
                         .foregroundStyle(isSelected ? Color.white : PlinthDesign.secondaryText)
                         .frame(maxWidth: .infinity)
                         .frame(height: compact ? 22 : 26)

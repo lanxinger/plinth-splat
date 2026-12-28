@@ -130,7 +130,66 @@ int run_probe(const std::string& target) {
     return write_json("", out) ? 0 : 1;
 }
 
-int run_batch(const std::string& manifest_path, const std::string& out_meta_path, int quality) {
+// Each staging job owns its input, ImageIO objects and output paths. Only the
+// caller updates the shared counts and the manifest, in the original order.
+NSDictionary* stage_photo(NSDictionary* e, int quality) {
+    NSString* srcNS = e[@"src"];
+    NSString* dstImgNS = e[@"dst_image"];
+    NSString* dstDepNS = e[@"dst_depth"];
+    NSString* stemNS = e[@"stem"];
+
+    const std::string src = [srcNS UTF8String];
+    const std::string dst_img = [dstImgNS isKindOfClass:[NSString class]] ? [dstImgNS UTF8String] : "";
+    const std::string dst_dep = [dstDepNS isKindOfClass:[NSString class]] ? [dstDepNS UTF8String] : "";
+    const bool copy_raw = [e[@"skip_image_write"] boolValue];
+
+    igs_metal::HeicCaptureMeta m{};
+    bool ok = false;
+    if (copy_raw) {
+        m = igs_metal::probe_heic_capture(src);
+        // Symlinked JPEG/PNG stays in raw (unrotated) sensor layout when decoded by ImageIO/COLMAP,
+        // so keep extracted depth, dimensions, and camera gravity in the exact same raw raster frame.
+        if (m.exif_orientation != 1) {
+            m.oriented_width = m.raw_width;
+            m.oriented_height = m.raw_height;
+            if (m.has_gravity) {
+                m.gravity_cam = igs_metal::device_gravity_to_opencv_camera(m.gravity_dev, 1);
+            }
+        }
+        ok = true;
+        if (!dst_dep.empty() && m.has_depth) {
+            uint32_t dw = 0u, dh = 0u;
+            std::vector<float> df32;
+            bool is_metric = false, is_disp = false;
+            if (igs_metal::extract_heic_depth_f32(src, /*apply_exif_orientation=*/false, dw, dh, df32, &is_metric, &is_disp) &&
+                igs_metal::write_npy_f32(dst_dep, df32.data(), dw, dh)) {
+                m.depth_width = dw;
+                m.depth_height = dh;
+                m.depth_is_metric = is_metric;
+                m.depth_is_disparity = is_disp;
+            } else {
+                m.has_depth = false;
+                m.depth_is_metric = false;
+            }
+        }
+    } else {
+        ok = igs_metal::export_oriented_jpeg_and_depth(src, dst_img, dst_dep, m, quality);
+    }
+    if (!ok) return nil;
+
+    NSString* finalStem = [stemNS isKindOfClass:[NSString class]]
+        ? stemNS
+        : [NSString stringWithUTF8String:fs::path(src).stem().string().c_str()];
+    NSString* imgName = !dst_img.empty()
+        ? [NSString stringWithUTF8String:fs::path(dst_img).filename().string().c_str()]
+        : [NSString stringWithUTF8String:fs::path(src).filename().string().c_str()];
+    NSString* depName = (!dst_dep.empty() && m.has_depth)
+        ? [NSString stringWithUTF8String:fs::path(dst_dep).filename().string().c_str()]
+        : nil;
+    return meta_to_dict(m, finalStem, imgName, depName);
+}
+
+int run_batch(const std::string& manifest_path, const std::string& out_meta_path, int quality, bool parallel) {
     NSURL* murl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:manifest_path.c_str()]];
     NSData* mdata = [NSData dataWithContentsOfURL:murl];
     if (!mdata) {
@@ -148,74 +207,38 @@ int run_batch(const std::string& manifest_path, const std::string& out_meta_path
     NSMutableDictionary* by_name = [NSMutableDictionary dictionary];
     size_t ok_count = 0, depth_count = 0, metric_count = 0, gravity_count = 0;
 
-    for (id obj in entries) {
-        @autoreleasepool {
-            if (![obj isKindOfClass:[NSDictionary class]]) continue;
-            NSDictionary* e = (NSDictionary*)obj;
-            NSString* srcNS = e[@"src"];
-            NSString* dstImgNS = e[@"dst_image"];
-            NSString* dstDepNS = e[@"dst_depth"];
-            NSString* stemNS = e[@"stem"];
-            if (![srcNS isKindOfClass:[NSString class]]) continue;
-
-            const std::string src = [srcNS UTF8String];
-            const std::string dst_img = [dstImgNS isKindOfClass:[NSString class]] ? [dstImgNS UTF8String] : "";
-            const std::string dst_dep = [dstDepNS isKindOfClass:[NSString class]] ? [dstDepNS UTF8String] : "";
-            const bool copy_raw = [e[@"skip_image_write"] boolValue];
-
-            igs_metal::HeicCaptureMeta m{};
-            bool ok = false;
-            if (copy_raw) {
-                m = igs_metal::probe_heic_capture(src);
-                // Symlinked JPEG/PNG stays in raw (unrotated) sensor layout when decoded by ImageIO/COLMAP,
-                // so keep extracted depth, dimensions, and camera gravity in the exact same raw raster frame.
-                if (m.exif_orientation != 1) {
-                    m.oriented_width = m.raw_width;
-                    m.oriented_height = m.raw_height;
-                    if (m.has_gravity) {
-                        m.gravity_cam = igs_metal::device_gravity_to_opencv_camera(m.gravity_dev, 1);
-                    }
+    // Studio supplies independent destinations in a private staging directory.
+    // Other manifests can depend on previous entries, so keep them serial by default.
+    constexpr size_t max_workers = 6;
+    NSProcessInfo* host = NSProcessInfo.processInfo;
+    const size_t workers = parallel ? std::clamp<size_t>(
+        std::min<size_t>(host.activeProcessorCount, host.physicalMemory / (4ull << 30)), 1, max_workers) : 1;
+    for (size_t start = 0; start < entries.count; start += workers) {
+        const size_t count = std::min<size_t>(workers, entries.count - start);
+        NSDictionary* __strong results[max_workers] = {};
+        auto* slots = results;
+        dispatch_apply(count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+            @autoreleasepool {
+                id obj = entries[start + i];
+                if ([obj isKindOfClass:[NSDictionary class]] && [obj[@"src"] isKindOfClass:[NSString class]]) {
+                    slots[i] = stage_photo(obj, quality);
                 }
-                ok = true;
-                if (!dst_dep.empty() && m.has_depth) {
-                    uint32_t dw = 0u, dh = 0u;
-                    std::vector<float> df32;
-                    bool is_metric = false, is_disp = false;
-                    if (igs_metal::extract_heic_depth_f32(src, /*apply_exif_orientation=*/false, dw, dh, df32, &is_metric, &is_disp) &&
-                        igs_metal::write_npy_f32(dst_dep, df32.data(), dw, dh)) {
-                        m.depth_width = dw;
-                        m.depth_height = dh;
-                        m.depth_is_metric = is_metric;
-                        m.depth_is_disparity = is_disp;
-                    } else {
-                        m.has_depth = false;
-                        m.depth_is_metric = false;
-                    }
-                }
-            } else {
-                ok = igs_metal::export_oriented_jpeg_and_depth(src, dst_img, dst_dep, m, quality);
             }
-            if (!ok) {
-                std::cerr << "instantgs-heic-extract: failed processing " << src << "\n";
+        });
+        for (size_t i = 0; i < count; ++i) {
+            NSDictionary* entry = results[i];
+            if (!entry) {
+                id obj = entries[start + i];
+                if (![obj isKindOfClass:[NSDictionary class]] || ![obj[@"src"] isKindOfClass:[NSString class]]) continue;
+                std::cerr << "instantgs-heic-extract: failed processing " << [obj[@"src"] UTF8String] << "\n";
                 return 1;
             }
             ++ok_count;
-            if (m.has_depth) ++depth_count;
-            if (m.depth_is_metric) ++metric_count;
-            if (m.has_gravity) ++gravity_count;
-
-            NSString* finalStem = [stemNS isKindOfClass:[NSString class]]
-                ? stemNS
-                : [NSString stringWithUTF8String:fs::path(src).stem().string().c_str()];
-            NSString* imgName = !dst_img.empty()
-                ? [NSString stringWithUTF8String:fs::path(dst_img).filename().string().c_str()]
-                : [NSString stringWithUTF8String:fs::path(src).filename().string().c_str()];
-            NSString* depName = (!dst_dep.empty() && m.has_depth)
-                ? [NSString stringWithUTF8String:fs::path(dst_dep).filename().string().c_str()]
-                : nil;
-            NSDictionary* entry = meta_to_dict(m, finalStem, imgName, depName);
-            by_stem[finalStem] = entry;
-            by_name[imgName] = entry;
+            if ([entry[@"has_depth"] boolValue]) ++depth_count;
+            if ([entry[@"is_metric_depth"] boolValue]) ++metric_count;
+            if ([entry[@"has_gravity"] boolValue]) ++gravity_count;
+            by_stem[entry[@"stem"]] = entry;
+            by_name[entry[@"image_name"]] = entry;
         }
     }
 
@@ -243,6 +266,7 @@ int main(int argc, char** argv) {
     @autoreleasepool {
         std::string probe_path, manifest_path, out_meta_path;
         int quality = 95;
+        bool parallel = false;
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             auto next = [&]() -> const char* {
@@ -258,17 +282,19 @@ int main(int argc, char** argv) {
                 manifest_path = next();
             } else if (a == "--out-meta") {
                 out_meta_path = next();
+            } else if (a == "--parallel") {
+                parallel = true;
             } else if (a == "--quality") {
                 quality = std::clamp(std::stoi(next()), 50, 100);
             } else if (a == "-h" || a == "--help") {
                 std::cout << "Usage:\n"
                           << "  instantgs-heic-extract --probe <file_or_dir>\n"
-                          << "  instantgs-heic-extract --batch-manifest <manifest.json> --out-meta <plinth_meta.json> [--quality 95]\n";
+                          << "  instantgs-heic-extract --batch-manifest <manifest.json> --out-meta <plinth_meta.json> [--quality 95] [--parallel] (independent outputs only)\n";
                 return 0;
             }
         }
         if (!probe_path.empty()) return run_probe(probe_path);
-        if (!manifest_path.empty()) return run_batch(manifest_path, out_meta_path, quality);
+        if (!manifest_path.empty()) return run_batch(manifest_path, out_meta_path, quality, parallel);
         std::cerr << "instantgs-heic-extract: specify --probe or --batch-manifest\n";
         return 1;
     }

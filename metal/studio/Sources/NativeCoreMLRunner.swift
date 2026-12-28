@@ -39,7 +39,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         case .da3Depth:
             return "Zero-LiDAR monocular depth supervision for regular photos and video (504px, Apache-2.0)."
         case .gossamer:
-            return "VGGT-μ weights for Gossamer’s Metal camera solver. Auto uses this for 33–256 ordinary photos with default matching settings. Built with DINOv3."
+            return "VGGT-μ weights for Gossamer’s Metal camera solver. Fast uses this for 16–256 ordinary photos. Built with DINOv3."
         case .vggtmu:
             return "Hybrid rough → exact cameras up to 256 photos (100 keyframes + Vision/SfM; MIT + Meta DINOv3 License)."
         }
@@ -794,7 +794,10 @@ enum NativeCoreMLRunner {
             if fm.fileExists(atPath: d.appendingPathComponent("images.txt").path) &&
                 fm.fileExists(atPath: d.appendingPathComponent("cameras.txt").path) { return true }
         }
-        return false
+        // Match the loader's preference for a verified nested sparse model
+        // over transforms.json when a capture contains both.
+        return fm.fileExists(atPath: root.appendingPathComponent("colmap/sparse").path) &&
+            IGSStudioEngine.existingReconstruction(atPath: root.path)?["sparse"] != nil
     }
 
     static func isPlinthSidecar(_ name: String) -> Bool {
@@ -1148,8 +1151,7 @@ enum NativeCoreMLRunner {
 
     static func saveGrayscalePNG(_ pixels: [UInt8], width: Int, height: Int, to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var buf = pixels
-        guard let provider = CGDataProvider(data: Data(bytes: &buf, count: buf.count) as CFData),
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
               let cg = CGImage(
                 width: width,
                 height: height,
@@ -1169,6 +1171,32 @@ enum NativeCoreMLRunner {
         CGImageDestinationAddImage(dest, cg, nil)
         if !CGImageDestinationFinalize(dest) {
             throw NativeCoreMLError.message("Failed finalizing PNG to \(url.path)")
+        }
+    }
+
+    // Hide PNG encoding behind the next Vision request. Keep at most one
+    // pending image, serialize error access and drain before publishing the cache.
+    final class MaskWriter: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "PlinthSplat.maskPNG", qos: .userInitiated)
+        private var failure: Error?
+
+        func submit(_ pixels: [UInt8], width: Int, height: Int, to url: URL) throws {
+            try finish()
+            queue.async { [self] in
+                do {
+                    try autoreleasepool {
+                        try saveGrayscalePNG(pixels, width: width, height: height, to: url)
+                    }
+                } catch {
+                    failure = error
+                }
+            }
+        }
+
+        func finish() throws {
+            try queue.sync {
+                if let failure { throw failure }
+            }
         }
     }
 
@@ -1244,6 +1272,19 @@ enum NativeCoreMLRunner {
         return try extract2DFloatPlane(from: outVal)
     }
 
+    static func captureMaskDirectory(in output: URL) -> URL {
+        output.appendingPathComponent("_birefnet_masks", isDirectory: true)
+    }
+
+    static func generateCaptureMasks(dataset: URL, output: URL, options: PreprocessOptions,
+                                     shouldCancel: () -> Bool, onStatus: (String) -> Void) throws -> URL {
+        try generateMasks(datasetURL: dataset, outDir: output, backend: options.maskBackend,
+                          coremlPath: options.maskCoremlPath, resolution: options.maskRes,
+                          threshold: options.maskThreshold, dilatePx: options.maskDilatePx,
+                          erodePx: options.maskErodePx, soft: false, shouldCancel: shouldCancel,
+                          onProgress: { _, _, message in onStatus(message) })
+    }
+
     static func generateMasks(
         datasetURL: URL,
         outDir: URL,
@@ -1263,7 +1304,7 @@ enum NativeCoreMLRunner {
         if images.isEmpty {
             throw NativeCoreMLError.message("No images found in \(datasetURL.path) for foreground masking")
         }
-        let maskDir = outDir.appendingPathComponent("_birefnet_masks", isDirectory: true)
+        let maskDir = captureMaskDirectory(in: outDir)
         try fm.createDirectory(at: maskDir, withIntermediateDirectories: true)
         let manifestURL = maskDir.appendingPathComponent(".birefnet_cache_manifest.json")
 
@@ -1377,6 +1418,8 @@ enum NativeCoreMLRunner {
 
         var recordedFrames: [String: [String: Any]] = [:]
         var maskMap: [String: String] = [:]
+        let writer = isVision ? MaskWriter() : nil
+        defer { try? writer?.finish() } // Also join pending writes on cancellation or error.
         let total = images.count
         var reused = 0
         for (idx, item) in images.enumerated() {
@@ -1438,13 +1481,18 @@ enum NativeCoreMLRunner {
             }
             if dilatePx > 0 { maskU8 = morphBox(maskU8, w: origW, h: origH, radius: dilatePx, dilate: true) }
             if erodePx > 0 { maskU8 = morphBox(maskU8, w: origW, h: origH, radius: erodePx, dilate: false) }
-            try saveGrayscalePNG(maskU8, width: origW, height: origH, to: dst)
+            if let writer {
+                try writer.submit(maskU8, width: origW, height: origH, to: dst)
+            } else {
+                try saveGrayscalePNG(maskU8, width: origW, height: origH, to: dst)
+            }
             recordedFrames[item.relStem] = sig
             maskMap[item.url.standardizedFileURL.resolvingSymlinksInPath().path] = "\(item.relStem).png"
             let label = (loadedModel != nil) ? "BiRefNet CoreML" : "Vision mask"
             onProgress(idx + 1, total, "\(label) \(idx + 1)/\(total)…")
         }
 
+        try writer?.finish()
         let manifest: [String: Any] = [
             "version": 1,
             "config": cfgDict,
@@ -1455,6 +1503,36 @@ enum NativeCoreMLRunner {
         try mData.write(to: manifestURL, options: .atomic)
         onProgress(total, total, reused == total ? "Reused \(total) cached masks" : "Generated \(total) masks (\(backendTag))")
         return maskDir
+    }
+
+    // Same rank as positives.sorted()[positives.count / 100]. Positive finite
+    // Float bit patterns are ordered as unsigned integers. Count high 16 bits,
+    // then count only low bits from the bucket containing the selected rank.
+    static func positiveDepthP1(_ depth: [Float]) -> Float {
+        let bins = 1 << 16
+        var high = [Int](repeating: 0, count: bins)
+        var count = 0
+        for v in depth where v.isFinite && v > 0 {
+            high[Int(v.bitPattern >> 16)] += 1
+            count += 1
+        }
+        guard count > 0 else { return 1 }
+        var rank = count / 100
+        var prefix = 0
+        while rank >= high[prefix] {
+            rank -= high[prefix]
+            prefix += 1
+        }
+        var low = [Int](repeating: 0, count: bins)
+        for v in depth where Int(v.bitPattern >> 16) == prefix && v.isFinite && v > 0 {
+            low[Int(v.bitPattern & 0xffff)] += 1
+        }
+        var suffix = 0
+        while rank >= low[suffix] {
+            rank -= low[suffix]
+            suffix += 1
+        }
+        return Float(bitPattern: UInt32((prefix << 16) | suffix))
     }
 
     static func generateDA3Depths(
@@ -1568,8 +1646,7 @@ enum NativeCoreMLRunner {
             }
             let res = try runDA3WithFallback(cgImage: cg)
             let full = resizeBilinear(res.data, srcW: res.width, srcH: res.height, dstW: cg.width, dstH: cg.height)
-            let positives = full.filter { $0.isFinite && $0 > 0 }.sorted()
-            let p1 = positives.isEmpty ? Float(1.0) : positives[max(0, positives.count / 100)]
+            let p1 = positiveDepthP1(full)
             let floor = max(Float(1e-4), p1 * 0.1)
             let disp: [Float] = full.map { v in
                 (v.isFinite && v > 0) ? (1.0 / max(v, floor)) : 0.0
@@ -1596,6 +1673,7 @@ enum NativeCoreMLRunner {
 
     struct VisionPairRetrievalResult {
         let pairs: [(String, String)]
+        let retryPairs: [(String, String)]
         let minDistByName: [String: Double]
         let keyframeIndices: [Int]
     }
@@ -1614,6 +1692,7 @@ enum NativeCoreMLRunner {
     static func computeVisionTopKPairs(
         imageURLs: [URL],
         topK: Int = 24,
+        retryTopK: Int = 0,
         maxKeyframes: Int = 0,
         shouldCancel: () -> Bool = { false },
         onProgress: ((Int, Int, String) -> Void)? = nil
@@ -1622,6 +1701,7 @@ enum NativeCoreMLRunner {
         guard n >= 2 else {
             return VisionPairRetrievalResult(
                 pairs: [],
+                retryPairs: [],
                 minDistByName: [:],
                 keyframeIndices: Array(0..<n)
             )
@@ -1643,7 +1723,8 @@ enum NativeCoreMLRunner {
             }
         }
 
-        let k = max(1, min(topK, n - 1))
+        // Keep enough neighbors for a full retry without extracting features twice.
+        let k = max(1, min(max(topK, retryTopK), n - 1))
         var topLists = Array(repeating: [(dist: Float, idx: Int)](), count: n)
         for i in 0..<n {
             topLists[i].reserveCapacity(k + 1)
@@ -1696,21 +1777,26 @@ enum NativeCoreMLRunner {
             }
         }
 
-        var pairSet = Set<Int64>()
-        var pairs: [(String, String)] = []
         var minDistByName: [String: Double] = [:]
         for i in 0..<n {
             let nameI = imageURLs[i].lastPathComponent
             if let best = topLists[i].first {
                 minDistByName[nameI] = Double(best.dist)
             }
-            for item in topLists[i] {
-                let a = min(i, item.idx), b = max(i, item.idx)
-                let key = (Int64(a) << 32) | Int64(b)
-                if pairSet.insert(key).inserted {
-                    pairs.append((imageURLs[a].lastPathComponent, imageURLs[b].lastPathComponent))
+        }
+        func uniquePairs(_ limit: Int) -> [(String, String)] {
+            var pairSet = Set<Int64>()
+            var pairs: [(String, String)] = []
+            for i in 0..<n {
+                for item in topLists[i].prefix(max(1, limit)) {
+                    let a = min(i, item.idx), b = max(i, item.idx)
+                    let key = (Int64(a) << 32) | Int64(b)
+                    if pairSet.insert(key).inserted {
+                        pairs.append((imageURLs[a].lastPathComponent, imageURLs[b].lastPathComponent))
+                    }
                 }
             }
+            return pairs
         }
 
         let keyframeIndices: [Int]
@@ -1751,7 +1837,8 @@ enum NativeCoreMLRunner {
             keyframeIndices = Array(0..<n)
         }
         return VisionPairRetrievalResult(
-            pairs: pairs,
+            pairs: uniquePairs(topK),
+            retryPairs: retryTopK > topK ? uniquePairs(retryTopK) : [],
             minDistByName: minDistByName,
             keyframeIndices: keyframeIndices
         )
