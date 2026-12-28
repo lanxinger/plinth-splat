@@ -550,7 +550,9 @@ if(INSTANTGS_BUILD_STUDIO)
             DEPENDS "${_camera_dir}/build_camera.sh" "${_camera_dir}/PlinthCamera.swift"
                 "${_camera_dir}/CameraReport.swift" "${_camera_dir}/NOTICE.md"
                 "${_camera_dir}/DescriptorMatcher.swift" "${_camera_dir}/DescriptorMatcher.metal"
+                "${_camera_dir}/CameraSolver.swift"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-camera.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-solver.patch"
             COMMENT "Building Gossamer camera helper" VERBATIM)
         add_custom_target(instantgs-gossamer-helper DEPENDS "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md" "${_matcher_shader}")
         if(INSTANTGS_BUILD_TESTS)
@@ -564,6 +566,17 @@ if(INSTANTGS_BUILD_STUDIO)
             add_custom_target(instantgs-descriptor-tests ALL DEPENDS "${_descriptor_test}")
             add_dependencies(instantgs-descriptor-tests instantgs-gossamer-helper)
             add_test(NAME instantgs-metal-descriptor-test COMMAND "${_descriptor_test}" "${_matcher_shader}")
+
+            set(_solver_test "${CMAKE_CURRENT_BINARY_DIR}/instantgs-camera-solver-test")
+            add_custom_command(OUTPUT "${_solver_test}"
+                COMMAND xcrun -sdk macosx swiftc -swift-version 6 -parse-as-library -O -whole-module-optimization
+                    -target arm64-apple-macosx15.0
+                    "${_camera_dir}/CameraSolver.swift" "${CMAKE_CURRENT_SOURCE_DIR}/metal/tests/test_camera_solver.swift"
+                    -o "${_solver_test}"
+                DEPENDS "${_camera_dir}/CameraSolver.swift" "${CMAKE_CURRENT_SOURCE_DIR}/metal/tests/test_camera_solver.swift"
+                VERBATIM)
+            add_custom_target(instantgs-camera-solver-tests ALL DEPENDS "${_solver_test}")
+            add_test(NAME instantgs-camera-solver-test COMMAND "${_solver_test}")
         endif()
     endif()
     add_library(instantgs_studio_bridge STATIC
