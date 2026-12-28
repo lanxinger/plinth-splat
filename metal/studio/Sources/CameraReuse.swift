@@ -14,6 +14,65 @@ struct CameraReuse: Codable {
     let hasGravity: Bool
     let solver: String
 
+    // Supplied cameras are already posed. Running alignment again would rewrite the
+    // source cameras, point cloud and, for mixed captures, some of the depth files.
+    static func suppliedDepths(dataset: URL, base: URL, cancel: NativePipelineCancelToken) throws
+        -> (directory: URL, mode: String)? {
+        let fm = FileManager.default
+        let extensions: Set<String> = ["npy", "pfm", "png", "tif", "tiff", "jpg", "jpeg", "heic", "heif"]
+        func containsDepth(_ dir: URL) -> Bool {
+            guard let files = fm.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey],
+                                            options: .skipsHiddenFiles) else { return false }
+            for case let file as URL in files where extensions.contains(file.pathExtension.lowercased()) {
+                if (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true { return true }
+            }
+            return false
+        }
+        // Staging creates depths/ even for photos without a sensor map.
+        guard let dir = ["depths", "depth"].map({ base.appendingPathComponent($0) }).first(where: containsDepth)
+        else { return nil }
+        func json(_ file: URL) -> [String: Any]? {
+            guard let data = try? Data(contentsOf: file) else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }
+        let modes = ["metric", "pearson", "pearson_disp", "inv"]
+
+        // The saved result knows whether sensor depths could be aligned to the scene scale.
+        // Only accept a preparation manifest referring to these exact cameras and rasters.
+        for folder in [base, base.deletingLastPathComponent()] {
+            guard let prep = json(folder.appendingPathComponent("_prepared_dataset.json")),
+                  let mode = prep["depth_mode"] as? String, modes.contains(mode),
+                  let source = prep["dataset_dir"] as? String, let maps = prep["depths_dir"] as? String,
+                  URL(fileURLWithPath: source).resolvingSymlinksInPath().path == dataset.resolvingSymlinksInPath().path,
+                  URL(fileURLWithPath: maps).resolvingSymlinksInPath().path == dir.resolvingSymlinksInPath().path else { continue }
+            return (dir, mode)
+        }
+        if let mode = validatedRecord(base, input: nil, cancel: cancel)?.depthMode, modes.contains(mode) {
+            return (dir, mode)
+        }
+        if cancel.isCancelled { throw NativePipelineError.message("Cancelled") }
+        if fm.fileExists(atPath: dir.appendingPathComponent(".da3_cache_manifest.json").path) {
+            return (dir, "pearson_disp")
+        }
+        if let meta = json(base.appendingPathComponent("plinth_meta.json")) {
+            // Match plinth_align.mm's majority rule. A tie favors depth.
+            let frames = (meta["by_stem"] ?? meta["by_name"]) as? [String: [String: Any]] ?? [:]
+            let values = frames.values.filter { $0["has_depth"] as? Bool == true }
+            let disparities = values.filter { $0["is_disparity"] as? Bool == true }.count
+            if disparities * 2 > values.count { return (dir, "pearson_disp") }
+            let metric = meta["has_metric_depth"] as? Bool ?? values.contains { $0["is_metric_depth"] as? Bool == true }
+            if metric { return (dir, "metric") }
+        }
+        if dataset.pathExtension.lowercased() == "json", let transforms = json(dataset) {
+            if let mode = transforms["depth_mode"] as? String, modes.contains(mode) { return (dir, mode) }
+            if ["depth_unit_scale_factor", "depth_scale"].contains(where: { (transforms[$0] as? Double ?? 0) > 0 }) {
+                return (dir, "metric")
+            }
+        }
+        // Without an absolute scale, compare depth values up to scale and offset.
+        return (dir, "pearson")
+    }
+
     private struct Entry {
         let name: String
         let url: URL
@@ -88,9 +147,14 @@ struct CameraReuse: Codable {
     }
 
     static func load(_ work: URL, input: String, cancel: NativePipelineCancelToken) -> Self? {
+        validatedRecord(work, input: input, cancel: cancel)
+    }
+
+    // Supplied cameras have no original input key, but the saved outputs must still match.
+    private static func validatedRecord(_ work: URL, input: String?, cancel: NativePipelineCancelToken) -> Self? {
         guard let data = try? Data(contentsOf: work.appendingPathComponent(filename)),
               let saved = try? JSONDecoder().decode(Self.self, from: data),
-              saved.input == input, saved.registeredViews >= 2,
+              input == nil || saved.input == input, saved.registeredViews >= 2,
               (try? outputKey(work, cancel: cancel)) == saved.output else { return nil }
         return saved
     }

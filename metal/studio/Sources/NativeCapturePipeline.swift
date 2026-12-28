@@ -1728,8 +1728,7 @@ enum NativeCapturePipeline {
            let count = supplied["views"] as? Int {
             let dataset = URL(fileURLWithPath: path)
             let base = dataset.pathExtension.lowercased() == "json" ? dataset.deletingLastPathComponent() : dataset
-            let depth = ["depths", "depth"].map { base.appendingPathComponent($0) }
-                .first { fm.fileExists(atPath: $0.path) }
+            let depth = try CameraReuse.suppliedDepths(dataset: dataset, base: base, cancel: cancelToken)
             let masks = base.appendingPathComponent("masks")
             let useMasks = preprocess.autoMaskMode != .off && explicitMasksDir.isEmpty && fm.fileExists(atPath: masks.path)
             let lens = (supplied["fisheye"] as? Bool == true) ? "fisheye " : ""
@@ -1740,7 +1739,7 @@ enum NativeCapturePipeline {
                 onSparseSnapshot?(URL(fileURLWithPath: sparse), base.appendingPathComponent("images"), true)
             }
             return try finish(dataset, kind: "Existing+" + tag, images: count, registered: count,
-                              depths: depth, mode: depth == nil ? nil : "pearson_disp",
+                              depths: depth?.directory, mode: depth?.mode,
                               gravity: fm.fileExists(atPath: base.appendingPathComponent("gravity.json").path),
                               masks: useMasks ? masks : nil)
         }

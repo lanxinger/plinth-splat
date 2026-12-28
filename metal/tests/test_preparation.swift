@@ -432,12 +432,70 @@ struct PreparationTests {
         let token = NativePipelineCancelToken()
         var options = PreprocessOptions()
         options.autoMaskMode = .off
-        let result = try NativeCapturePipeline.runNativePreparation(
-            src: photos, outDir: root.appendingPathComponent("out"), probeKind: "UnposedImages",
-            isVideo: false, preprocess: options, explicitMasksDir: "", invertMasks: false,
-            cancelToken: token, onStatus: { _ in }, onLog: { _ in })
+        func reuse() throws -> NativePrepResult {
+            try NativeCapturePipeline.runNativePreparation(
+                src: photos, outDir: root.appendingPathComponent("out"), probeKind: "UnposedImages",
+                isVideo: false, preprocess: options, explicitMasksDir: "", invertMasks: false,
+                cancelToken: token, onStatus: { _ in }, onLog: { _ in })
+        }
+        let result = try reuse()
         precondition(result.captureKind == "Existing+COLMAP" && result.registeredViews == 2)
         precondition(result.datasetDir.standardizedFileURL.path == root.standardizedFileURL.path)
+        precondition(result.depthsDir == nil && result.depthMode == nil)
+
+        // Opening images/ must preserve the depth representation without re-running alignment.
+        let depths = root.appendingPathComponent("depths")
+        try fm.createDirectory(at: depths, withIntermediateDirectories: false)
+        let raster = depths.appendingPathComponent("a.npy")
+        let pixels = [Float](repeating: 2, count: 64 * 48)
+        try IGSStudioEngine.writeNpyFloat32(pixels.withUnsafeBytes { Data($0) }, width: 64, height: 48, toPath: raster.path)
+        let originalDepth = try Data(contentsOf: raster)
+        let meta = root.appendingPathComponent("plinth_meta.json")
+        func writeMetadata(metric: Bool, disparity: Bool) throws {
+            let frame = ["has_depth": true, "is_metric_depth": metric, "is_disparity": disparity]
+            let capture: [String: Any] = ["has_depth": true, "has_metric_depth": metric, "by_stem": ["a": frame]]
+            try JSONSerialization.data(withJSONObject: capture).write(to: meta)
+        }
+        func checkMode(_ expected: String) throws {
+            let reused = try reuse()
+            precondition(reused.depthsDir?.path == depths.path)
+            precondition(reused.depthMode == expected, "Expected \(expected), got \(reused.depthMode ?? "nil")")
+            let saved = try Data(contentsOf: root.appendingPathComponent("out/_prepared_dataset.json"))
+            let json = try JSONSerialization.jsonObject(with: saved) as? [String: Any]
+            precondition(json?["depth_mode"] as? String == expected)
+        }
+        try writeMetadata(metric: true, disparity: false)
+        try checkMode("metric")
+        // Even a metric sensor can have an unscaled solve. Its saved alignment result wins.
+        let prepared = root.appendingPathComponent("_prepared_dataset.json")
+        var saved = ["dataset_dir": root.path, "depths_dir": depths.path, "depth_mode": "pearson"]
+        try JSONSerialization.data(withJSONObject: saved).write(to: prepared)
+        try checkMode("pearson")
+        saved["dataset_dir"] = work.path
+        try JSONSerialization.data(withJSONObject: saved).write(to: prepared)
+        try checkMode("metric")
+        try writeMetadata(metric: false, disparity: false)
+        try checkMode("pearson")
+        try writeMetadata(metric: false, disparity: true)
+        try checkMode("pearson_disp")
+        let afterDepth = try Data(contentsOf: raster)
+        precondition(originalDepth == afterDepth)
+        try fm.removeItem(at: prepared)
+        // A copied Studio solve can retain its cache record without its parent manifest.
+        let cached = CameraReuse(input: "original", output: try CameraReuse.outputKey(root, cancel: token),
+                                 imageCount: 2, registeredViews: 2, depthMode: "inv", hasGravity: false, solver: "test")
+        let recordURL = root.appendingPathComponent(CameraReuse.filename)
+        try JSONEncoder().encode(cached).write(to: recordURL)
+        try checkMode("inv")
+        try fm.removeItem(at: meta)
+        try checkMode("pearson") // Changed outputs invalidate the record.
+        try fm.removeItem(at: recordURL)
+        let da3 = depths.appendingPathComponent(".da3_cache_manifest.json")
+        try Data("{}".utf8).write(to: da3)
+        try checkMode("pearson_disp")
+        try fm.removeItem(at: raster)
+        let empty = try reuse()
+        precondition(empty.depthsDir == nil && empty.depthMode == nil)
         let after = try String(contentsOf: poses, encoding: .utf8)
         precondition(after == lines)
         photo("extra.jpg")
@@ -455,15 +513,17 @@ struct PreparationTests {
         let matrix = [[1,0,0,0],[0,1,0,0],[0,0,1,0],[0,0,0,1]]
         for names in [["a.jpg"], ["a.jpg", "b.jpg"]] {
             let frames = names.map { ["file_path": "images/" + $0, "transform_matrix": matrix] as [String: Any] }
-            let obj: [String: Any] = ["frames": frames, "fl_x": 42, "camera_model": "OPENCV_FISHEYE"]
+            let obj: [String: Any] = ["frames": frames, "fl_x": 42, "camera_model": "OPENCV_FISHEYE",
+                                      "depth_unit_scale_factor": 0.001]
             try JSONSerialization.data(withJSONObject: obj).write(to: tf)
             precondition(detected() == (names.count == 2))
         }
-        let transforms = try NativeCapturePipeline.runNativePreparation(
-            src: photos, outDir: root.appendingPathComponent("out"), probeKind: "UnposedImages",
-            isVideo: false, preprocess: options, explicitMasksDir: "", invertMasks: false,
-            cancelToken: token, onStatus: { _ in }, onLog: { _ in })
+        let singular = root.appendingPathComponent("depth")
+        try fm.createDirectory(at: singular, withIntermediateDirectories: false)
+        try originalDepth.write(to: singular.appendingPathComponent("a.npy"))
+        let transforms = try reuse()
         precondition(transforms.captureKind == "Existing+Transforms" && transforms.datasetDir.path == tf.path)
+        precondition(transforms.depthMode == "metric" && transforms.depthsDir?.path == singular.path)
         var invalidMatrix = matrix
         invalidMatrix[2] = invalidMatrix[0]
         let invalidFrames = ["a.jpg", "b.jpg"].map {
