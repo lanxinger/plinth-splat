@@ -204,7 +204,7 @@ struct InstantGSStudioApp: App {
 
                 Toggle("Compare with Original Photo", isOn: $vm.splitGT)
                     .keyboardShortcut("g", modifiers: .command)
-                    .disabled(!vm.snapshot.splitGTAvailable)
+                    .disabled(!vm.canComparePhoto)
 
                 Toggle("Show Cameras", isOn: $vm.showCameras)
                     .keyboardShortcut("k", modifiers: .command)

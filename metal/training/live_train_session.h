@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -40,7 +41,8 @@ public:
         size_t image_cache_mb = 0,
         const std::string& resume_path = "",
         bool save_resume = false,
-        uint32_t eval_every = 0);
+        uint32_t eval_every = 0,
+        std::function<bool()> should_cancel = {});
 
     bool step(uint32_t num_steps = 1);
     void finalize_visual_hull();
@@ -67,6 +69,7 @@ public:
     const std::vector<EvalSample>& eval_history() const { return eval_history_; }
     double train_elapsed_s() const { return train_elapsed_s_; }
     bool is_finished() const { return iter_ >= cfg_.iterations; }
+    bool is_cancelled() const { return should_cancel_ && should_cancel_(); }
     MetalTrainer& trainer() { return *trainer_; }
     ViewImageCache& image_cache() { return img_cache_; }
 
@@ -87,6 +90,7 @@ private:
     bool resumed_ = false;
     uint32_t start_iter_ = 0;
     uint32_t eval_every_ = 0;
+    std::function<bool()> should_cancel_;
     std::vector<EvalSample> eval_history_;
     ViewImageCache img_cache_;
     std::vector<CameraParams> all_train_cams_;

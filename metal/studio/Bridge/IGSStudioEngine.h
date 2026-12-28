@@ -70,7 +70,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL visualHullCull;
 @property (nonatomic, copy) NSString *resumePath;
 @property (nonatomic, assign) BOOL saveResume;
-@property (nonatomic, assign) uint32_t evalEvery;
+@property (nonatomic, assign) uint32_t evalEvery;  // 0 = final evaluation only with evalSplit
+@property (nonatomic, copy, nullable) BOOL (^shouldCancel)(void);  // Worker thread, must not call the engine
 @end
 
 @interface IGSTrainingSnapshot : NSObject
@@ -139,11 +140,11 @@ NS_ASSUME_NONNULL_BEGIN
 @interface IGSPhotoDiagnostic : NSObject
 @property (nonatomic, copy) NSString *imagePath;
 @property (nonatomic, copy) NSString *fileName;
-@property (nonatomic, assign) NSInteger status;       // 0=waiting, 1=used, 2=doubtful, 3=leftOut
+@property (nonatomic, assign) NSInteger status;       // 0=waiting, 1=used, 2=doubtful, 3=leftOut, 4=heldOut
 @property (nonatomic, copy) NSString *reason;         // @"", @"few_points", @"exposure", @"no_detail", @"no_overlap", @"unregistered"
 @property (nonatomic, assign) NSInteger supportPoints;
 @property (nonatomic, assign) float exposureGain;
-@property (nonatomic, assign) NSInteger cameraIndex;  // -1 if unregistered
+@property (nonatomic, assign) NSInteger cameraIndex;  // -1 if unregistered or held out
 @end
 
 @interface IGSExportResult : NSObject
@@ -171,6 +172,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithMetallibPath:(nullable NSString *)metallibPath
                                         error:(NSError * _Nullable * _Nullable)error;
 
++ (nullable NSDictionary<NSString *, id> *)existingReconstructionAtPath:(NSString *)path;
 + (IGSProbeResult *)probeInputAtPath:(NSString *)path;
 + (NSDictionary<NSString *, NSNumber *> *)detectLocalTools;
 + (nullable NSDictionary<NSString *, id> *)alignColmapAtPath:(NSString *)workDir

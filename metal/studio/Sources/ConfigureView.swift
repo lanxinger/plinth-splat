@@ -446,7 +446,13 @@ struct ConfigureInspectorView: View {
             .font(.caption)
 
             if vm.preprocess.poseBackend == .auto {
-                gossamerNote("Tries Metal SfM first (with Vision pairs on unordered sets > 32); automatically falls back to DA3-Pose / VGGT-1B if SfM fails or registers < \(Int(vm.preprocess.minRegFrac * 100))% (≤ 64 views).")
+                gossamerNote("Auto tries Gossamer for 33–256 ordinary photos with default matching settings and installed weights. Otherwise it uses COLMAP. Video, turntables and wide-lens rigs keep their dedicated workflows.")
+            }
+
+            if vm.preprocess.poseBackend == .gossamer ||
+                (vm.preprocess.poseBackend == .auto && vm.probe?.isUnposedImages == true) {
+                modelDownloadControl(for: .gossamer)
+                gossamerNote("COLMAP retries automatically if Gossamer fails, places fewer than 95% of the photos or has weak geometry.")
             }
 
             if vm.preprocess.poseBackend == .vggtmuHybrid {
@@ -721,6 +727,7 @@ struct ConfigureInspectorView: View {
 
             Toggle("Hold out test photos (every 8th)", isOn: $vm.params.evalSplit)
                 .font(PlinthDesign.bodyFont(11))
+                .help("Measure new views at the end of training. Held-out photos can still help estimate the cameras. A dataset’s own test split takes precedence.")
             Toggle("Progressive Mips", isOn: $vm.params.progressive)
                 .font(PlinthDesign.bodyFont(11))
             Toggle("White Background", isOn: $vm.params.whiteBackground)
@@ -862,9 +869,10 @@ struct ConfigureInspectorView: View {
             Stepper("Batch Size: \(vm.params.batchSize == 0 ? "Auto" : "\(vm.params.batchSize)")",
                     value: $vm.params.batchSize, in: 0...8, step: 1)
                 .font(PlinthDesign.bodyFont(11))
-            Stepper("Test Eval: \(vm.params.evalEvery == 0 ? "Off" : "every \(vm.params.evalEvery)")",
+            Stepper("Test Eval: \(vm.params.evalEvery == 0 ? "Final only" : "every \(vm.params.evalEvery)")",
                     value: $vm.params.evalEvery, in: 0...5000, step: 250)
                 .font(PlinthDesign.bodyFont(11))
+                .disabled(!vm.params.evalSplit)
 
             Divider()
 
@@ -964,6 +972,8 @@ struct ConfigureInspectorView: View {
                 .disabled(vm.isPreprocessing)
                 if kind == .biRefNet {
                     gossamerNote("Optional — uses Apple Vision until downloaded.")
+                } else if kind == .gossamer {
+                    gossamerNote("Optional camera weights for the Metal solver. Photos stay on this Mac.")
                 } else if kind == .da3Depth {
                     gossamerNote("Optional — adds zero-LiDAR depth supervision on-device.")
                 } else {

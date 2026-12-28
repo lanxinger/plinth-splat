@@ -211,9 +211,11 @@ final class StudioViewModel: ObservableObject {
     private var trainingSessionEpoch: UInt64 = 0
     private var trainingBatchInFlight: Bool = false
     private let sessionEpochBox = SessionEpochBox()
+    private var trainingCancelToken: NativePipelineCancelToken?
 
     @discardableResult
     private func bumpSessionEpoch() -> UInt64 {
+        if isEvaluating { isEvaluating = false }
         trainingSessionEpoch &+= 1
         return sessionEpochBox.set(trainingSessionEpoch)
     }
@@ -239,6 +241,7 @@ final class StudioViewModel: ObservableObject {
     @Published var liveSfmCameras: Int = 0
     @Published var liveSfmPoints: Int = 0
     @Published var photoDiagnostics: [PhotoDiagnosticItem] = []
+    private var previewDiagnostics: [PhotoDiagnosticItem] = []
     @Published var showNeedsAttentionOnly: Bool = false
 
     // Edit state
@@ -765,24 +768,31 @@ final class StudioViewModel: ObservableObject {
 
     var selectedCameraIndexForOverlay: Int {
         guard let idx = selectedPhotoIndex else { return -1 }
-        if idx >= 0 && idx < photoDiagnostics.count {
-            return photoDiagnostics[idx].cameraIndex
+        if !photoDiagnostics.isEmpty {
+            return photoDiagnostics.indices.contains(idx) ? photoDiagnostics[idx].cameraIndex : -1
         }
         return idx
     }
 
+    var canComparePhoto: Bool {
+        snapshot.splitGTAvailable && (selectedPhotoIndex == nil || selectedCameraIndexForOverlay >= 0)
+    }
+
+    func photoPath(at index: Int) -> String? {
+        if !photoDiagnostics.isEmpty {
+            return photoDiagnostics.indices.contains(index) ? photoDiagnostics[index].imagePath : nil
+        }
+        let paths = displayPhotoPaths
+        return paths.indices.contains(index) ? paths[index] : nil
+    }
+
     func selectPhoto(_ index: Int?) {
         selectedPhotoIndex = index
-        guard let i = index, hasScene else {
+        guard index != nil, hasScene else {
             bumpViewport()
             return
         }
-        let camIdx: Int
-        if i >= 0 && i < photoDiagnostics.count {
-            camIdx = photoDiagnostics[i].cameraIndex
-        } else {
-            camIdx = i
-        }
+        let camIdx = selectedCameraIndexForOverlay
         if camIdx >= 0 && camIdx < Int(snapshot.cameraCount) {
             engine.jump(toCameraIndex: camIdx)
             snapshot = engine.currentSnapshot()
@@ -832,6 +842,7 @@ final class StudioViewModel: ObservableObject {
             }
             Task { @MainActor [weak self] in
                 guard let self, expectedEpoch == self.inputEpoch else { return }
+                self.previewDiagnostics = items
                 self.photoDiagnostics = items
             }
         }
@@ -863,7 +874,8 @@ final class StudioViewModel: ObservableObject {
     func stepPhoto(_ delta: Int) {
         let count = !photoDiagnostics.isEmpty ? photoDiagnostics.count : max(displayPhotoPaths.count, Int(snapshot.cameraCount))
         guard count > 0 else { return }
-        let cur = selectedPhotoIndex ?? (hasScene ? Int(snapshot.currentCameraIndex) : 0)
+        let camera = hasScene ? Int(snapshot.currentCameraIndex) : 0
+        let cur = selectedPhotoIndex ?? photoDiagnostics.firstIndex(where: { $0.cameraIndex == camera }) ?? camera
         let next = ((cur + delta) % count + count) % count
         selectPhoto(next)
     }
@@ -1110,9 +1122,12 @@ final class StudioViewModel: ObservableObject {
         trainingEpoch &+= 1
         let reloadColmapURL: URL? = preserveDiagnostics ? (preparedDatasetURL ?? ((originalProbe?.kind == "COLMAP") ? originalInputURL : nil)) : nil
         closeSceneOnWorker(thenReloadSparse: reloadColmapURL)
-        if !preserveDiagnostics {
+        if preserveDiagnostics {
+            photoDiagnostics = previewDiagnostics
+        } else {
             trainPhotoPaths = []
             photoDiagnostics = []
+            previewDiagnostics = []
             showNeedsAttentionOnly = false
         }
         isSparsePreviewOnly = false
@@ -1134,6 +1149,8 @@ final class StudioViewModel: ObservableObject {
 
     /// Closing waits for the engine, which can be busy for seconds finishing an export, so keep it off the main thread.
     private func closeSceneOnWorker(thenReloadSparse reloadURL: URL? = nil) {
+        trainingCancelToken?.cancel()
+        trainingCancelToken = nil
         let closeEpoch = bumpSessionEpoch()
         let eng = engine
         workerQueue.async { [weak self] in
@@ -1168,9 +1185,7 @@ final class StudioViewModel: ObservableObject {
             selectedURL = origURL
             probe = originalProbe
         }
-        if !photoDiagnostics.isEmpty {
-            trainPhotoPaths = photoDiagnostics.map(\.imagePath)
-        }
+        trainPhotoPaths = photoDiagnostics.map(\.imagePath)
     }
 
     func startOver() {
@@ -1501,6 +1516,7 @@ final class StudioViewModel: ObservableObject {
         lastMaskBackendLabel = ""
         trainPhotoPaths = []
         photoDiagnostics = []
+        previewDiagnostics = []
         showNeedsAttentionOnly = false
         isSparsePreviewOnly = false
         sfmStage = ""
@@ -2768,7 +2784,12 @@ final class StudioViewModel: ObservableObject {
         stage = .train
         statusMessage = "Loading dataset on Metal 4.1..."
 
+        // A handoff can invalidate UI callbacks but leave the live session usable if it fails.
+        let previousToken = trainingCancelToken
+        let token = NativePipelineCancelToken()
+        trainingCancelToken = token
         let cfg = IGSTrainConfig()
+        cfg.shouldCancel = { token.isCancelled }
         cfg.sourcePath = src.path
         cfg.outputDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
         trainingOutputDir = cfg.outputDir
@@ -2832,6 +2853,7 @@ final class StudioViewModel: ObservableObject {
             }
             if startEpoch != self.currentLatestSessionEpoch() { return }
             let snap = eng.currentSnapshot()
+            let liveRaw = eng.currentViewDiagnostics()
             let photoPaths = eng.trainViewImagePaths()
             Task { @MainActor [weak self] in
                 guard let self, startEpoch == self.trainingSessionEpoch else { return }
@@ -2850,48 +2872,16 @@ final class StudioViewModel: ObservableObject {
                     self.exportSelection.outputDir = cfg.outputDir
                     self.isRunningTraining = true
                     self.updateWorkSleepAssertion()
-                    let liveRaw = eng.currentViewDiagnostics()
-                    if self.photoDiagnostics.isEmpty && !liveRaw.isEmpty {
-                        self.photoDiagnostics = liveRaw.map { d in
-                            PhotoDiagnosticItem(
-                                id: d.imagePath, imagePath: d.imagePath, fileName: d.fileName,
-                                status: PhotoDiagnosticStatus(rawValue: d.status) ?? .used,
-                                reason: d.reason, supportPoints: d.supportPoints,
-                                exposureGain: d.exposureGain, cameraIndex: d.cameraIndex
-                            )
-                        }
-                    } else if !liveRaw.isEmpty {
-                        let byName = Dictionary(uniqueKeysWithValues: liveRaw.map { ($0.fileName, $0) })
-                        self.photoDiagnostics = self.photoDiagnostics.map { item in
-                            guard let live = byName[item.fileName] else {
-                                // Clear stale sparse-preview camera index for held-out test views or dropped items.
-                                return PhotoDiagnosticItem(
-                                    id: item.id, imagePath: item.imagePath, fileName: item.fileName,
-                                    status: item.status, reason: item.reason,
-                                    supportPoints: item.supportPoints, exposureGain: item.exposureGain,
-                                    cameraIndex: -1
-                                )
-                            }
-                            let g = live.exposureGain
-                            let st: PhotoDiagnosticStatus = (item.status == .doubtful && item.reason == "few_points")
-                                ? .doubtful
-                                : ((g > 2.0 || g < 0.5) ? .doubtful : .used)
-                            let rsn = (st == .doubtful)
-                                ? (item.reason == "few_points" ? "few_points" : "exposure")
-                                : ""
-                            return PhotoDiagnosticItem(
-                                id: item.id, imagePath: item.imagePath, fileName: item.fileName,
-                                status: st, reason: rsn,
-                                supportPoints: max(item.supportPoints, live.supportPoints),
-                                exposureGain: g, cameraIndex: live.cameraIndex
-                            )
-                        }
-                    }
+                    self.photoDiagnostics = PhotoDiagnosticItem.trainingDiagnostics(
+                        liveRaw, previous: self.previewDiagnostics
+                    )
+                    if !self.photoDiagnostics.contains(where: \.needsAttention) { self.showNeedsAttentionOnly = false }
                     self.log(.success, "Live training started (\(cfg.iterations) iters, \(snap.cameraCount) cameras, \(formatCount(Int(snap.gaussianCount))) initial pts)")
                     self.statusMessage = "Training live..."
                     self.bumpViewport()
                     self.scheduleTrainingBatch()
                 } else {
+                    self.trainingCancelToken = previousToken
                     let msg = startErr ?? "Failed to start training"
                     self.lastError = msg
                     self.stage = .configure
@@ -2952,6 +2942,8 @@ final class StudioViewModel: ObservableObject {
                     return
                 }
                 guard let snap else { return }
+                // A manual evaluation describes the iteration it ran on.
+                if self.evalResult != nil && snap.iteration != self.snapshot.iteration { self.evalResult = nil }
                 self.snapshot = snap
                 if snap.lastEvalIter > self.lastRecordedEvalIter {
                     self.lastRecordedEvalIter = snap.lastEvalIter
@@ -3018,8 +3010,8 @@ final class StudioViewModel: ObservableObject {
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.isEvaluating = false
                 guard evalSession == self.trainingSessionEpoch else { return }
+                self.isEvaluating = false
                 if let res {
                     self.evalResult = res
                     self.statusMessage = String(format: "Test PSNR %.2f dB · SSIM %.4f", res.testPSNR, res.testSSIM)
@@ -3781,6 +3773,7 @@ final class StudioViewModel: ObservableObject {
                     let metallibURL = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("instantgs_metal.metallib")
                     let batchEngine = try IGSStudioEngine(metallibPath: metallibURL?.path)
                     let cfg = IGSTrainConfig()
+                    cfg.shouldCancel = { token.isCancelled }
                     cfg.sourcePath = datasetURL.path
                     cfg.outputDir = outURL.appendingPathComponent("model").path
                     cfg.iterations = UInt32(tp.iterations)

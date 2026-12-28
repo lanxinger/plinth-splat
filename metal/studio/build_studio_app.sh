@@ -22,9 +22,6 @@ for req in "${BRIDGE_LIB}" "${CORE_LIB}" "${METALLIB}"; do
     fi
 done
 
-rm -rf "${APP}"
-mkdir -p "${MACOS}" "${RESOURCES}"
-
 LINK_ARGS=(
     "${BRIDGE_LIB}"
     "${CORE_LIB}"
@@ -62,9 +59,11 @@ fi
 SWIFT_FILES=(
     "${STUDIO_DIR}/Sources/PlinthDesign.swift"
     "${STUDIO_DIR}/Sources/StudioModels.swift"
+    "${STUDIO_DIR}/Sources/ThumbnailCache.swift"
     "${STUDIO_DIR}/Sources/QuickLookHelper.swift"
     "${STUDIO_DIR}/Sources/NativeCoreMLRunner.swift"
     "${STUDIO_DIR}/Sources/VGGTMuRunner.swift"
+    "${SRC_DIR}/metal/gossamer/CameraReport.swift"
     "${STUDIO_DIR}/Sources/NativeCapturePipeline.swift"
     "${STUDIO_DIR}/Sources/StudioViewModel.swift"
     "${STUDIO_DIR}/Sources/MetalViewportView.swift"
@@ -79,6 +78,25 @@ SWIFT_FILES=(
     "${STUDIO_DIR}/Sources/InstantGSStudioApp.swift"
 )
 
+# Exercise the same Swift code and bridge as Studio, without touching the app bundle.
+if [[ "${5:-}" == "--test-preparation" ]]; then
+    SWIFT_FILES=(
+        "${STUDIO_DIR}/Sources/PlinthDesign.swift"
+        "${STUDIO_DIR}/Sources/StudioModels.swift"
+        "${STUDIO_DIR}/Sources/ThumbnailCache.swift"
+        "${STUDIO_DIR}/Sources/NativeCoreMLRunner.swift"
+        "${SRC_DIR}/metal/gossamer/CameraReport.swift"
+        "${STUDIO_DIR}/Sources/VGGTMuRunner.swift"
+        "${STUDIO_DIR}/Sources/NativeCapturePipeline.swift"
+        "${SRC_DIR}/metal/tests/test_preparation.swift"
+    )
+    OUTPUT="${BUILD_DIR}/instantgs-preparation-test"
+else
+    rm -rf "${APP}"
+    mkdir -p "${MACOS}" "${RESOURCES}"
+    OUTPUT="${MACOS}/PlinthSplat"
+fi
+
 SDK_VER="$(xcrun -sdk macosx --show-sdk-version)"
 xcrun -sdk macosx swiftc \
     -O \
@@ -89,8 +107,12 @@ xcrun -sdk macosx swiftc \
     -import-objc-header "${STUDIO_DIR}/Bridge/InstantGSStudio-Bridging-Header.h" \
     -I "${STUDIO_DIR}/Bridge" \
     "${SWIFT_FILES[@]}" \
-    -o "${MACOS}/PlinthSplat" \
+    -o "${OUTPUT}" \
     "${LINK_ARGS[@]}"
+
+if [[ "${5:-}" == "--test-preparation" ]]; then
+    exec "${OUTPUT}"
+fi
 
 chmod +x "${MACOS}/PlinthSplat"
 cp "${METALLIB}" "${MACOS}/instantgs_metal.metallib"
@@ -101,6 +123,10 @@ fi
 if [[ -f "${BUILD_DIR}/instantgs-vision-mask" ]]; then
     cp "${BUILD_DIR}/instantgs-vision-mask" "${MACOS}/instantgs-vision-mask"
     chmod +x "${MACOS}/instantgs-vision-mask"
+fi
+if [[ "${INSTANTGS_BUILD_GOSSAMER:-ON}" == "ON" && -x "${BUILD_DIR}/instantgs-gossamer" ]]; then
+    cp "${BUILD_DIR}/instantgs-gossamer" "${MACOS}/instantgs-gossamer"
+    cp -R "${BUILD_DIR}/Gossamer" "${RESOURCES}/"
 fi
 if [[ -f "${BUILD_DIR}/instantgs-sfm-metal" ]]; then
     cp "${BUILD_DIR}/instantgs-sfm-metal" "${MACOS}/instantgs-sfm-metal"
@@ -198,7 +224,7 @@ else
     if [[ -f "${MACOS}/instantgs_metal.metallib" ]]; then
         codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${MACOS}/instantgs_metal.metallib"
     fi
-    for helper in instantgs-heic-extract instantgs-vision-mask instantgs-sfm-metal PlinthSplat; do
+    for helper in instantgs-heic-extract instantgs-vision-mask instantgs-sfm-metal instantgs-gossamer PlinthSplat; do
         if [[ -f "${MACOS}/${helper}" ]]; then
             codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" "${MACOS}/${helper}"
         fi

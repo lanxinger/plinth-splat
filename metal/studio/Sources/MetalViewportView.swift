@@ -11,7 +11,7 @@ struct MetalViewportView: View {
             MetalViewportRepresentable(vm: vm)
 
             // Draggable Split-GT divider handle
-            if vm.splitGT && vm.snapshot.splitGTAvailable && vm.renderMode == 0 {
+            if vm.splitGT && vm.canComparePhoto && vm.renderMode == 0 {
                 GeometryReader { geo in
                     let x = geo.size.width * vm.splitPosition
                     ZStack {
@@ -89,7 +89,7 @@ struct MetalViewportView: View {
                     .frame(width: 108)
                     .onChange(of: vm.renderMode) { _, _ in vm.bumpViewport() }
 
-                    if vm.snapshot.splitGTAvailable {
+                    if vm.canComparePhoto {
                         Toggle("Compare Photo", isOn: $vm.splitGT)
                             .toggleStyle(PlinthToolbarToggleStyle())
                             .help("Compare splat against original photo (⌘G)")
@@ -324,7 +324,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
                   let cb = vm.engine.commandQueue.makeCommandBuffer(),
                   let blit = cb.makeBlitCommandEncoder() else { return }
 
-            if vm.splitGT && vm.renderMode == 0,
+            if vm.splitGT && vm.canComparePhoto && vm.renderMode == 0,
                let gtTex = vm.engine.gtTextureForCurrentCamera(withWidth: UInt32(w), height: UInt32(h)) {
                 let splitX = max(1, min(w - 1, Int(Double(w) * vm.splitPosition)))
                 blit.copy(

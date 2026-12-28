@@ -27,7 +27,8 @@ LiveTrainSession::LiveTrainSession(
     size_t image_cache_mb,
     const std::string& resume_path,
     bool save_resume,
-    uint32_t eval_every)
+    uint32_t eval_every,
+    std::function<bool()> should_cancel)
     : ctx_(ctx),
       rast_(rast),
       scene_(std::move(scene)),
@@ -37,6 +38,7 @@ LiveTrainSession::LiveTrainSession(
       batch_size_explicit_(batch_size_explicit),
       save_resume_(save_resume),
       eval_every_(eval_every),
+      should_cancel_(std::move(should_cancel)),
       img_cache_(image_cache_mb > 0 ? (image_cache_mb * 1024ull * 1024ull) : (384ull * 1024ull * 1024ull)),
       rng_(42),
       view_dist_(0, scene_.train_views.empty() ? 0 : scene_.train_views.size() - 1) {
@@ -253,6 +255,8 @@ bool LiveTrainSession::step(uint32_t num_steps) {
     std::uniform_real_distribution<float> bg_jitter(-1.0f, 1.0f);
 
     for (uint32_t s = 0; s < num_steps && iter_ < cfg_.iterations; ++s) @autoreleasepool {
+        // Stop at a complete iteration and still drain any asynchronous work below.
+        if (is_cancelled()) break;
         const uint32_t iter = ++iter_;
         rast_.set_sh_degree(sh_degree_at_iter(iter, cfg_));
         rast_.set_compact_box_mult(compact_box_mult_at_iter(iter, cfg_));
@@ -549,6 +553,7 @@ void LiveTrainSession::run_periodic_eval() {
     double sum_psnr = 0.0, sum_ssim = 0.0;
     size_t count = 0;
     for (const auto& v : scene_.test_views) {
+        if (is_cancelled()) return; // Never publish an average of a partial test set.
         @autoreleasepool {
             auto h = img_cache_.acquire_full_res(ctx_, v);
             if (!h.img || !h.img->valid()) continue;

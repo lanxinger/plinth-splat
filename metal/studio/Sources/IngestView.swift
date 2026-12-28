@@ -1,5 +1,4 @@
 import AppKit
-import ImageIO
 import SwiftUI
 
 struct EmptyScreen: View {
@@ -175,6 +174,7 @@ struct PhotoArea: View {
         let hasDiags = !diags.isEmpty
         let problemIndices: [Int] = diags.enumerated().compactMap { $0.element.needsAttention ? $0.offset : nil }
         let usedCount = diags.filter { $0.status == .used }.count
+        let heldCount = diags.filter { $0.status == .heldOut }.count
         let doubtfulCount = diags.filter { $0.status == .doubtful }.count
         let leftOutCount = diags.filter { $0.status == .leftOut }.count
         let shownIndices: [Int] = {
@@ -211,6 +211,12 @@ struct PhotoArea: View {
                                 .font(PlinthDesign.monoFont(11))
                                 .foregroundStyle(PlinthDesign.warning)
                                 .help("\(doubtfulCount) used with doubts")
+                        }
+                        if heldCount > 0 {
+                            Label("\(heldCount)", systemImage: "eye.slash.circle.fill")
+                                .font(PlinthDesign.monoFont(11))
+                                .foregroundStyle(PlinthDesign.accentText)
+                                .help("\(heldCount) held out for testing")
                         }
                         if leftOutCount > 0 {
                             Label("\(leftOutCount)", systemImage: "xmark.circle.fill")
@@ -271,24 +277,27 @@ struct PhotoArea: View {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 96, maximum: 140), spacing: 6)], spacing: 6) {
                         ForEach(shownIndices, id: \.self) { idx in
-                            let path = hasDiags ? diags[idx].imagePath : paths[idx]
-                            let diag: PhotoDiagnosticItem? = hasDiags ? diags[idx] : nil
-                            Button {
-                                vm.selectPhoto(idx)
-                            } label: {
-                                FastThumbnailTile(
-                                    path: path,
-                                    masksDir: masksDir,
-                                    isSelected: vm.selectedPhotoIndex == idx,
-                                    longestSide: 320,
-                                    diagStatus: diag?.status,
-                                    maskPreviewMode: vm.maskPreviewMode,
-                                    masksRevision: vm.masksRevision
-                                )
+                            // A lazy grid can still request an old index while the input changes.
+                            let diag = diags.indices.contains(idx) ? diags[idx] : nil
+                            if let path = diag?.imagePath ?? (!hasDiags && paths.indices.contains(idx) ? paths[idx] : nil) {
+                                Button {
+                                    guard vm.photoPath(at: idx) == path else { return }
+                                    vm.selectPhoto(idx)
+                                } label: {
+                                    FastThumbnailTile(
+                                        path: path,
+                                        masksDir: masksDir,
+                                        isSelected: vm.selectedPhotoIndex == idx,
+                                        longestSide: 320,
+                                        diagStatus: diag?.status,
+                                        maskPreviewMode: vm.maskPreviewMode,
+                                        masksRevision: vm.masksRevision
+                                    ).id(path)
+                                }
+                                .buttonStyle(.plain)
+                                .id(idx)
+                                .help(diag.map { "\($0.fileName) — \($0.statusTitle)" } ?? URL(fileURLWithPath: path).lastPathComponent)
                             }
-                            .buttonStyle(.plain)
-                            .id(idx)
-                            .help(diag.map { "\($0.fileName) — \($0.statusTitle)" } ?? URL(fileURLWithPath: path).lastPathComponent)
                         }
                     }
                     .padding(10)
@@ -316,8 +325,7 @@ struct PhotoCard: View {
         let hasDiag = index >= 0 && index < diags.count
         let diag = hasDiag ? diags[index] : nil
         let paths = vm.displayPhotoPaths
-        let resolvedPath: String? = diag?.imagePath ?? (index >= 0 && index < paths.count ? paths[index] : nil)
-        if let path = resolvedPath {
+        if let path = vm.photoPath(at: index) {
         let totalCount = hasDiag ? diags.count : paths.count
         let name = diag?.fileName ?? URL(fileURLWithPath: path).lastPathComponent
         let pr = vm.probe
@@ -402,7 +410,7 @@ struct PhotoCard: View {
                     .font(PlinthDesign.monoFont(10.5))
                     .foregroundStyle(PlinthDesign.secondaryText)
                 Spacer()
-                if vm.snapshot.splitGTAvailable {
+                if vm.canComparePhoto {
                     Toggle("Compare Photo", isOn: $vm.splitGT)
                         .toggleStyle(PlinthToolbarToggleStyle())
                         .onChange(of: vm.splitGT) { _, _ in vm.bumpViewport() }
@@ -432,8 +440,7 @@ struct PreTrainingPhotoPreview: View {
         let hasDiag = index >= 0 && index < diags.count
         let diag = hasDiag ? diags[index] : nil
         let paths = vm.displayPhotoPaths
-        let resolvedPath: String? = diag?.imagePath ?? (index >= 0 && index < paths.count ? paths[index] : nil)
-        if let path = resolvedPath {
+        if let path = vm.photoPath(at: index) {
         let totalCount = hasDiag ? diags.count : paths.count
         let name = diag?.fileName ?? URL(fileURLWithPath: path).lastPathComponent
         let pr = vm.probe
@@ -592,17 +599,17 @@ struct FastThumbnailTile: View {
             let loaded = await withCheckedContinuation { (cont: CheckedContinuation<CGImage?, Never>) in
                 Self.queue.addOperation {
                     if md.isEmpty || mode == .photo {
-                        cont.resume(returning: Self.loadCGThumb(path: p, maxPixel: maxPx))
+                        cont.resume(returning: ThumbnailCache.image(path: p, maxPixel: maxPx))
                         return
                     }
                     let mPath = Self.resolveMaskPath(imagePath: p, masksDir: md)
-                    let mThumb = mPath.flatMap { Self.loadCGThumb(path: $0, maxPixel: maxPx) }
+                    let mThumb = mPath.flatMap { ThumbnailCache.image(path: $0, maxPixel: maxPx, revision: rev) }
                     if mode == .mask {
-                        cont.resume(returning: mThumb ?? Self.loadCGThumb(path: p, maxPixel: maxPx))
+                        cont.resume(returning: mThumb ?? ThumbnailCache.image(path: p, maxPixel: maxPx))
                         return
                     }
                     // .cutout
-                    guard let base = Self.loadCGThumb(path: p, maxPixel: maxPx) else {
+                    guard let base = ThumbnailCache.image(path: p, maxPixel: maxPx) else {
                         cont.resume(returning: nil)
                         return
                     }
@@ -723,17 +730,6 @@ struct FastThumbnailTile: View {
         return imgCtx.makeImage()
     }
 
-    private static func loadCGThumb(path: String, maxPixel: Int) -> CGImage? {
-        let url = URL(fileURLWithPath: path)
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
-    }
 }
 
 // Shared Plinth sidebar helpers

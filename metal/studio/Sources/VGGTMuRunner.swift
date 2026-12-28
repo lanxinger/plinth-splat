@@ -75,6 +75,10 @@ enum VGGTMuRunner {
         shouldCancel: (() -> Bool)? = nil,
         onStatus: ((String) -> Void)? = nil
     ) throws -> VGGTMuRoughResult {
+        func checkCancellation() throws {
+            if shouldCancel?() == true { throw VGGTMuError.message("VGGT-μ cancelled") }
+        }
+        try checkCancellation()
         guard imageURLs.count >= 2 else {
             throw VGGTMuError.message("VGGT-μ requires at least 2 images.")
         }
@@ -93,6 +97,7 @@ enum VGGTMuRunner {
         var origSizes: [(Int, Int)] = []
         origSizes.reserveCapacity(n)
         for url in imageURLs {
+            try checkCancellation()
             let sz = probeImageSize(url)
             origSizes.append(sz)
             if sz.1 >= sz.0 { portraitCount += 1 }
@@ -124,8 +129,11 @@ enum VGGTMuRunner {
         }
 
         onStatus?("Loading VGGT-μ CoreML models…")
+        try checkCancellation()
         let encModel = try loadModel(dir.appendingPathComponent(encName))
+        try checkCancellation()
         let trunkModel = try loadModel(dir.appendingPathComponent("VGGTMu_Trunk.mlpackage"))
+        try checkCancellation()
         let relModel = try loadModel(dir.appendingPathComponent("VGGTMu_RelHead.mlpackage"))
 
         // 1. Encode each image -> tokens (1, N, 192, 384)
@@ -135,21 +143,22 @@ enum VGGTMuRunner {
         var cropSizes = [(Int, Int)](repeating: (targetW, targetH), count: n)
 
         for i in 0..<n {
-            if shouldCancel?() == true { throw VGGTMuError.message("VGGT-μ cancelled") }
+            try checkCancellation()
             if i == 0 || (i + 1) % 8 == 0 || i + 1 == n {
                 onStatus?("VGGT-μ encoding \(i + 1)/\(n)…")
             }
             let (imgArr, cw, ch) = try preprocessImageToCHW(url: imageURLs[i], targetW: targetW, targetH: targetH)
             cropSizes[i] = (cw, ch)
             let input = try MLDictionaryFeatureProvider(dictionary: ["image": imgArr])
+            try checkCancellation()
             let out = try encModel.prediction(from: input)
             guard let tokOut = out.featureValue(for: "tokens")?.multiArrayValue else {
                 throw VGGTMuError.message("VGGT-μ encoder missing 'tokens' output.")
             }
-            copyFloatArray(tokOut, to: dstBase.advanced(by: i * frameStride), count: frameStride)
+            try copyFloatArray(tokOut, to: dstBase.advanced(by: i * frameStride), count: frameStride, name: "tokens")
         }
 
-        if shouldCancel?() == true { throw VGGTMuError.message("VGGT-μ cancelled") }
+        try checkCancellation()
 
         // 2. Trunk (12-step looped frame + global attention + CameraHead + ScaleHead)
         onStatus?("VGGT-μ estimating rough cameras (\(n) photos)…")
@@ -165,10 +174,11 @@ enum VGGTMuRunner {
             throw VGGTMuError.message("VGGT-μ trunk missing expected outputs.")
         }
 
-        let poseEnc = readFloats(poseEncArr, count: n * 9)
-        let feat = readFloats(featArr, count: n * featDim)
-        let logScale = Double(readFloats(scaleArr, count: 1)[0])
+        let poseEnc = try readFloats(poseEncArr, count: n * 9, name: "pose_enc")
+        let feat = try readFloats(featArr, count: n * featDim, name: "feat")
+        let logScale = Double(try readFloats(scaleArr, count: 1, name: "log_scale")[0])
         let scale = exp(logScale)
+        guard scale.isFinite, scale > 0 else { throw VGGTMuError.message("VGGT-μ returned an invalid scene scale.") }
 
         // 3. RelHead on ordered pairs (i != j) in chunks <= 4096
         let totalPairs = n * (n - 1)
@@ -192,7 +202,7 @@ enum VGGTMuRunner {
         let chunkSize = 4096
         var offset = 0
         while offset < totalPairs {
-            if shouldCancel?() == true { throw VGGTMuError.message("VGGT-μ cancelled") }
+            try checkCancellation()
             let count = min(chunkSize, totalPairs - offset)
             let pfArr = try MLMultiArray(shape: [count, 2 * featDim] as [NSNumber], dataType: .float32)
             let pfPtr = pfArr.dataPointer.bindMemory(to: Float.self, capacity: count * 2 * featDim)
@@ -210,7 +220,7 @@ enum VGGTMuRunner {
             guard let relArr = rOut.featureValue(for: "rel_out")?.multiArrayValue else {
                 throw VGGTMuError.message("VGGT-μ RelHead missing 'rel_out' output.")
             }
-            let rv = readFloats(relArr, count: count * 29)
+            let rv = try readFloats(relArr, count: count * 29, name: "rel_out")
             for k in 0..<count {
                 let ii = pairI[offset + k]
                 let jj = pairJ[offset + k]
@@ -233,8 +243,10 @@ enum VGGTMuRunner {
 
         // 4. Anisotropic pose averaging (rotation coordinate descent + weighted LS translation)
         onStatus?("VGGT-μ solving global camera graph…")
-        let (absR, absT) = solveAnisotropicPoseGraph(
-            n: n, relT: relPoseT, relQ: relPoseQ, infoParams: relInfoParams, conf: relConf
+        try checkCancellation()
+        let (absR, absT) = try solveAnisotropicPoseGraph(
+            n: n, relT: relPoseT, relQ: relPoseQ, infoParams: relInfoParams, conf: relConf,
+            checkCancellation: checkCancellation
         )
 
         // Confidence-weighted FoV (frame 0 uses poseEnc directly or column-weighted mean)
@@ -268,6 +280,9 @@ enum VGGTMuRunner {
                 R[6], R[7], R[8], 0,
                 c0,   c1,   c2,   1,
             ]
+            guard c2w.allSatisfy(\.isFinite), fx.isFinite, fy.isFinite, fx > 0, fy > 0 else {
+                throw VGGTMuError.message("VGGT-μ returned an invalid pose for \(imageURLs[i].lastPathComponent).")
+            }
             cameras.append(VGGTMuRoughCamera(
                 name: imageURLs[i].lastPathComponent,
                 index: i,
@@ -445,8 +460,9 @@ enum VGGTMuRunner {
         relQ: [Double],
         infoParams: [Double],
         conf: [Double],
-        confThreshold: Double = 0.9
-    ) -> ([[Double]], [[Double]]) {
+        confThreshold: Double = 0.9,
+        checkCancellation: () throws -> Void
+    ) throws -> ([[Double]], [[Double]]) {
         // 1. Connected valid graph (threshold + Kruskal MST fallback)
         var valid = [Bool](repeating: false, count: n * n)
         for i in 0..<n {
@@ -574,6 +590,7 @@ enum VGGTMuRunner {
         // Initial rotations: identity
         var absR = [[Double]](repeating: [1,0,0, 0,1,0, 0,0,1], count: n)
         for _ in 0..<250 {
+            try checkCancellation()
             var maxDelta = 0.0
             for k in 0..<n {
                 var M = [Double](repeating: 0, count: 9)
@@ -647,11 +664,10 @@ enum VGGTMuRunner {
             var ipiv = [__LAPACK_int](repeating: 0, count: dim)
             var info: __LAPACK_int = 0
             dgesv_(&nVar, &nrhs, &H, &lda, &ipiv, &rhs, &ldb, &info)
-            if info == 0 {
-                for i in 1..<n {
-                    let off = (i - 1) * 3
-                    absT[i] = [rhs[off], rhs[off+1], rhs[off+2]]
-                }
+            guard info == 0 else { throw VGGTMuError.message("VGGT-μ could not solve camera translations.") }
+            for i in 1..<n {
+                let off = (i - 1) * 3
+                absT[i] = [rhs[off], rhs[off+1], rhs[off+2]]
             }
         }
         return (absR, absT)
@@ -713,7 +729,9 @@ enum VGGTMuRunner {
         return (arr, cropped.width, cropped.height)
     }
 
-    private static func copyFloatArray(_ src: MLMultiArray, to dst: UnsafeMutablePointer<Float>, count: Int) {
+    // Validate before the next prediction or the camera graph can propagate a bad embedding.
+    private static func copyFloatArray(_ src: MLMultiArray, to dst: UnsafeMutablePointer<Float>, count: Int, name: String) throws {
+        guard src.count >= count else { throw VGGTMuError.message("VGGT-μ output '\(name)' is incomplete.") }
         if src.dataType == .float32 {
             let s = src.dataPointer.bindMemory(to: Float.self, capacity: count)
             memcpy(dst, s, count * MemoryLayout<Float>.stride)
@@ -723,12 +741,16 @@ enum VGGTMuRunner {
         } else {
             for i in 0..<count { dst[i] = src[i].floatValue }
         }
+        guard UnsafeBufferPointer(start: dst, count: count).allSatisfy(\.isFinite) else {
+            throw VGGTMuError.message("VGGT-μ output '\(name)' contains non-finite values.")
+        }
     }
 
-    private static func readFloats(_ src: MLMultiArray, count: Int) -> [Float] {
+    static func readFloats(_ src: MLMultiArray, count: Int, name: String) throws -> [Float] {
+        guard count > 0, count <= src.count else { throw VGGTMuError.message("VGGT-μ output '\(name)' is incomplete.") }
         var out = [Float](repeating: 0, count: count)
-        out.withUnsafeMutableBufferPointer { buf in
-            copyFloatArray(src, to: buf.baseAddress!, count: count)
+        try out.withUnsafeMutableBufferPointer { buf in
+            try copyFloatArray(src, to: buf.baseAddress!, count: count, name: name)
         }
         return out
     }

@@ -521,7 +521,20 @@ endif()
 
 # Native SwiftUI macOS Studio app (PlinthSplat.app) covering the full pipeline.
 option(INSTANTGS_BUILD_STUDIO "Build native SwiftUI InstantGS Studio app" ON)
+option(INSTANTGS_BUILD_GOSSAMER "Build Gossamer's native Metal camera finder for Studio" ON)
 if(INSTANTGS_BUILD_STUDIO)
+    if(INSTANTGS_BUILD_GOSSAMER)
+        set(_camera_dir "${CMAKE_CURRENT_SOURCE_DIR}/metal/gossamer")
+        set(_camera_bin "${CMAKE_CURRENT_BINARY_DIR}/instantgs-gossamer")
+        add_custom_command(
+            OUTPUT "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md"
+            COMMAND bash "${_camera_dir}/build_camera.sh" "${CMAKE_CURRENT_BINARY_DIR}"
+            DEPENDS "${_camera_dir}/build_camera.sh" "${_camera_dir}/PlinthCamera.swift"
+                "${_camera_dir}/CameraReport.swift" "${_camera_dir}/NOTICE.md"
+                "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-camera.patch"
+            COMMENT "Building Gossamer camera helper" VERBATIM)
+        add_custom_target(instantgs-gossamer-helper DEPENDS "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md")
+    endif()
     add_library(instantgs_studio_bridge STATIC
         metal/studio/Bridge/IGSStudioEngine.mm
         viewer/model.cpp
@@ -560,7 +573,8 @@ if(INSTANTGS_BUILD_STUDIO)
 
     file(GLOB STUDIO_SWIFT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Sources/*.swift")
     add_custom_target(instantgs-studio ALL
-        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/build_studio_app.sh"
+        COMMAND "${CMAKE_COMMAND}" -E env "INSTANTGS_BUILD_GOSSAMER=$<IF:$<BOOL:${INSTANTGS_BUILD_GOSSAMER}>,ON,OFF>"
+            bash "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/build_studio_app.sh"
             "${CMAKE_CURRENT_BINARY_DIR}"
             "${CMAKE_CURRENT_SOURCE_DIR}"
             "${STUDIO_WEBP_LIB}"
@@ -569,6 +583,7 @@ if(INSTANTGS_BUILD_STUDIO)
             $<$<TARGET_EXISTS:instantgs-heic-extract>:instantgs-heic-extract>
             $<$<TARGET_EXISTS:instantgs-vision-mask>:instantgs-vision-mask>
             $<$<TARGET_EXISTS:instantgs-sfm-metal>:instantgs-sfm-metal>
+            $<$<TARGET_EXISTS:instantgs-gossamer-helper>:instantgs-gossamer-helper>
             ${STUDIO_SWIFT_SOURCES}
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Bridge/IGSStudioEngine.h"
             "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/Bridge/InstantGSStudio-Bridging-Header.h"
@@ -584,6 +599,12 @@ if(INSTANTGS_BUILD_STUDIO)
     )
 
     if(INSTANTGS_BUILD_TESTS)
+        add_test(NAME instantgs-preparation-test
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/build_studio_app.sh"
+                "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
+                "${STUDIO_WEBP_LIB}" "${STUDIO_SHARPYUV_LIB}" --test-preparation
+        )
+
         add_executable(instantgs-studio-test
             metal/tests/test_studio.mm
         )

@@ -1730,6 +1730,22 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     return YES;
 }
 
++ (NSDictionary<NSString *, id> *)existingReconstructionAtPath:(NSString *)path {
+    if (!path.length) return nil;
+    try {
+        fs::path root(path.fileSystemRepresentation);
+        igs_metal::ExistingReconstruction model;
+        if (igs_metal::inspect_reconstruction(root.string(), model)) {
+            return @{@"dataset":[NSString stringWithUTF8String:root.c_str()], @"kind":@"COLMAP",
+                     @"sparse":[NSString stringWithUTF8String:model.sparse_dir.c_str()],
+                     @"views":@(model.views), @"fisheye":@(model.fisheye)};
+        }
+    } catch (const std::exception&) {
+        return nil;
+    }
+    return nil;
+}
+
 + (IGSProbeResult *)probeInputAtPath:(NSString *)path {
     IGSProbeResult* res = [[IGSProbeResult alloc] init];
     if (!path || path.length == 0) return res;
@@ -2102,6 +2118,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     std::lock_guard<std::recursive_mutex> lk(_mu);
     try {
         igs_metal::SceneLoadOptions lo{};
+        if (auto stop = config.shouldCancel) lo.should_cancel = [stop] { return stop() == YES; };
         lo.resolution = config.resolution;
         lo.eval_split = config.evalSplit;
         lo.undistort = config.undistort;
@@ -2116,6 +2133,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         const std::string srcPath([config.sourcePath UTF8String]);
         // Load replacement dataset completely BEFORE destroying any active live/edit state.
         igs_metal::ColmapScene scene = igs_metal::load_scene(*_ctx, srcPath, lo);
+        if (lo.should_cancel && lo.should_cancel()) throw std::runtime_error("Cancelled");
 
         if (_live) {
             _live->trainer().flush_async();
@@ -2177,10 +2195,13 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         const std::string resumePath = (config.resumePath && config.resumePath.length > 0)
             ? std::string([config.resumePath UTF8String])
             : std::string();
+        // The live evaluator already scores the last iteration when an interval
+        // is enabled. Reuse it for a single final holdout pass, without scoring train views.
+        const uint32_t evalEvery = config.evalEvery ? config.evalEvery : (config.evalSplit ? tc.iterations : 0u);
         _live = std::make_unique<igs_metal::LiveTrainSession>(
             *_ctx, *_rast, std::move(scene), tc,
             config.progressive, true, config.evalSplit, batch_explicit, lo.image_cache_mb,
-            resumePath, config.saveResume, config.evalEvery);
+            resumePath, config.saveResume, evalEvery, lo.should_cancel);
 
         // Populate ModelFolder cameras for unified viewport navigation & mesh export
         igs::ModelFolder mf;
@@ -2323,6 +2344,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
             double sp = 0.0, ss = 0.0;
             size_t cnt = 0;
             for (const auto& v : views) {
+                if (_live->is_cancelled()) throw std::runtime_error("Cancelled");
                 @autoreleasepool {
                     auto h = _live->image_cache().acquire_full_res(*_ctx, v);
                     if (!h.img || !h.img->valid()) continue;
@@ -3560,25 +3582,33 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     std::lock_guard<std::recursive_mutex> lk(_mu);
     NSMutableArray<IGSPhotoDiagnostic*>* out = [NSMutableArray array];
     if (!_live) return out;
-    const auto& tv = _live->scene().train_views;
-    for (size_t i = 0; i < tv.size(); ++i) {
-        const auto& v = tv[i];
+    // Merge in source order. Only the training array indexes viewport cameras.
+    const auto& train = _live->scene().train_views;
+    const auto& test = _live->scene().test_views;
+    size_t i = 0, j = 0;
+    while (i < train.size() || j < test.size()) {
+        const bool held = i == train.size() || (j < test.size() && test[j].id < train[i].id);
+        const auto& v = held ? test[j] : train[i];
         IGSPhotoDiagnostic* d = [[IGSPhotoDiagnostic alloc] init];
         d.imagePath = [NSString stringWithUTF8String:v.image_path.c_str()];
         const std::string fn = fs::path(v.image_path).filename().string();
         d.fileName = [NSString stringWithUTF8String:fn.c_str()];
         d.exposureGain = v.exif_exposure_gain;
-        d.cameraIndex = static_cast<NSInteger>(i);
+        d.cameraIndex = held ? -1 : static_cast<NSInteger>(i);
         NSInteger sup = 0;
         if (auto it = _cachedSupportByName.find(fn); it != _cachedSupportByName.end()) sup = it->second;
         d.supportPoints = sup;
-        if (sup > 0 && sup < 40) {
+        if (held) {
+            d.status = 4; d.reason = @"";
+            ++j;
+        } else if (sup > 0 && sup < 40) {
             d.status = 2; d.reason = @"few_points";
         } else if (d.exposureGain > 2.0f || d.exposureGain < 0.5f) {
             d.status = 2; d.reason = @"exposure";
         } else {
             d.status = 1; d.reason = @"";
         }
+        if (!held) ++i;
         [out addObject:d];
     }
     return out;

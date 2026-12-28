@@ -19,6 +19,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
     case biRefNet
     case da3Depth
     case vggtmu
+    case gossamer
 
     var id: String { rawValue }
 
@@ -26,6 +27,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "BiRefNet CoreML"
         case .da3Depth: return "Depth Anything 3 CoreML"
+        case .gossamer: return "Gossamer Cameras"
         case .vggtmu: return "VGGT-μ Rough Cameras"
         }
     }
@@ -36,6 +38,8 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
             return "High-precision foreground masking for hair, whiskers, and fine edges (1024px, MIT)."
         case .da3Depth:
             return "Zero-LiDAR monocular depth supervision for regular photos and video (504px, Apache-2.0)."
+        case .gossamer:
+            return "VGGT-μ weights for Gossamer’s Metal camera solver. Auto uses this for 33–256 ordinary photos with default matching settings. Built with DINOv3."
         case .vggtmu:
             return "Hybrid rough → exact cameras up to 256 photos (100 keyframes + Vision/SfM; MIT + Meta DINOv3 License)."
         }
@@ -57,6 +61,8 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
                 URL(string: "https://huggingface.co/mlboydaisuke/coreml-zoo/resolve/c01cbd3a49a6b4a33605572fbfc0c31501de41b7/depth_anything_v3/DepthAnythingV3_small_504.mlpackage.zip")!,
                 URL(string: "https://github.com/lanxinger/plinth-splat/releases/download/models-v1/DepthAnythingV3_small_504.mlpackage.zip")!,
             ]
+        case .gossamer:
+            return [URL(string: "https://media.githubusercontent.com/media/Fabric-Project/Gossamer/b38dd6edd212cdb245537df8596fe1f7a6bd3be8/Model/vggt-mu-half.safetensors")!]
         case .vggtmu:
             return [
                 URL(string: "https://github.com/lanxinger/plinth-splat/releases/download/models-v1/VGGTMu-CoreML-v1.zip")!,
@@ -66,6 +72,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
 
     var primarySourceLabel: String {
         let host = downloadURL.host?.lowercased() ?? ""
+        if host == "media.githubusercontent.com" { return "GitHub (Fabric-Project)" }
         if host.contains("github.com") { return "GitHub Releases" }
         if host.contains("huggingface.co") { return "Hugging Face" }
         return host.isEmpty ? "server" : host
@@ -75,6 +82,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "46e7f3306069d1385761c0db86d65913dc3f980bf5348eb0c3db429e3f8414b7"
         case .da3Depth: return "c10f8afa01fdc1d22682014824d8e40df67921f96c328f69118ecb725641f78d"
+        case .gossamer: return "a5f3a2aa81e818eb0feed1ef2729aea076eabfaa84e7691a3cde814c00622680"
         case .vggtmu: return "d5c6e05d46833f196f693c8822f2a40c8151be034bf2d445371f2cfb3e7db70e"
         }
     }
@@ -83,6 +91,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return 82
         case .da3Depth: return 46
+        case .gossamer: return 241
         case .vggtmu: return 703
         }
     }
@@ -92,19 +101,19 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
     }
 
     var requiresLicenseAcceptance: Bool {
-        self == .vggtmu
+        self == .vggtmu || self == .gossamer
     }
 
     var licenseTitle: String {
         switch self {
-        case .vggtmu: return "VGGT-μ & Meta DINOv3 License"
+        case .vggtmu, .gossamer: return "VGGT-μ & Meta DINOv3 License"
         default: return "\(displayName) License"
         }
     }
 
     var licenseLinks: [(label: String, url: URL)] {
         switch self {
-        case .vggtmu:
+        case .vggtmu, .gossamer:
             return [
                 ("Meta DINOv3 License (LICENSE.md)", URL(string: "https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md")!),
                 ("VGGT-μ MIT License", URL(string: "https://github.com/davnords/VGGT-Mu/blob/main/LICENSE")!),
@@ -118,6 +127,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "BiRefNetLite-1024-FP16Compute-FP32IO.mlpackage"
         case .da3Depth: return "DepthAnythingV3_small_504.mlpackage"
+        case .gossamer: return "vggt-mu-half.safetensors"
         case .vggtmu: return "VGGTMu"
         }
     }
@@ -126,6 +136,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "BiRefNet.mlpackage"
         case .da3Depth: return "DA3MONO.mlpackage"
+        case .gossamer: return "vggt-mu-half.safetensors"
         case .vggtmu: return "VGGTMu"
         }
     }
@@ -134,6 +145,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return ["BiRefNet.mlpackage", "BiRefNet.mlmodelc"]
         case .da3Depth: return ["DA3MONO.mlpackage", "DA3MONO.mlmodelc", "DA3.mlpackage", "DA3.mlmodelc"]
+        case .gossamer: return [installFileName]
         case .vggtmu: return ["VGGTMu"]
         }
     }
@@ -142,6 +154,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "PLINTH_BIREFNET_COREML"
         case .da3Depth: return "PLINTH_DA3_COREML"
+        case .gossamer: return "PLINTH_GOSSAMER_MODEL"
         case .vggtmu: return "PLINTH_VGGTMU_COREML"
         }
     }
@@ -150,6 +163,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return ["BiRefNet.mlpackage", "BiRefNet.mlmodelc", "birefnet.mlpackage", "birefnet.mlmodelc"]
         case .da3Depth: return ["DA3MONO.mlpackage", "DA3MONO.mlmodelc", "DA3.mlpackage", "DA3.mlmodelc", "da3.mlpackage", "da3.mlmodelc"]
+        case .gossamer: return [installFileName]
         case .vggtmu: return ["VGGTMu"]
         }
     }
@@ -158,6 +172,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "BiRefNet-LICENSES"
         case .da3Depth: return "DA3-LICENSES"
+        case .gossamer: return "Gossamer-LICENSES"
         case .vggtmu: return "VGGTMu-LICENSES"
         }
     }
@@ -167,6 +182,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         case .biRefNet, .da3Depth:
             // Verified on M4 Pro: .cpuAndGPU loads 7x-48x faster than .all with best steady-state latency and 0 NaNs.
             return [.cpuAndGPU, .cpuOnly, .all]
+        case .gossamer: return []
         case .vggtmu:
             return [.cpuAndGPU, .cpuOnly]
         }
@@ -176,7 +192,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return ["mask_logits", "mask", "logits", "output"]
         case .da3Depth: return ["depth", "disparity", "depth_map", "output"]
-        case .vggtmu: return []
+        case .vggtmu, .gossamer: return []
         }
     }
 
@@ -184,6 +200,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "person.crop.rectangle"
         case .da3Depth: return "waveform.path.ecg"
+        case .gossamer: return "camera.on.rectangle"
         case .vggtmu: return "camera.metering.matrix"
         }
     }
@@ -211,6 +228,11 @@ enum NativeCoreMLRunner {
 
     static func isValidModel(_ kind: CoreMLModelKind, at url: URL) -> Bool {
         let fm = FileManager.default
+        if kind == .gossamer {
+            guard let size = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+                  size.isRegularFile == true else { return false }
+            return size.fileSize == 241_121_792
+        }
         if kind == .vggtmu {
             var isDir: ObjCBool = false
             guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
@@ -279,8 +301,23 @@ enum NativeCoreMLRunner {
         defaultModelsDirectory.appendingPathComponent(CoreMLModelKind.biRefNet.installFileName, isDirectory: true)
     }
 
+    static func verifyChecksum(of file: URL, for kind: CoreMLModelKind,
+                               cancelled: () -> Bool = { false }) throws {
+        var hash = SHA256()
+        let input = try FileHandle(forReadingFrom: file)
+        defer { try? input.close() }
+        while let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+            if cancelled() { throw CancellationError() }
+            hash.update(data: chunk)
+        }
+        let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        guard actual == kind.expectedSHA256 else {
+            throw NativeCoreMLError.message("\(kind.displayName) checksum mismatch (got \(actual.prefix(12))…).")
+        }
+    }
+
     static func installedModelURL(for kind: CoreMLModelKind, explicit: String = "") -> URL? {
-        if kind.isMultiPackageBundle {
+        if kind.isMultiPackageBundle || kind == .gossamer {
             var cands: [URL] = []
             let trimmed = explicit.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty { cands.append(URL(fileURLWithPath: trimmed)) }
@@ -289,11 +326,11 @@ enum NativeCoreMLRunner {
             }
             if let res = Bundle.main.resourceURL {
                 for name in kind.defaultSearchNames {
-                    cands.append(res.appendingPathComponent("Models/\(name)", isDirectory: true))
+                    cands.append(res.appendingPathComponent("Models/\(name)", isDirectory: kind.isMultiPackageBundle))
                 }
             }
             for name in kind.defaultSearchNames {
-                cands.append(defaultModelsDirectory.appendingPathComponent(name, isDirectory: true))
+                cands.append(defaultModelsDirectory.appendingPathComponent(name, isDirectory: kind.isMultiPackageBundle))
             }
             for cand in cands where isValidModel(kind, at: cand) {
                 return cand
@@ -430,6 +467,7 @@ enum NativeCoreMLRunner {
         private func sourceLabel(for index: Int) -> String {
             guard index < urls.count else { return "server" }
             let host = urls[index].host?.lowercased() ?? ""
+            if host == "media.githubusercontent.com" { return "GitHub (Fabric-Project)" }
             if host.contains("github.com") { return "GitHub Releases" }
             if host.contains("huggingface.co") { return "Hugging Face" }
             return host.isEmpty ? "server" : host
@@ -505,15 +543,17 @@ enum NativeCoreMLRunner {
             do {
                 try fm.moveItem(at: location, to: tmpZip)
                 onProgress(0.87, "Verifying SHA-256 checksum…")
-                var hasher = SHA256()
-                let fh = try FileHandle(forReadingFrom: tmpZip)
-                defer { try? fh.close() }
-                while let chunk = try fh.read(upToCount: 1024 * 1024), !chunk.isEmpty {
-                    hasher.update(data: chunk)
-                }
-                let actualSHA = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-                guard actualSHA == kind.expectedSHA256 else {
-                    throw NativeCoreMLError.message("\(kind.displayName) checksum mismatch (got \(actualSHA.prefix(12))…).")
+                try NativeCoreMLRunner.verifyChecksum(of: tmpZip, for: kind)
+                if kind == .gossamer {
+                    // This download is a single safetensors file, not a Core ML zip.
+                    let directory = NativeCoreMLRunner.defaultModelsDirectory
+                    let target = directory.appendingPathComponent(kind.installFileName)
+                    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+                    guard !handle.isCancelled else { throw CancellationError() }
+                    try Data(contentsOf: tmpZip, options: .mappedIfSafe).write(to: target, options: .atomic)
+                    onProgress(1, "\(kind.displayName) ready")
+                    finish(.success(target), session: session)
+                    return
                 }
 
                 onProgress(0.90, "Extracting \(kind.displayName)…")

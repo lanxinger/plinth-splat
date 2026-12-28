@@ -1,0 +1,115 @@
+--- a/VGGT/VGGTMu.swift
++++ b/VGGT/VGGTMu.swift
+@@ -53,7 +53,9 @@
+         try weights.waitUntilLoaded()
+         lap("load model")
+         // The encoder's work grows with the photos, the rest with the square of the chosen ones.
+-        let share = Double(images.count) / (Double(images.count) + Double(chosen.count) * (1 + Double(chosen.count) / 40))
++        let n = Double(chosen.count)
++        let encoding = Double(images.count)
++        let share: Double = encoding / (encoding + n * (1.0 + n / 40.0))
+
+         let frames = chosen.count, perFrame = rows * columns + Self.specialTokens, frameFloats = perFrame * Self.dim
+         let encoded = try makeBuffer(images.count * frameFloats * 4), classes = try makeBuffer(images.count * Self.encoderDim * 4)
+--- a/ColmapScene.swift
++++ b/ColmapScene.swift
+@@ -13,6 +13,8 @@
+     public struct Point: Sendable {
+         public var position: SIMD3<Float>
+         public var color: SIMD3<UInt8>
++        // Plinth needs original feature measurements for COLMAP track export.
++        var observations: [PlinthObservation] = []
+     }
+
+     public let train, test: [View]
+--- a/Refine/CameraRefiner.swift
++++ b/Refine/CameraRefiner.swift
+@@ -483,7 +483,12 @@
+                 color += ColorMatch.apply(gains[o.photo], to: SIMD3<Float>(o.color))
+                 support[o.photo] += 1
+             }
+-            output.append(.init(position: position, color: SIMD3<UInt8>(color / Float(track.observations.count))))
++            let observations = track.observations.map { o in
++                let camera = shots[o.photo].guess
++                let size = SIMD2(Float(camera.width), Float(camera.height))
++                return PlinthObservation(photo: o.photo, uv: features[o.photo].positions[o.feature] / size)
++            }
++            output.append(.init(position: position, color: SIMD3<UInt8>(color / Float(track.observations.count)), observations: observations))
+         }
+         // Distances have no unit. Putting the median point 5 units away suits the trainer's near plane.
+         let unit = Similarity(scale: 5 / PoseComparison.median(depths), rotation: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1), translation: .zero)
+--- a/GPU.swift
++++ b/GPU.swift
+@@ -34,7 +34,7 @@
+     }
+
+     private func makeLibrary(_ file: String) throws -> MTLLibrary {
+-        guard let url = Bundle.module.url(forResource: file, withExtension: "metal", subdirectory: "Shaders") else {
++        guard let url = PlinthCamera.shader(file) else {
+             throw GossamerError.gpu("missing shader \(file).metal")
+         }
+         var source = try String(contentsOf: url, encoding: .utf8)
+--- a/PreviewScene.swift
++++ b/PreviewScene.swift
+@@ -52,7 +52,7 @@
+     private var points: MTLBuffer?, depthTexture: MTLTexture?
+
+     public init(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) throws {
+-        guard let queue = device.makeCommandQueue(), let url = Bundle.module.url(forResource: "Scene", withExtension: "metal", subdirectory: "Shaders") else { throw GossamerError.gpu("can't draw cameras") }
++        guard let queue = device.makeCommandQueue(), let url = PlinthCamera.shader("Scene") else { throw GossamerError.gpu("can't draw cameras") }
+         (self.device, self.queue) = (device, queue)
+         let library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: nil)
+         func pipeline(_ vertex: String, _ fragment: String) throws -> MTLRenderPipelineState {
+--- a/Shaders/Matching.metal
++++ b/Shaders/Matching.metal
+@@ -19,18 +19,20 @@
+-/// Reads row `id` of the table, which has `size.y` columns. Four columns at a time, each with its own best. Lists the rows
+-/// that may match.
++/// Plinth: scan adjacent columns with a whole SIMD group per row. Keep both
++/// scores, including equal scores from distinct columns, for the ratio test.
+ kernel void bestInRow(device const half *similarities [[buffer(0)]],
+                       constant uint2 &size [[buffer(1)]],
+                       device Match *matches [[buffer(2)]],
+                       constant float2 &limits [[buffer(4)]], // Largest angle, and largest share of the runner-up's
+                       device uint *list [[buffer(5)]],
+                       device atomic_uint &listed [[buffer(6)]],
+-                      uint id [[thread_position_in_grid]]) {
++                      uint threadID [[thread_position_in_grid]],
++                      uint lane [[thread_index_in_simdgroup]]) {
++    uint id = threadID / 32;
+     device const half *row = similarities + id * size.y;
+     device const packed_half4 *fours = (device const packed_half4 *)row;
+     uint count = size.y / 4;
+     half4 best = -1, second = -1;
+     ushort4 at = 0;
+-    for (uint j = 0; j < count; j++) {
++    for (uint j = lane; j < count; j += 32) {
+         half4 similarity = half4(fours[j]);
+         bool4 isBetter = similarity > best;
+         second = select(max(second, similarity), best, isBetter);
+@@ -45,7 +47,13 @@
+         consider(match, best[k], index);
+         match.second = max(match.second, float(second[k]));
+     }
+-    for (uint j = count * 4; j < size.y; j++) { consider(match, row[j], j); }
++    uint tail = count * 4 + lane;
++    if (tail < size.y) { consider(match, row[tail], tail); }
++    float winner = simd_max(match.best);
++    uint index = simd_min(match.best == winner ? match.index : UINT_MAX);
++    float next = simd_max(match.best == winner && match.index == index ? match.second : match.best);
++    if (lane != 0) { return; }
++    match = {index, winner, next};
+     matches[id] = match;
+     float angle = precise::acos(clamp(match.best, -1.0f, 1.0f)), runnerUp = precise::acos(clamp(match.second, -1.0f, 1.0f));
+     if (match.best > 0 && angle < limits.x && angle < limits.y * runnerUp) {
+--- a/Refine/FeatureMatcher.swift
++++ b/Refine/FeatureMatcher.swift
+@@ -77,7 +77,7 @@
+                         encoder.set(bestInRow, [0: table, 2: output, 5: list, 6: listed], offsets: [2: rows])
+                         encoder.setBytes(&size, length: MemoryLayout.stride(ofValue: size), index: 1)
+                         encoder.setBytes(&limits, length: MemoryLayout.stride(ofValue: limits), index: 4)
+-                        encoder.dispatch(threads: n)
++                        encoder.dispatch(threads: n * 32) // Plinth: one SIMD group per row
+                         encoder.set(sizeList, [6: listed, 7: groups])
+                         encoder.dispatch(threads: 1)
+                         encoder.set(bestInColumn, [0: descriptors, 2: output, 3: output, 4: descriptors, 5: list],
