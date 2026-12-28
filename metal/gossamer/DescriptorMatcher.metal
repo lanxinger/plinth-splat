@@ -39,6 +39,7 @@ kernel void descriptorTiles(device const half *first [[buffer(0)]],
     // 128 * 255^2 fits in 23 bits, so reverse scores are exact in float.
     // A lower feature index wins ties. Equal scores still count twice.
     uint2 best = 0, runner = 0;
+    #pragma clang loop unroll_count(32)
     for (uint i = 0; i < 32; ++i) {
         uint f = as_type<ushort>(half(block[lane * 33 + i]));
         uint r = uint(block[i * 33 + lane] * 262144.0f);

@@ -28,13 +28,14 @@ tar -xzf "$archive" -C "$scratch" --strip-components=1 \
 core="$scratch/GossamerCore/Sources/GossamerCore"
 patch -s -d "$core" -p1 < "$here/../patches/gossamer-camera.patch"
 patch -s -d "$core" -p1 < "$here/../patches/gossamer-solver.patch"
+patch -s -d "$core" -p1 < "$here/../patches/gossamer-blur.patch"
 xcrun -sdk macosx swiftc -swift-version 6 -parse-as-library -O -whole-module-optimization \
     -target arm64-apple-macosx15.0 -module-name GossamerCore \
     "$core"/*.swift "$core"/*/*.swift "$here/CameraReport.swift" "$here/PlinthCamera.swift" \
     "$here/DescriptorMatcher.swift" "$here/CameraSolver.swift" -o "$scratch/instantgs-gossamer"
 mkdir -p "$build/Gossamer"
 cp -R "$core/Shaders" "$build/Gossamer/"
-cp "$here/DescriptorMatcher.metal" "$build/Gossamer/Shaders/"
+cp "$here/DescriptorMatcher.metal" "$here/FeatureBlur.metal" "$build/Gossamer/Shaders/"
 cp "$scratch/LICENSE" "$scratch/NOTICE" "$build/Gossamer/"
 cp "$scratch/Model/DINOv3-LICENSE.md" "$build/Gossamer/"
 cp "$here/NOTICE.md" "$build/Gossamer/NOTICE.md"

@@ -156,7 +156,7 @@ struct PreparationTests {
         func run(_ name: String, parallel: Bool, fail: Bool = false) throws -> [Data] {
             let dir = root.appendingPathComponent(name)
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            let files = (0..<13).map { dir.appendingPathComponent("img_\($0).jpg") }
+            let files = (0..<53).map { dir.appendingPathComponent("img_\($0).jpg") }
             let items = files.enumerated().map { i, file in
                 ["src": fail && i == 7 ? dir.appendingPathComponent("absent.png").path : source.path,
                  "dst_image": file.path, "stem": "img_\(i)"]
@@ -169,6 +169,7 @@ struct PreparationTests {
                 cancelToken: NativePipelineCancelToken())
             if fail {
                 precondition(rc != 0 && !fm.fileExists(atPath: meta.path))
+                if !parallel { precondition(!fm.fileExists(atPath: files[8].path)) }
                 return []
             }
             precondition(rc == 0)
@@ -178,6 +179,7 @@ struct PreparationTests {
         let parallel = try run("parallel", parallel: true)
         precondition(serial == parallel)
         _ = try run("failed", parallel: true, fail: true)
+        _ = try run("serial-failed", parallel: false, fail: true)
     }
 
     static func testMaskPrefetch() throws {

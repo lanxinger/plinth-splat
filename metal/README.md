@@ -261,7 +261,9 @@ open build/PlinthSplat.app
 
 Studio and the Batch Queue share the following settings for unposed inputs. Selecting a preset sets the pose backend and matcher to Auto. It leaves capture type, turntable mode, photo limits, calibration, mask tuning and training settings alone.
 
-For still captures, Studio stages independent photos in parallel. The native helper limits concurrency to one worker per 4 GiB of physical memory, with a minimum of one and a maximum of six or the active CPU count, whichever is smaller. JPEG quality stays at 95. Each job keeps the original EXIF orientation handling, depth and gravity extraction. The helper assembles metadata in input order. Standalone `instantgs-heic-extract` manifests run serially unless given `--parallel`, which requires independent output paths.
+For still captures, Studio stages independent photos as workers become free. The helper assembles metadata in input order. JPEG quality stays at 95 with the same EXIF orientation, depth and gravity handling. Standalone `instantgs-heic-extract` manifests run serially unless given `--parallel`, which requires independent output paths.
+
+The helper logs the initial `STAGING_WORKERS` count. It caps workers at 12, the active CPU count and the number of photos. It reads image headers and budgets for the largest frame at 16 bytes per pixel plus 32 MiB per worker, with a minimum estimate of 192 MiB. The budget is the smaller of one eighth of physical memory and half the estimated available memory. Workers recheck after every four photos and retire if headroom falls. At least one worker processes a nonempty manifest, including when dimensions or memory statistics are unavailable. Actual memory use can differ from these estimates.
 
 | Preset | COLMAP Vision neighbors per photo | COLMAP SIFT feature limit | Object masks | DA3 without sensor depth |
 |---|---:|---:|---|---|
@@ -288,7 +290,9 @@ Install **Models & Add-ons → Gossamer Cameras** to enable the [Gossamer camera
 
 On Macs with at least 16 GiB of memory, Studio can generate Apple Vision masks while Gossamer works on the same staged photos. This applies when automatic masking is enabled and there is no explicit mask or existing mask directory. The trial keeps its masks private until the camera checks pass. The normal mask pass checks the file hashes and records only registered images. A failed mask job gets another attempt after solving. A rejected camera job stops the mask worker before COLMAP starts.
 
-The [Metal descriptor matcher](gossamer/DescriptorMatcher.metal) compares each 32 × 32 block of features once. It retains the two strongest scores in each direction and merges them across blocks. For 8,192 features per photo the partial scores take 32 MiB plus 96 KiB for column records. The previous similarity table took 128 MiB. Forward scores use half precision and reverse scores retain the exact descriptor dot product. Ties favor the earliest index. Pair selection, feature limits, mutual checks and angular thresholds are unchanged.
+The [SIFT pyramid blur](gossamer/FeatureBlur.metal) processes two adjacent pixels per Metal thread. It preserves the Gaussian weights and tap order, with separate bounds checks for borders and odd widths. The log shows `GOSSAMER_BLUR paired` or `GOSSAMER_BLUR scalar` if the paired shader cannot load. The `instantgs-metal-blur-test` compares the two kernels byte for byte on both axes at every pyramid scale.
+
+The [Metal descriptor matcher](gossamer/DescriptorMatcher.metal) compares each 32 × 32 block of features once. It unrolls the 32 comparisons per lane, retains the two strongest scores in each direction and merges them across blocks. For 8,192 features per photo the partial scores take 32 MiB plus 96 KiB for column records. Forward scores use half precision and reverse scores retain the exact descriptor dot product. Ties favor the earliest index. Pair selection, feature limits, mutual checks and angular thresholds are unchanged.
 
 Look for `GOSSAMER_MATCHER tiled` in the preparation log. When the new pipelines cannot load, `GOSSAMER_MATCHER mps` indicates the original Metal Performance Shaders path. The usual camera validation and automatic COLMAP fallback apply to both. The `instantgs-metal-descriptor-test` suite checks the packaged shader against a CPU reference, including tied scores, partial tiles and zero padding.
 

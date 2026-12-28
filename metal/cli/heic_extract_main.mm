@@ -1,8 +1,12 @@
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#include <mach/mach.h>
 
 #include "metal/cli/heic_capture.h"
+#include "metal/cli/staging_concurrency.h"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -189,6 +193,39 @@ NSDictionary* stage_photo(NSDictionary* e, int quality) {
     return meta_to_dict(m, finalStem, imgName, depName);
 }
 
+uint64_t available_memory() {
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const auto host = mach_host_self();
+    const auto rc = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (rc != KERN_SUCCESS) return 0;
+    // Estimate reclaimable cache conservatively. Speculative pages are included in free_count.
+    return (uint64_t(vm.free_count) + std::min(vm.inactive_count, vm.external_page_count)) * vm_page_size;
+}
+
+bool valid_source(id entry) {
+    return [entry isKindOfClass:[NSDictionary class]] && [entry[@"src"] isKindOfClass:[NSString class]];
+}
+
+uint64_t largest_photo_bytes(NSArray* entries) {
+    uint64_t largest = 0;
+    for (id entry in entries) {
+        @autoreleasepool {
+            if (!valid_source(entry)) continue;
+            NSURL* url = [NSURL fileURLWithPath:entry[@"src"]];
+            CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+            if (!src) return UINT64_MAX;
+            NSDictionary* props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, nullptr));
+            CFRelease(src);
+            largest = std::max(largest, igs_metal::staging_photo_bytes(
+                [props[(__bridge NSString*)kCGImagePropertyPixelWidth] unsignedLongLongValue],
+                [props[(__bridge NSString*)kCGImagePropertyPixelHeight] unsignedLongLongValue]));
+        }
+    }
+    return largest;
+}
+
 int run_batch(const std::string& manifest_path, const std::string& out_meta_path, int quality, bool parallel) {
     NSURL* murl = [NSURL fileURLWithPath:[NSString stringWithUTF8String:manifest_path.c_str()]];
     NSData* mdata = [NSData dataWithContentsOfURL:murl];
@@ -209,37 +246,48 @@ int run_batch(const std::string& manifest_path, const std::string& out_meta_path
 
     // Studio supplies independent destinations in a private staging directory.
     // Other manifests can depend on previous entries, so keep them serial by default.
-    constexpr size_t max_workers = 6;
     NSProcessInfo* host = NSProcessInfo.processInfo;
-    const size_t workers = parallel ? std::clamp<size_t>(
-        std::min<size_t>(host.activeProcessorCount, host.physicalMemory / (4ull << 30)), 1, max_workers) : 1;
-    for (size_t start = 0; start < entries.count; start += workers) {
-        const size_t count = std::min<size_t>(workers, entries.count - start);
-        NSDictionary* __strong results[max_workers] = {};
-        auto* slots = results;
-        dispatch_apply(count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+    const size_t count = entries.count;
+    const uint64_t largest = parallel && count > 1 ? largest_photo_bytes(entries) : 0;
+    const auto worker_limit = [=]() {
+        return igs_metal::staging_workers(count, host.activeProcessorCount, host.physicalMemory,
+                                          available_memory(), largest);
+    };
+    const size_t workers = worker_limit();
+    if (parallel) std::cerr << "STAGING_WORKERS " << workers << "\n";
+
+    std::vector<NSDictionary* __strong> results(count);
+    auto* slots = results.data();
+    std::atomic<size_t> next{0};
+    auto* cursor = &next;
+    dispatch_apply(workers, DISPATCH_APPLY_AUTO, ^(size_t worker) {
+        for (size_t jobs = 0; ; ++jobs) {
+            // Retire excess workers if free memory drops during a long import.
+            if (worker && jobs && jobs % 4 == 0 && worker >= worker_limit()) break;
+            const size_t i = cursor->fetch_add(1, std::memory_order_relaxed);
+            if (i >= count) break;
             @autoreleasepool {
-                id obj = entries[start + i];
-                if ([obj isKindOfClass:[NSDictionary class]] && [obj[@"src"] isKindOfClass:[NSString class]]) {
-                    slots[i] = stage_photo(obj, quality);
-                }
+                id obj = entries[i];
+                if (!valid_source(obj)) continue;
+                slots[i] = stage_photo(obj, quality);
+                if (!slots[i] && !parallel) break;
             }
-        });
-        for (size_t i = 0; i < count; ++i) {
-            NSDictionary* entry = results[i];
-            if (!entry) {
-                id obj = entries[start + i];
-                if (![obj isKindOfClass:[NSDictionary class]] || ![obj[@"src"] isKindOfClass:[NSString class]]) continue;
-                std::cerr << "instantgs-heic-extract: failed processing " << [obj[@"src"] UTF8String] << "\n";
-                return 1;
-            }
-            ++ok_count;
-            if ([entry[@"has_depth"] boolValue]) ++depth_count;
-            if ([entry[@"is_metric_depth"] boolValue]) ++metric_count;
-            if ([entry[@"has_gravity"] boolValue]) ++gravity_count;
-            by_stem[entry[@"stem"]] = entry;
-            by_name[entry[@"image_name"]] = entry;
         }
+    });
+    for (size_t i = 0; i < count; ++i) {
+        NSDictionary* entry = results[i];
+        if (!entry) {
+            id obj = entries[i];
+            if (!valid_source(obj)) continue;
+            std::cerr << "instantgs-heic-extract: failed processing " << [obj[@"src"] UTF8String] << "\n";
+            return 1;
+        }
+        ++ok_count;
+        if ([entry[@"has_depth"] boolValue]) ++depth_count;
+        if ([entry[@"is_metric_depth"] boolValue]) ++metric_count;
+        if ([entry[@"has_gravity"] boolValue]) ++gravity_count;
+        by_stem[entry[@"stem"]] = entry;
+        by_name[entry[@"image_name"]] = entry;
     }
 
     NSDictionary* out = @{
