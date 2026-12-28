@@ -1,0 +1,251 @@
+--- a/Photos/CameraFinder.swift
++++ b/Photos/CameraFinder.swift
+@@ -201,5 +201,5 @@
+         show(guesses, [])
+         let pairs = CameraRefiner.similar(embeddings, core: chosen, neighbors: settings.neighbors, apart: rigOf)
+-        let found = try refiner.refine(shots, prepared: prepared, pairs: pairs, bends: true, count: settings.matches, retries: settings.retries, progress: placing, watch: { cameras, points in
++        let found = try refiner.refine(shots, prepared: prepared, pairs: pairs, bends: true, count: settings.matches, retries: settings.retries, progress: placing, watch: watch == nil ? nil : { cameras, points in
+             show(all.compactMap { i in cameras[i].map { (i, $0) } }, points)
+         }) { try photos.resized(all, longestSide: self.settings.matchingSize, $0) }
+--- a/Refine/CameraRefiner.swift
++++ b/Refine/CameraRefiner.swift
+@@ -231,5 +231,5 @@
+                 let placed = cameras.indices.filter { cameras[$0] != nil }, now = cameras
+                 let found = try Self.triangulate(tracks, now, limit: round.limit).compactMap { $0 }
+-                let solved = Self.useful(found)
++                let solved = Self.useful(found, cameras.count)
+                 guard solved.count >= 50 else { throw GossamerError.scene("Gossamer couldn't work out where these photos were taken. Take more of them, with a small step between one and the next, so that each shows most of what the one before does") }
+                 var numbers = [Int](repeating: 0, count: cameras.count)
+@@ -253,7 +253,7 @@
+                     return rigNumbers.count - 1
+                 }
+-                let renumbered = solved.map { Track(observations: $0.0.observations.map { var o = $0; o.position = features[o.photo].positions[o.feature]; o.photo = numbers[o.photo]; return o }) }
+                 var solver = BundleAdjuster(cameras: given, lenses: solvedAs.map { lensOf[$0] }, distortions: distortions, bends: zip(canBend, isFisheye).map { $0 || $1 }, shifts: shifts, isExact: zip(isExact, isFisheye).map { $0 && !$1 },
+-                                            isFisheye: isFisheye, rigs: rigs, turns: solvedAs.map { glass[groupOf[$0]] == nil ? turns[$0] : matrix_identity_float3x3 }, points: solved.map(\.1), tracks: renumbered)
++                                            isFisheye: isFisheye, rigs: rigs, turns: solvedAs.map { glass[groupOf[$0]] == nil ? turns[$0] : matrix_identity_float3x3 },
++                                            tracks: solved, indices: numbers, features: features)
+                 let length = (share.upperBound - share.lowerBound) / Double(rounds.count)
+                 try solver.solve(scale: round.scale, iterations: iterations, until: until) { try progress(share.lowerBound + length * (Double(k) + $0)) }
+@@ -267,10 +267,12 @@
+                 try straighten()
+                 follow(&tracks)
+-                points = zip(solved, solver.points).map { track, position in
+-                    .init(position: position, color: SIMD3<UInt8>(track.0.observations.map { SIMD3<Float>($0.color) }.reduce(.zero, +) / Float(track.0.observations.count)))
+-                }
+-                watch?(cameras, points)
++                if let watch {
++                    points = zip(solved, solver.points).map { track, position in
++                        .init(position: position, color: SIMD3<UInt8>(track.0.observations.map { SIMD3<Float>($0.color) }.reduce(.zero, +) / Float(track.0.observations.count)))
++                    }
++                    watch(cameras, points)
++                }
+                 log.append(String(format: "%d photos within %.0f px: %d points, %d observations, focal %.1f %.1f, distortion %.4f %.4f", placed.count, round.limit, solved.count,
+-                                  renumbered.map(\.observations.count).reduce(0, +), cameras[placed[0]]!.focal.x, cameras[placed[0]]!.focal.y,
++                                  solver.observationCount, cameras[placed[0]]!.focal.x, cameras[placed[0]]!.focal.y,
+                                   distortions[lensOf[placed[0]]].k1, distortions[lensOf[placed[0]]].k2))
+             }
+@@ -485,5 +487,5 @@
+         let found = try Self.triangulate(tracks, final, limit: 2).compactMap { $0 }
+         let placed = urls.indices.filter { final[$0] != nil }
+-        let shared = ColorMatch.gains(members.count, found.map { Track(observations: $0.0.observations.map { var o = $0; o.photo = groupOf[o.photo]; return o }) })
++        let shared = try ColorMatch.gains(members.count, found, groupOf)
+         let gains = groupOf.map { shared[$0] }
+         var support = [Int](repeating: 0, count: cameras.count)
+@@ -599,9 +601,15 @@
+     /// Points in three or more photos tell the solver most. Points in two are left out to save time, except between photos
+     /// that share few of the others: where photos are sparse, those may be all that ties two parts of the scene together.
+-    private static func useful(_ points: [(Track, SIMD3<Float>)]) -> [(Track, SIMD3<Float>)] {
+-        let n = (points.lazy.flatMap(\.0.observations).map(\.photo).max() ?? 0) + 1
++    private static func useful(_ points: [(Track, SIMD3<Float>)], _ n: Int) -> [(Track, SIMD3<Float>)] {
+         var shared = [Int32](repeating: 0, count: n * n) // Per pair of photos, lower number first
+         for (track, _) in points where track.observations.count >= 3 {
+-            for a in track.observations { for b in track.observations where a.photo < b.photo { shared[a.photo * n + b.photo] += 1 } }
++            let obs = track.observations
++            for i in obs.indices {
++                let a = obs[i].photo
++                for j in 0..<i {
++                    let b = obs[j].photo
++                    if a != b { shared[min(a, b) * n + max(a, b)] += 1 }
++                }
++            }
+         }
+         return points.filter { track, _ in
+@@ -722,6 +730,11 @@
+             best.removeAll(keepingCapacity: true); some.removeAll(keepingCapacity: true)
+             some.append(contentsOf: all.indices)
+-            if let p = fit(some) { check(p, &best) }
+-            if best.count < all.count { // Something is off, so try pairs of rays, widest angles first
++            // A unanimous fit would refit the identical ordered rays. With two
++            // observations the only possible retry is the same fit as well.
++            let initial = fit(some)
++            if let p = initial { check(p, &best) }
++            let unanimous = best.count == all.count
++            if !unanimous && all.count <= 2 { return nil }
++            if !unanimous { // Something is off, so try pairs of rays, widest angles first
+                 pairs.removeAll(keepingCapacity: true)
+                 for i in all.indices { for j in all.indices where j > i { pairs.append((simd_dot(rays[i], rays[j]), i, j)) } }
+@@ -736,6 +749,6 @@
+                 }
+             }
+-            guard best.count >= 2, let point = fit(best) else { return nil }
+-            check(point, &agree)
++            guard best.count >= 2, let point = unanimous ? initial : fit(best) else { return nil }
++            if unanimous { swap(&best, &agree) } else { check(point, &agree) }
+             guard agree.count >= 2 else { return nil }
+             let smallest = cos(smallestAngle)
+@@ -749,5 +762,5 @@
+             weights.removeAll(keepingCapacity: true)
+             for _ in used { weights.append(1) }
+-            for _ in 0..<2 {
++            for pass in 0..<2 {
+                 var m = simd_double3x3(0), v = SIMD3<Double>.zero
+                 for (w, i) in zip(weights, used) {
+@@ -759,5 +772,7 @@
+                 guard abs(m.determinant) > 1e-12 * pow(m[0][0] + m[1][1] + m[2][2], 3) else { return nil }
+                 x = m.inverse * v
+-                for (k, i) in used.enumerated() { weights[k] = 1 / max(simd_distance_squared(x, SIMD3<Double>(origins[i])), 1e-12) }
++                if pass == 0 {
++                    for (k, i) in used.enumerated() { weights[k] = 1 / max(simd_distance_squared(x, SIMD3<Double>(origins[i])), 1e-12) }
++                }
+             }
+             return SIMD3<Float>(x)
+--- a/Refine/BundleAdjuster.swift
++++ b/Refine/BundleAdjuster.swift
+@@ -32,4 +32,5 @@
+     private let rigOf: [Int]
+     private let turns: [simd_double3x3]
++    private let unturned: Bool
+     private let rigLens: [Int]
+     private let shifts: Bool
+@@ -44,7 +45,6 @@
+     /// `turns` are from the rig to each camera.
+     init(cameras: [Camera], lenses: [Int]? = nil, distortions: [Distortion]? = nil, bends: [Bool]? = nil, shifts: Bool = false, isExact: [Bool]? = nil, isFisheye: [Bool]? = nil, rigs: [Int]? = nil, turns: [simd_float3x3]? = nil,
+-         points: [SIMD3<Float>], tracks: [Track]) {
++         tracks: [(Track, SIMD3<Float>)], indices: [Int], features: [Features]) {
+         self.shifts = shifts
+-        precondition(points.count == tracks.count)
+         template = cameras
+         let lensOf = lenses ?? [Int](repeating: 0, count: cameras.count)
+@@ -56,12 +56,28 @@
+         let rigOf = rigs ?? Array(cameras.indices), own = turns?.map { t in simd_double3x3(SIMD3(t[0]), SIMD3(t[1]), SIMD3(t[2])) } ?? [simd_double3x3](repeating: matrix_identity_double3x3, count: cameras.count)
+         (self.rigOf, self.turns) = (rigOf, own)
++        // Mixed rigs keep the full camera-to-rig transforms throughout.
++        unturned = own.allSatisfy { $0 == matrix_identity_double3x3 }
+         var firsts = [Int](repeating: -1, count: (rigOf.max() ?? -1) + 1)
+         for (i, rig) in rigOf.enumerated() where firsts[rig] < 0 { firsts[rig] = i }
+         rigLens = firsts.map { lensOf[$0] }
+-        photos = tracks.flatMap { $0.observations.map { Int32($0.photo) } }
+-        pixels = tracks.flatMap { $0.observations.map { SIMD2<Double>($0.position - Self.middle(cameras[$0.photo])) } }
+         var sum = 0, starts = [0]
+-        for track in tracks { sum += track.observations.count; starts.append(sum) }
++        starts.reserveCapacity(tracks.count + 1)
++        for (track, _) in tracks { sum += track.observations.count; starts.append(sum) }
+         self.starts = starts
++        // Copy measured pixels directly in track order. Subtract the center
++        // in Float before widening, just as in the intermediate Track arrays.
++        var ids: [Int32] = [], coords: [SIMD2<Double>] = []
++        ids.reserveCapacity(sum)
++        coords.reserveCapacity(sum)
++        let centers = cameras.map(Self.middle)
++        for (track, _) in tracks {
++            for o in track.observations {
++                let photo = indices[o.photo]
++                ids.append(Int32(photo))
++                coords.append(SIMD2<Double>(features[o.photo].positions[o.feature] - centers[photo]))
++            }
++        }
++        photos = ids
++        pixels = coords
+         let values = (0..<count).map { l -> LensValues in
+             let own = zip(cameras, lensOf).filter { $0.1 == l }.map { SIMD2<Double>($0.0.focal) }
+@@ -77,5 +93,5 @@
+             return own.reduce(.zero, +) / Double(max(own.count, 1))
+         }
+-        state = State(poses: poses, lenses: values, points: points.map { SIMD3($0) })
++        state = State(poses: poses, lenses: values, points: tracks.map { SIMD3($0.1) })
+     }
+
+@@ -92,4 +108,5 @@
+     var distortions: [Distortion] { state.lenses.map { Distortion(k1: Float($0.z), k2: Float($0.w)) } }
+
++    var observationCount: Int { photos.count }
+     var points: [SIMD3<Float>] { state.points.map { SIMD3($0) } }
+
+@@ -161,5 +178,6 @@
+             for i in range {
+                 for o in starts[i]..<starts[i + 1] {
+-                    let photo = Int(photos[o]), pose = s.poses[rigOf[photo]], p = turns[photo] * (pose.r * s.points[i] + pose.t), lens = s.lenses[lensOf[photo]]
++                    let photo = Int(photos[o]), pose = s.poses[rigOf[photo]], own = pose.r * s.points[i] + pose.t
++                    let p = unturned ? own : turns[photo] * own, lens = s.lenses[lensOf[photo]]
+                     // A point behind a camera, or so far to the side that the distortion folds back, counts as very wrong.
+                     var squared = 1e12
+@@ -206,5 +224,6 @@
+         struct Row { var turn, shift, point, center: Half; var lens: (LensValues, LensValues); var error: SIMD2<Double> }
+         @Sendable func row(_ o: Int, _ x: SIMD3<Double>) -> Row? {
+-            let photo = Int(photos[o]), pose = state.poses[rigOf[photo]], own = pose.r * x + pose.t, p = turns[photo] * own, l = lensOf[photo], lens = state.lenses[l]
++            let photo = Int(photos[o]), pose = state.poses[rigOf[photo]], own = pose.r * x + pose.t
++            let p = unturned ? own : turns[photo] * own, l = lensOf[photo], lens = state.lenses[l]
+             guard let u = isFisheye[l] ? Self.angles(p) : p.z > 1e-6 ? SIMD2(p.x, p.y) / p.z : nil else { return nil }
+             let r2 = simd_length_squared(u), bend = 1 + r2 * (lens.z + r2 * lens.w), f = lens.lowHalf
+@@ -220,5 +239,5 @@
+                 (dx, dy) = ((xx * ux + f.x * xy * uy) * w, (f.y * xy * ux + yy * uy) * w)
+             }
+-            let level = turns[photo].transpose, (across, down) = (level * dx, level * dy) // By the rig
++            let level = turns[photo].transpose, (across, down) = unturned ? (dx, dy) : (level * dx, level * dy) // By the rig
+             let back = pose.r.transpose, k = bends[l] ? w * r2 : 0, free = isExact[l] ? 0 : w
+             return Row(turn: (simd_cross(own, across), simd_cross(own, down)), shift: (across, down), point: (back * across, back * down), center: (SIMD3(free, 0, 0), SIMD3(0, free, 0)),
+--- a/Refine/ColorMatch.swift
++++ b/Refine/ColorMatch.swift
+@@ -24,29 +24,34 @@
+     /// What to multiply each photo's red, green and blue light by so that all agree. Every value is 1 if they do already.
+     /// Photos that no track shows stay as they are.
+-    static func gains(_ count: Int, _ tracks: [Track]) -> [SIMD3<Float>] {
+-        var logs = [[Double]](repeating: [Double](repeating: 0, count: count), count: 3)
++    static func gains(_ count: Int, _ tracks: [(Track, SIMD3<Float>)], _ groups: [Int]) throws -> [SIMD3<Float>] {
+         let table = (0..<256).map { log(Double(max(light(Float($0) / 255), 1e-4))) }
+-        for c in 0..<3 {
+-            // Values near black or white were cut off, and no longer tell how bright the detail was.
+-            let seen = tracks.map { t in t.observations.compactMap { o -> (photo: Int, value: Double)? in
+-                (20...225).contains(o.color[c]) ? (o.photo, table[Int(o.color[c])]) : nil
+-            } }.filter { $0.count >= 2 }
+-            guard !seen.isEmpty else { continue }
++        let observations = tracks.reduce(0) { $0 + $1.0.observations.count }
++        let logs = try PlinthColorCalibration.solve(photos: count, tracks: tracks.count, observations: observations,
++                                                     check: Interruption.check) { c, check in
++            var gains = [Double](repeating: 0, count: count)
++            var seen: [[(photo: Int, value: Double)]] = []
++            try check()
++            seen.reserveCapacity(tracks.count)
++            for (i, entry) in tracks.enumerated() {
++                if i % 4096 == 4095 { try check() }
++                // Read the original track directly, grouping views from the same camera.
++                let samples = entry.0.observations.compactMap { o -> (photo: Int, value: Double)? in
++                    (20...225).contains(o.color[c]) ? (groups[o.photo], table[Int(o.color[c])]) : nil
++                }
++                if samples.count >= 2 { seen.append(samples) }
++            }
++            guard !seen.isEmpty else { return gains }
++            var scratch = PlinthColorCalibration.Scratch()
+             for round in 0..<6 { // Doubts details whose color really changes with the direction, such as reflections
+-                let scale = round == 0 ? 1.0 : 0.15, now = logs[c]
++                try check()
++                let scale = round == 0 ? 1.0 : 0.15
+                 var a = [Double](repeating: 0, count: count * count), b = [Double](repeating: 0, count: count)
+                 for i in 0..<count { a[i * count + i] = 2 } // Holds the overall brightness, which nothing else does
+                 for list in seen {
+-                    let values = list.map { $0.value + now[$0.photo] }, middle = values.sorted()[values.count / 2]
+-                    let weights = values.map { 1 / (1 + pow(($0 - middle) / scale, 2)) }, total = weights.reduce(0, +)
+-                    let mean = zip(weights, list).map { $0 * $1.value }.reduce(0, +) / total
+-                    for (i, w) in zip(list, weights) {
+-                        b[i.photo] += w * (mean - i.value)
+-                        a[i.photo * count + i.photo] += w
+-                        for (j, v) in zip(list, weights) { a[i.photo * count + j.photo] -= w * v / total }
+-                    }
++                    scratch.add(list, gains: gains, scale: scale, matrix: &a, rhs: &b)
+                 }
+-                if solveSymmetric(&a, &b, count) { logs[c] = b }
++                if solveSymmetric(&a, &b, count) { gains = b }
+             }
++            return gains
+         }
+         guard logs.contains(where: { $0.contains { abs($0) > smallest } }) else { return [SIMD3<Float>](repeating: .one, count: count) }

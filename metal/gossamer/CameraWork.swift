@@ -66,6 +66,17 @@ struct PlinthCameraMemory {
         guard points > 0, available >= 512 << 20 else { return false }
         return UInt64(points) <= min(budget / 8, 64 << 20) / UInt64(MemoryLayout<PlinthPointCache.Block>.stride)
     }
+
+    func canCalibrateInParallel(photos: Int, tracks: Int, observations: Int) -> Bool {
+        // Bound the products by the maximum number of features in a still set.
+        // Budget all three channels, including per-track Swift array overhead,
+        // samples and growth, a dense system and its factorization workspace.
+        guard processors >= 4, (3...256).contains(photos),
+              (1...photos * 16384).contains(observations),
+              (1...observations).contains(tracks) else { return false }
+        let channel = tracks * 96 + observations * 48 + photos * photos * 16
+        return UInt64(3 * channel + (64 << 20)) <= budget
+    }
 }
 
 /// Partition by original pair index. Lens search and the first solve only read
