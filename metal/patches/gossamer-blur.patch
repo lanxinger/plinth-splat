@@ -1,0 +1,30 @@
+--- a/Refine/Features.swift
++++ b/Refine/Features.swift
+@@ -44,12 +44,18 @@
+     private static let candidates = 1 << 17
+
+     private let gpu: GPU
++    private let pairedBlur: Bool
+     private let brightness, blur, halve, extrema, orientations, descriptors: MTLComputePipelineState
+
+     init(gpu: GPU) throws {
+         self.gpu = gpu
+         func pipeline(_ name: String) throws -> MTLComputePipelineState { try gpu.pipeline(name, in: "Features") }
+-        (brightness, blur, halve) = (try pipeline("brightness"), try pipeline("blur"), try pipeline("halve"))
++        let paired = try? gpu.pipeline("plinthBlurPairs", in: "FeatureBlur")
++        pairedBlur = paired != nil
++        brightness = try pipeline("brightness")
++        blur = try paired ?? pipeline("blur")
++        halve = try pipeline("halve")
++        print("GOSSAMER_BLUR \(pairedBlur ? "paired" : "scalar")")
+         (extrema, orientations, descriptors) = (try pipeline("extrema"), try pipeline("orientations"), try pipeline("descriptors"))
+     }
+
+@@ -162,6 +168,6 @@
+                     encoder.setBytes(&radius, length: 4, index: 2)
+                     encoder.setBytes(weights, length: weights.count * 4, index: 3)
+                     encoder.setBytes(&direction, length: 8, index: 4)
+-                    dispatch(octave.width, octave.height)
++                    dispatch(pairedBlur ? (octave.width + 1) / 2 : octave.width, octave.height)
+                 }
+             }

@@ -350,6 +350,12 @@ if(INSTANTGS_BUILD_CLI)
         "-framework UniformTypeIdentifiers"
     )
 
+    if(INSTANTGS_BUILD_TESTS)
+        add_executable(instantgs-staging-test metal/tests/test_staging_concurrency.cpp)
+        target_include_directories(instantgs-staging-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+        add_test(NAME instantgs-staging-test COMMAND instantgs-staging-test)
+    endif()
+
     # Native macOS Apple Vision foreground masking CLI helper.
     add_executable(instantgs-vision-mask
         metal/cli/vision_mask_main.mm
@@ -544,17 +550,19 @@ if(INSTANTGS_BUILD_STUDIO)
         set(_camera_dir "${CMAKE_CURRENT_SOURCE_DIR}/metal/gossamer")
         set(_camera_bin "${CMAKE_CURRENT_BINARY_DIR}/instantgs-gossamer")
         set(_matcher_shader "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/Shaders/DescriptorMatcher.metal")
+        set(_blur_shader "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/Shaders/FeatureBlur.metal")
         add_custom_command(
-            OUTPUT "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md" "${_matcher_shader}"
+            OUTPUT "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md" "${_matcher_shader}" "${_blur_shader}"
             COMMAND bash "${_camera_dir}/build_camera.sh" "${CMAKE_CURRENT_BINARY_DIR}"
             DEPENDS "${_camera_dir}/build_camera.sh" "${_camera_dir}/PlinthCamera.swift"
                 "${_camera_dir}/CameraReport.swift" "${_camera_dir}/NOTICE.md"
                 "${_camera_dir}/DescriptorMatcher.swift" "${_camera_dir}/DescriptorMatcher.metal"
-                "${_camera_dir}/CameraSolver.swift"
+                "${_camera_dir}/CameraSolver.swift" "${_camera_dir}/FeatureBlur.metal"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-camera.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-solver.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-blur.patch"
             COMMENT "Building Gossamer camera helper" VERBATIM)
-        add_custom_target(instantgs-gossamer-helper DEPENDS "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md" "${_matcher_shader}")
+        add_custom_target(instantgs-gossamer-helper DEPENDS "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md" "${_matcher_shader}" "${_blur_shader}")
         if(INSTANTGS_BUILD_TESTS)
             set(_descriptor_test "${CMAKE_CURRENT_BINARY_DIR}/instantgs-metal-descriptor-test")
             add_custom_command(OUTPUT "${_descriptor_test}"
@@ -566,6 +574,16 @@ if(INSTANTGS_BUILD_STUDIO)
             add_custom_target(instantgs-descriptor-tests ALL DEPENDS "${_descriptor_test}")
             add_dependencies(instantgs-descriptor-tests instantgs-gossamer-helper)
             add_test(NAME instantgs-metal-descriptor-test COMMAND "${_descriptor_test}" "${_matcher_shader}")
+
+            set(_blur_test "${CMAKE_CURRENT_BINARY_DIR}/instantgs-metal-blur-test")
+            add_custom_command(OUTPUT "${_blur_test}"
+                COMMAND xcrun -sdk macosx swiftc -swift-version 6 -parse-as-library -O
+                    "${CMAKE_CURRENT_SOURCE_DIR}/metal/tests/test_feature_blur.swift" -o "${_blur_test}"
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/metal/tests/test_feature_blur.swift"
+                VERBATIM)
+            add_custom_target(instantgs-blur-tests ALL DEPENDS "${_blur_test}")
+            add_dependencies(instantgs-blur-tests instantgs-gossamer-helper)
+            add_test(NAME instantgs-metal-blur-test COMMAND "${_blur_test}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/Shaders")
 
             set(_solver_test "${CMAKE_CURRENT_BINARY_DIR}/instantgs-camera-solver-test")
             add_custom_command(OUTPUT "${_solver_test}"
