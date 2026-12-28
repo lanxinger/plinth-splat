@@ -822,7 +822,7 @@ enum NativeCapturePipeline {
                 try mData.write(to: manifestURL)
                 let rc = try runSubprocess(
                     executable: heicTool,
-                    arguments: ["--batch-manifest", manifestURL.path, "--out-meta", metaURL.path, "--quality", "95"],
+                    arguments: ["--batch-manifest", manifestURL.path, "--out-meta", metaURL.path, "--quality", "95", "--parallel"],
                     cancelToken: cancelToken,
                     onLine: onLog
                 )
@@ -1136,6 +1136,11 @@ enum NativeCapturePipeline {
         return min(count - 1, min(20, max(12, count / 4)))
     }
 
+    private static func writeVisionPairs(_ pairs: [(String, String)], to url: URL) throws {
+        let content = pairs.map { "\($0.0) \($0.1)" }.joined(separator: "\n") + "\n"
+        try content.write(to: url, atomically: true, encoding: .utf8)
+    }
+
     private static func findNeuralPosePython() -> String? {
         let fm = FileManager.default
         let cands = [
@@ -1158,6 +1163,41 @@ enum NativeCapturePipeline {
         return cands.first { fm.isReadableFile(atPath: $0.path) }
     }
 
+    // Both Vision and Gossamer read the same staged photos. Keep provisional
+    // masks inside the camera trial until the solve passes every check. A
+    // rejected solve must stop this reader before COLMAP can rename photos.
+    final class VisionMaskPrefetch: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "PlinthSplat.visionDuringPose", qos: .userInitiated)
+        private let stop = NativePipelineCancelToken()
+        private var result: Result<URL, Error>? // accessed only on queue
+
+        init(generate: @escaping (@escaping () -> Bool) throws -> URL) {
+            queue.async { [self] in
+                result = Result { try generate { [stop] in stop.isCancelled } }
+            }
+        }
+
+        func cancelAndWait() {
+            stop.cancel()
+            queue.sync {}
+        }
+
+        func publish(to destination: URL, excluding dropped: [URL]) throws {
+            let directory = try queue.sync {
+                guard let result else { throw NativePipelineError.message("Vision masks are unavailable") }
+                return try result.get()
+            }
+            // Only locally enumerated, uniquely numbered staging names reach here.
+            for file in dropped {
+                let stem = file.deletingPathExtension().lastPathComponent
+                try FileManager.default.removeItem(at: directory.appendingPathComponent("\(stem).png"))
+            }
+            // Never replace an existing cache. The normal post-pose pass checks
+            // hashes and rebuilds the manifest for just the registered images.
+            try FileManager.default.moveItem(at: directory, to: destination)
+        }
+    }
+
     // Work in a private directory until coverage, tracks and the exported
     // COLMAP model have all passed validation. A failed helper must leave every
     // staged image and all sensor metadata available to the fallback solver.
@@ -1165,7 +1205,8 @@ enum NativeCapturePipeline {
                             executable: URL, model: URL,
                             cancelToken: NativePipelineCancelToken,
                             onStatus: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
-                            onProgress: ((String, Int, Int) -> Void)?) throws -> GossamerCameraReport {
+                            onProgress: ((String, Int, Int) -> Void)?,
+                            vision: (options: PreprocessOptions, output: URL)? = nil) throws -> GossamerCameraReport {
         let fm = FileManager.default
         let images = workDir.appendingPathComponent("images", isDirectory: true)
         let trial = workDir.appendingPathComponent("_gossamer_\(UUID().uuidString)", isDirectory: true)
@@ -1173,6 +1214,15 @@ enum NativeCapturePipeline {
         defer { try? fm.removeItem(at: trial) }
         onStatus("Checking Gossamer camera weights…")
         try NativeCoreMLRunner.verifyChecksum(of: model, for: .gossamer, cancelled: { cancelToken.isCancelled })
+        let masks = vision.map { settings in
+            onLog("[native] Starting Apple Vision masks alongside Gossamer")
+            return VisionMaskPrefetch { stopped in
+                try NativeCoreMLRunner.generateCaptureMasks(
+                    dataset: workDir, output: trial, options: settings.options,
+                    shouldCancel: { stopped() || cancelToken.isCancelled }, onStatus: { _ in })
+            }
+        }
+        defer { masks?.cancelAndWait() }
         onStatus("Estimating cameras with Gossamer…")
         let rc = try runSubprocess(executable: executable,
             arguments: [images.path, model.path, trial.path, String(imageCount), "fast"],
@@ -1215,6 +1265,16 @@ enum NativeCapturePipeline {
         guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
         try fm.moveItem(at: trial.appendingPathComponent("sparse"), to: workDir.appendingPathComponent("sparse"))
         let dropped = files.filter { missing.contains($0.lastPathComponent) }
+        if let masks, let vision {
+            do {
+                try masks.publish(to: vision.output, excluding: dropped)
+                onLog("[native] Prepared Vision masks for \(report.registered) registered photos during camera estimation")
+            } catch {
+                // Retry normally after solving, including the user's Auto/On error policy.
+                onLog("[native] Deferring Vision masks until after camera estimation: \(error.localizedDescription)")
+            }
+        }
+        guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
         // Only discard unplaced files in the newly staged copy. Source photos
         // remain untouched. Unregistered views must not train or get masks.
         for file in dropped {
@@ -1236,6 +1296,8 @@ enum NativeCapturePipeline {
         minRegFrac: Double,
         sfmImagesDir: URL?,
         pairsFile: URL? = nil,
+        retryPairsFile: URL? = nil,
+        limitSIFTFeatures: Bool = false,
         rigManifestURL: URL? = nil,
         roughPosesJSON: URL? = nil,
         cancelToken: NativePipelineCancelToken,
@@ -1271,7 +1333,11 @@ enum NativeCapturePipeline {
         ]
         let meta = workDir.appendingPathComponent("plinth_meta.json")
         if fm.fileExists(atPath: meta.path) { args += ["--plinth-meta", meta.path] }
-        if let pf = pairsFile, fm.fileExists(atPath: pf.path) { args += ["--pairs-file", pf.path] }
+        if let pf = pairsFile, fm.fileExists(atPath: pf.path) {
+            args += ["--pairs-file", pf.path]
+            if limitSIFTFeatures { args += ["--max-features", "4096"] }
+            if let retryPairsFile { args += ["--retry-pairs-file", retryPairsFile.path] }
+        }
         if let rm = rigManifestURL, fm.fileExists(atPath: rm.path) { args += ["--rig-manifest", rm.path] }
         if let rp = roughPosesJSON, fm.fileExists(atPath: rp.path) { args += ["--rough-poses", rp.path] }
 
@@ -1287,6 +1353,8 @@ enum NativeCapturePipeline {
                     onStatus("Metal SfM \(stg) \(comp)/\(tot)…")
                     onProgress?(stg, Int(comp) ?? 0, Int(tot) ?? 0)
                 }
+            } else if line.hasPrefix("SFM_RETRY pairs=") {
+                onStatus("Retrying camera alignment with full matching…")
             } else if line.hasPrefix("SFM_SNAPSHOT ") {
                 let jsonStr = String(line.dropFirst("SFM_SNAPSHOT ".count))
                 if let data = jsonStr.data(using: .utf8),
@@ -1434,8 +1502,7 @@ enum NativeCapturePipeline {
                     minDistByName = vis.minDistByName
                     if !vis.pairs.isEmpty {
                         let pairsFile = workDir.appendingPathComponent("vision_pairs.txt")
-                        let content = vis.pairs.map { "\($0.0) \($0.1)" }.joined(separator: "\n") + "\n"
-                        try content.write(to: pairsFile, atomically: true, encoding: .utf8)
+                        try writeVisionPairs(vis.pairs, to: pairsFile)
                         onLog("[native] Vision top-\(topK) retrieval generated \(vis.pairs.count) pairs (vs \(nFrames * (nFrames - 1) / 2) exhaustive)")
                         onStatus("Matching Vision-retrieved pairs (\(caps.isMetal ? "Metal" : "CPU"))…")
                         var miArgs = [
@@ -1590,23 +1657,92 @@ enum NativeCapturePipeline {
                 return URL(fileURLWithPath: trimmed)
             }
             do {
-                return try NativeCoreMLRunner.generateMasks(
-                    datasetURL: datasetURL, outDir: outDir,
-                    backend: preprocess.maskBackend,
-                    coremlPath: preprocess.maskCoremlPath,
-                    resolution: preprocess.maskRes,
-                    threshold: preprocess.maskThreshold,
-                    dilatePx: preprocess.maskDilatePx,
-                    erodePx: preprocess.maskErodePx,
-                    soft: false,
-                    shouldCancel: { cancelToken.isCancelled },
-                    onProgress: { _, _, msg in onStatus(msg) }
-                )
+                return try NativeCoreMLRunner.generateCaptureMasks(
+                    dataset: datasetURL, output: outDir, options: preprocess,
+                    shouldCancel: { cancelToken.isCancelled }, onStatus: onStatus)
             } catch {
                 if cancelToken.isCancelled || preprocess.autoMaskMode == .on { throw error }
                 onLog("[native] Auto-mask skipped: \(error.localizedDescription)")
                 return nil
             }
+        }
+
+        func finish(_ workDir: URL, kind initialKind: String, images nImgs: Int, registered regViews: Int,
+                    depths initialDepths: URL?, mode initialMode: String?, gravity hasGravity: Bool,
+                    masks initialMasks: URL? = nil, sharpnessByName: [String: Double] = [:],
+                    minFeatureDistByName: [String: Double] = [:]) throws -> NativePrepResult {
+            if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
+            var kind = initialKind
+            var depthsDir = initialDepths
+            var depthMode = initialMode
+            var finalMasksDir = initialMasks
+            // 6. Optional CoreML DA3 monocular depth when no sensor depth is present
+            if depthsDir == nil && preprocess.monoDepthMode != .off {
+                if let da3Dir = try NativeCoreMLRunner.generateDA3Depths(
+                    datasetURL: workDir, outDir: outDir, coremlPath: preprocess.coremlPath,
+                    shouldCancel: { cancelToken.isCancelled },
+                    onProgress: { _, _, msg in onStatus(msg) }
+                ) {
+                    depthsDir = da3Dir
+                    depthMode = "pearson_disp"
+                    kind += "+DA3Depth"
+                }
+            }
+
+            // 7. Post-pose masking (if autoMask != .off and not already masked by turntable)
+            if finalMasksDir == nil {
+                finalMasksDir = try runPostPoseMasksIfNeeded(for: workDir)
+            }
+
+            // Persist _prepared_dataset.json for consistency with CLI runs
+            let prepObj: [String: Any] = [
+                "dataset_dir": workDir.path,
+                "depths_dir": depthsDir?.path as Any,
+                "depth_mode": depthMode as Any,
+                "masks_dir": finalMasksDir?.path as Any,
+                "capture_kind": kind,
+                "image_count": nImgs,
+                "registered_views": regViews,
+                "recommend_opt_poses": false,
+                "has_gravity": hasGravity,
+            ]
+            if let pd = try? JSONSerialization.data(withJSONObject: prepObj, options: [.sortedKeys]) {
+                try? pd.write(to: outDir.appendingPathComponent("_prepared_dataset.json"), options: .atomic)
+            }
+
+            return NativePrepResult(
+                datasetDir: workDir, depthsDir: depthsDir, depthMode: depthMode, masksDir: finalMasksDir,
+                captureKind: kind, imageCount: nImgs, registeredViews: regViews,
+                hasGravity: hasGravity, recommendOptPoses: false,
+                needsPythonNeuralFallback: false, fallbackReason: nil,
+                sharpnessByName: sharpnessByName,
+                minFeatureDistByName: minFeatureDistByName
+            )
+        }
+
+        // Check for a supplied solve before staging, capping or projecting wide
+        // images. Calibrated fisheyes use the loader's native undistortion.
+        let supplied = isVideo || probeKind == "PlinthQuickScan" ? nil : IGSStudioEngine.existingReconstruction(atPath: src.path)
+        if preprocess.canReuseReconstruction, let supplied,
+           let path = supplied["dataset"] as? String, let tag = supplied["kind"] as? String,
+           let count = supplied["views"] as? Int {
+            let dataset = URL(fileURLWithPath: path)
+            let base = dataset.pathExtension.lowercased() == "json" ? dataset.deletingLastPathComponent() : dataset
+            let depth = ["depths", "depth"].map { base.appendingPathComponent($0) }
+                .first { fm.fileExists(atPath: $0.path) }
+            let masks = base.appendingPathComponent("masks")
+            let useMasks = preprocess.autoMaskMode != .off && explicitMasksDir.isEmpty && fm.fileExists(atPath: masks.path)
+            let lens = (supplied["fisheye"] as? Bool == true) ? "fisheye " : ""
+            let message = "Reusing \(count) \(lens)cameras from \(tag)"
+            onStatus(message)
+            onLog("[native] \(message) at \(path)")
+            if let sparse = supplied["sparse"] as? String {
+                onSparseSnapshot?(URL(fileURLWithPath: sparse), base.appendingPathComponent("images"), true)
+            }
+            return try finish(dataset, kind: "Existing+" + tag, images: count, registered: count,
+                              depths: depth, mode: depth == nil ? nil : "pearson_disp",
+                              gravity: fm.fileExists(atPath: base.appendingPathComponent("gravity.json").path),
+                              masks: useMasks ? masks : nil)
         }
 
         // 1. ARQuickScan.json known-pose BA refinement
@@ -1665,11 +1801,10 @@ enum NativeCapturePipeline {
         case .equirectangular:
             effectiveLensKind = "equirectangular"
         case .auto:
-            let samplePath: String? = isVideo
-                ? src.path
-                : NativeCoreMLRunner.discoverImages(in: src).first?.url.path
-            if let sp = samplePath {
-                let info = IGSStudioEngine.probeProjection(atPath: sp, allowHeuristic: true)
+            if supplied?["fisheye"] as? Bool == true {
+                effectiveLensKind = "fisheye"
+            } else {
+                let info = IGSStudioEngine.probeProjection(atPath: src.path, allowHeuristic: true)
                 let pk = (info["kind"] as? String) ?? "flat"
                 if pk == "unsupported" {
                     let reason = (info["rejectReason"] as? String) ?? "Unsupported projection/stereo media format."
@@ -1689,6 +1824,25 @@ enum NativeCapturePipeline {
         if isWideRig {
             onLog("[native] Wide-lens mode: \(effectiveLensKind) (mode=\(preprocess.lensMode.rawValue))")
         }
+
+        var inputKey: String?
+        if !isVideo && !isWideRig && preprocess.canReuseReconstruction {
+            inputKey = try? CameraReuse.inputKey(src, options: preprocess, cancel: cancelToken)
+            let work = outDir.appendingPathComponent("sfm_work", isDirectory: true)
+            if let inputKey, !pathsOverlap(work, src),
+               fm.fileExists(atPath: work.appendingPathComponent(sfmWorkMarker).path),
+               let cached = CameraReuse.load(work, input: inputKey, cancel: cancelToken) {
+                let message = "Reusing \(cached.registeredViews) previously estimated cameras"
+                onStatus(message)
+                onLog("[native] \(message) at \(work.path)")
+                onSparseSnapshot?(work.appendingPathComponent("sparse/0"), work.appendingPathComponent("images"), true)
+                return try finish(work, kind: "Cached+" + cached.solver, images: cached.imageCount,
+                                  registered: cached.registeredViews,
+                                  depths: cached.depthMode == nil ? nil : work.appendingPathComponent("depths"),
+                                  mode: cached.depthMode, gravity: cached.hasGravity)
+            }
+        }
+        if cancelToken.isCancelled { throw NativePipelineError.message("Cancelled") }
 
         let workDir: URL
         var nImgs: Int
@@ -1790,18 +1944,9 @@ enum NativeCapturePipeline {
                 prePoseMasks = URL(fileURLWithPath: trimmed)
                 onLog("[native] Turntable mode: reusing explicit masks from \(trimmed)")
             } else {
-                prePoseMasks = try NativeCoreMLRunner.generateMasks(
-                    datasetURL: workDir, outDir: outDir,
-                    backend: preprocess.maskBackend,
-                    coremlPath: preprocess.maskCoremlPath,
-                    resolution: preprocess.maskRes,
-                    threshold: preprocess.maskThreshold,
-                    dilatePx: preprocess.maskDilatePx,
-                    erodePx: preprocess.maskErodePx,
-                    soft: false,
-                    shouldCancel: { cancelToken.isCancelled },
-                    onProgress: { _, _, msg in onStatus(msg) }
-                )
+                prePoseMasks = try NativeCoreMLRunner.generateCaptureMasks(
+                    dataset: workDir, output: outDir, options: preprocess,
+                    shouldCancel: { cancelToken.isCancelled }, onStatus: onStatus)
             }
         }
 
@@ -1871,9 +2016,15 @@ enum NativeCapturePipeline {
                         throw NativePipelineError.message("Gossamer is unavailable")
                     }
                     onLog("[native] Starting Gossamer for \(nImgs) staged photos")
+                    let maskDir = NativeCoreMLRunner.captureMaskDirectory(in: outDir)
+                    let maskPath = explicitMasksDir.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let overlap = preprocess.maskBackend == .appleVision && preprocess.autoMaskMode != .off
+                        && (maskPath.isEmpty || maskPath == "none") && prePoseMasks == nil
+                        && ProcessInfo.processInfo.physicalMemory >= 16 << 30 && !fm.fileExists(atPath: maskDir.path)
                     let report = try runGossamer(workDir: workDir, imageCount: nImgs, minimum: minRequired,
                                                   executable: executable, model: model, cancelToken: cancelToken,
-                                                  onStatus: onStatus, onLog: onLog, onProgress: onProgress)
+                                                  onStatus: onStatus, onLog: onLog, onProgress: onProgress,
+                                                  vision: overlap ? (preprocess, maskDir) : nil)
                     regViews = report.registered
                     usedTag = "Gossamer"
                     onSparseSnapshot?(workDir.appendingPathComponent("sparse/0"), workDir.appendingPathComponent("images"), false)
@@ -2028,34 +2179,53 @@ enum NativeCapturePipeline {
                         try createMaskedSfmImages(imgDir: workDir.appendingPathComponent("images"), maskDir: $0, outDir: maskedImgDir, invert: invertMasks)
                     }
                     var visionPairsURL: URL? = nil
+                    var retryPairsURL: URL? = nil
+                    let canLimit = preprocess.canLimitVisionMatching(
+                        imageCount: nImgs, ordered: ordered, isWideRig: isWideRig
+                    )
+                    let limitFeatures = canLimit && preprocess.limitSIFTFeatures
                     let wantVisionPairs = (preprocess.sfmMatcher == .visionPairs) ||
                         (preprocess.sfmMatcher == .auto && !ordered && nImgs > 32)
                     if wantVisionPairs && nImgs >= 3 {
                         let urls = NativeCoreMLRunner.discoverImages(in: sfmDir ?? workDir.appendingPathComponent("images")).map { $0.url }
                         if urls.count >= 3 {
                             do {
-                                let topK = visionPairTopK(forImageCount: urls.count)
+                                let fullK = visionPairTopK(forImageCount: urls.count)
+                                let topK = canLimit && preprocess.limitVisionPairs ? min(12, fullK) : fullK
+                                let allowRetry = preprocess.sfmPoseRetry && (topK < fullK || limitFeatures)
                                 onStatus("Computing Apple Vision top-\(topK) pair retrieval…")
                                 let vis = try NativeCoreMLRunner.computeVisionTopKPairs(
                                     imageURLs: urls, topK: topK,
+                                    retryTopK: allowRetry ? fullK : 0,
                                     shouldCancel: { cancelToken.isCancelled },
                                     onProgress: { _, _, msg in onStatus(msg) }
                                 )
                                 if !vis.minDistByName.isEmpty { minFeatureDistByName = vis.minDistByName }
                                 if !vis.pairs.isEmpty {
                                     let pf = workDir.appendingPathComponent("_vision_pairs.txt")
-                                    let content = vis.pairs.map { "\($0.0) \($0.1)" }.joined(separator: "\n") + "\n"
-                                    try content.write(to: pf, atomically: true, encoding: .utf8)
+                                    try writeVisionPairs(vis.pairs, to: pf)
                                     visionPairsURL = pf
-                                    onLog("[native] Vision top-\(topK) retrieval generated \(vis.pairs.count) pairs for built-in Metal SfM")
+                                    onLog("[native] Vision top-\(topK) generated \(vis.pairs.count) pairs for Metal SfM (SIFT limit \(limitFeatures ? 4096 : 8192))")
+                                    if allowRetry {
+                                        // The full schedule already uses 12 neighbors for smaller sets.
+                                        retryPairsURL = pf
+                                        if !vis.retryPairs.isEmpty {
+                                            let retry = workDir.appendingPathComponent("_vision_retry_pairs.txt")
+                                            try writeVisionPairs(vis.retryPairs, to: retry)
+                                            retryPairsURL = retry
+                                        }
+                                    }
                                 }
                             } catch {
                                 if cancelToken.isCancelled { throw error }
-                                onLog("[native] WARNING: Vision pair retrieval failed (\(error.localizedDescription)); using default pair schedule")
+                                onLog("[native] WARNING: Could not prepare all Vision pairs (\(error.localizedDescription)). Using available pairs.")
                             }
                         }
                     }
-                    defer { if let pf = visionPairsURL { try? fm.removeItem(at: pf) } }
+                    defer {
+                        if let pf = visionPairsURL { try? fm.removeItem(at: pf) }
+                        if let retry = retryPairsURL, retry != visionPairsURL { try? fm.removeItem(at: retry) }
+                    }
                     let res = try runColmapSparse(
                         workDir: workDir, cameraModel: camModel,
                         sharedIntrinsics: effectiveSharedIntrinsics,
@@ -2066,6 +2236,8 @@ enum NativeCapturePipeline {
                         minRegFrac: preprocess.minRegFrac,
                         sfmImagesDir: sfmDir,
                         pairsFile: rigPairsURL ?? visionPairsURL,
+                        retryPairsFile: retryPairsURL,
+                        limitSIFTFeatures: limitFeatures && visionPairsURL != nil,
                         rigManifestURL: rigManifestURL,
                         cancelToken: cancelToken, onStatus: onStatus, onLog: onLog,
                         onProgress: onProgress, onSparseSnapshot: onSparseSnapshot
@@ -2166,47 +2338,13 @@ enum NativeCapturePipeline {
             }
         }
 
-        // 6. Optional CoreML DA3 monocular depth when no sensor depth is present
-        if depthsDir == nil && preprocess.monoDepthMode != .off {
-            if let da3Dir = try NativeCoreMLRunner.generateDA3Depths(
-                datasetURL: workDir, outDir: outDir, coremlPath: preprocess.coremlPath,
-                shouldCancel: { cancelToken.isCancelled },
-                onProgress: { _, _, msg in onStatus(msg) }
-            ) {
-                depthsDir = da3Dir
-                depthMode = "pearson_disp"
-                kind += "+DA3Depth"
-            }
+        if let inputKey, let outputKey = try? CameraReuse.outputKey(workDir, cancel: cancelToken) {
+            let saved = CameraReuse(input: inputKey, output: outputKey, imageCount: nImgs, registeredViews: regViews,
+                                    depthMode: depthMode, hasGravity: hasGravity, solver: usedTag)
+            try? JSONEncoder().encode(saved).write(to: workDir.appendingPathComponent(CameraReuse.filename), options: .atomic)
         }
-
-        // 7. Post-pose masking (if autoMask != .off and not already masked by turntable)
-        if finalMasksDir == nil {
-            finalMasksDir = try runPostPoseMasksIfNeeded(for: workDir)
-        }
-
-        // Persist _prepared_dataset.json for consistency with CLI runs
-        let prepObj: [String: Any] = [
-            "dataset_dir": workDir.path,
-            "depths_dir": depthsDir?.path as Any,
-            "depth_mode": depthMode as Any,
-            "masks_dir": finalMasksDir?.path as Any,
-            "capture_kind": kind,
-            "image_count": nImgs,
-            "registered_views": regViews,
-            "recommend_opt_poses": false,
-            "has_gravity": hasGravity,
-        ]
-        if let pd = try? JSONSerialization.data(withJSONObject: prepObj, options: [.sortedKeys]) {
-            try? pd.write(to: outDir.appendingPathComponent("_prepared_dataset.json"), options: .atomic)
-        }
-
-        return NativePrepResult(
-            datasetDir: workDir, depthsDir: depthsDir, depthMode: depthMode, masksDir: finalMasksDir,
-            captureKind: kind, imageCount: nImgs, registeredViews: regViews,
-            hasGravity: hasGravity, recommendOptPoses: false,
-            needsPythonNeuralFallback: false, fallbackReason: nil,
-            sharpnessByName: sharpnessByName,
-            minFeatureDistByName: minFeatureDistByName
-        )
+        return try finish(workDir, kind: kind, images: nImgs, registered: regViews, depths: depthsDir,
+                          mode: depthMode, gravity: hasGravity, masks: finalMasksDir,
+                          sharpnessByName: sharpnessByName, minFeatureDistByName: minFeatureDistByName)
     }
 }

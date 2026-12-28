@@ -94,6 +94,18 @@ enum CaptureMode: String, CaseIterable, Identifiable {
     }
 }
 
+enum ImagePreparationPreset: String, CaseIterable {
+    case fast = "Fast"
+    case balanced = "Balanced"
+    case maximumQuality = "Maximum Quality"
+
+    static let defaultPreset: Self = .fast
+
+    var reduceMatching: Bool { self != .maximumQuality }
+    var maskBackend: MaskBackend { self == .fast ? .appleVision : .birefnet }
+    var monoDepthMode: MonoDepthMode { self == .fast ? .off : .auto }
+}
+
 enum TrainingPreset: String, CaseIterable, Identifiable {
     case quick
     case standard
@@ -194,8 +206,8 @@ enum MaskBackend: String, CaseIterable, Identifiable {
 
     var detailTitle: String {
         switch self {
-        case .birefnet: return "BiRefNet (Default)"
-        case .appleVision: return "Apple Vision (Fast)"
+        case .birefnet: return "BiRefNet"
+        case .appleVision: return "Apple Vision (Default)"
         }
     }
 }
@@ -300,21 +312,24 @@ struct PreprocessOptions {
     var lensMode: LensMode = .auto
     var photoMaxFrames: Int = 0
     var poseBackend: PoseBackend = .auto
+    var reuseReconstruction = true
     var sfmCameraModel: SfMCameraModel = .opencv
     var sfmSharedIntrinsics: Bool = true
     var sfmMultiLensGrouping: Bool = true
     var sfmRefinePrincipalPoint: Bool = true
     var sfmPoseRetry: Bool = true
     var sfmMatcher: SfMMatcher = .auto
+    var limitVisionPairs = ImagePreparationPreset.defaultPreset.reduceMatching
+    var limitSIFTFeatures = ImagePreparationPreset.defaultPreset.reduceMatching
     var sfmBlurFilter: Bool = false
     var neuralModel: String = ""
     var neuralMaxPoints: Int = 120_000
     var neuralConfPercentile: Double = 25.0
-    var monoDepthMode: MonoDepthMode = .auto
+    var monoDepthMode = ImagePreparationPreset.defaultPreset.monoDepthMode
     var depthModel: String = "depth-anything/DA3MONO-LARGE"
     var coremlPath: String = ""
     var autoMaskMode: AutoMaskMode = .on
-    var maskBackend: MaskBackend = .birefnet
+    var maskBackend = ImagePreparationPreset.defaultPreset.maskBackend
     var maskPreset: BiRefNetPreset = .general
     var maskModel: String = "ZhengPeng7/BiRefNet"
     var maskRes: Int = 1024
@@ -326,14 +341,49 @@ struct PreprocessOptions {
     var minRegFrac: Double = 0.5
     var refineQuickScanPoses: Bool = false
 
+    // Derive the selection from the actual options so advanced edits and saved
+    // settings cannot leave a stale preset selected. Other tuning is independent.
+    var imagePreparationPreset: ImagePreparationPreset? {
+        guard poseBackend == .auto, sfmMatcher == .auto else { return nil }
+        return ImagePreparationPreset.allCases.first {
+            limitVisionPairs == $0.reduceMatching && limitSIFTFeatures == $0.reduceMatching &&
+            maskBackend == $0.maskBackend && monoDepthMode == $0.monoDepthMode
+        }
+    }
+
+    mutating func apply(_ preset: ImagePreparationPreset) {
+        poseBackend = .auto
+        sfmMatcher = .auto
+        limitVisionPairs = preset.reduceMatching
+        limitSIFTFeatures = preset.reduceMatching
+        maskBackend = preset.maskBackend
+        monoDepthMode = preset.monoDepthMode
+    }
+
+    // Explicit solver, projection and selection choices request a new solve.
+    var canReuseReconstruction: Bool {
+        reuseReconstruction && poseBackend == .auto && sfmMatcher == .auto &&
+            sfmCameraModel == .opencv && lensMode == .auto && !turntableMode &&
+            !sfmBlurFilter && photoMaxFrames == 0
+    }
+
     // CameraFinder expects one conventional still per image. Keep the existing
     // rig, video and turntable pipelines, and respect explicit SfM overrides.
     func shouldTryGossamer(imageCount: Int, ordered: Bool, isWideRig: Bool) -> Bool {
         guard !ordered, !isWideRig, !turntableMode, (3...256).contains(imageCount) else { return false }
         if poseBackend == .gossamer { return true }
-        return poseBackend == .auto && imageCount > 32 && sfmMatcher == .auto &&
+        return poseBackend == .auto && imageCount >= GossamerCameraReport.minimumAutomaticPhotos &&
+            imagePreparationPreset == .fast &&
             sfmCameraModel == .opencv && sfmSharedIntrinsics && sfmMultiLensGrouping &&
             sfmRefinePrincipalPoint && sfmPoseRetry
+    }
+
+    // The reduced schedule was measured only for ordinary, unordered stills.
+    // Check the staged view count and resolved lens, not just the input probe.
+    func canLimitVisionMatching(imageCount: Int, ordered: Bool, isWideRig: Bool) -> Bool {
+        !ordered && !isWideRig && !turntableMode && (33...256).contains(imageCount) &&
+            (poseBackend == .auto || poseBackend == .colmapSparse) &&
+            (sfmMatcher == .auto || sfmMatcher == .visionPairs)
     }
 }
 
@@ -562,12 +612,15 @@ struct AlignmentSignature: Equatable {
     var lensMode: LensMode
     var photoMaxFrames: Int
     var poseBackend: PoseBackend
+    var reuseReconstruction: Bool
     var sfmCameraModel: SfMCameraModel
     var sfmSharedIntrinsics: Bool
     var sfmMultiLensGrouping: Bool
     var sfmRefinePrincipalPoint: Bool
     var sfmPoseRetry: Bool
     var sfmMatcher: SfMMatcher
+    var limitVisionPairs: Bool
+    var limitSIFTFeatures: Bool
     var sfmBlurFilter: Bool
     var neuralModel: String
     var neuralMaxPoints: Int
@@ -595,12 +648,15 @@ struct AlignmentSignature: Equatable {
         self.lensMode = p.lensMode
         self.photoMaxFrames = p.photoMaxFrames
         self.poseBackend = p.poseBackend
+        self.reuseReconstruction = p.reuseReconstruction
         self.sfmCameraModel = p.sfmCameraModel
         self.sfmSharedIntrinsics = p.sfmSharedIntrinsics
         self.sfmMultiLensGrouping = p.sfmMultiLensGrouping
         self.sfmRefinePrincipalPoint = p.sfmRefinePrincipalPoint
         self.sfmPoseRetry = p.sfmPoseRetry
         self.sfmMatcher = p.sfmMatcher
+        self.limitVisionPairs = p.limitVisionPairs
+        self.limitSIFTFeatures = p.limitSIFTFeatures
         self.sfmBlurFilter = p.sfmBlurFilter
         self.neuralModel = p.neuralModel
         self.neuralMaxPoints = p.neuralMaxPoints
@@ -676,12 +732,16 @@ struct SavedStudioPreferences: Codable {
     var lensMode: String
     var photoMaxFrames: Int
     var poseBackend: String
+    var reuseReconstruction: Bool?
     var sfmCameraModel: String
     var sfmSharedIntrinsics: Bool
     var sfmMultiLensGrouping: Bool
     var sfmRefinePrincipalPoint: Bool
     var sfmPoseRetry: Bool
     var sfmMatcher: String
+    // Absent in preferences saved before image preparation presets.
+    var limitVisionPairs: Bool?
+    var limitSIFTFeatures: Bool?
     var sfmBlurFilter: Bool
     var neuralModel: String
     var neuralMaxPoints: Int

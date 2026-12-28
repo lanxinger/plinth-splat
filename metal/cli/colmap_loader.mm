@@ -5,6 +5,7 @@
 
 #include "metal/cli/colmap_loader.h"
 #include "metal/cli/heic_capture.h"
+#include "metal/cli/vision_mask_support.h"
 #include "metal/cli/wide_lens.h"
 #include "metal/shaders/shader_types.h"
 
@@ -92,7 +93,7 @@ bool is_fisheye_model(int model_id) {
     return model_id == 5 || model_id == 8 || model_id == 9;
 }
 
-bool has_sparse_colmap(const fs::path& root, std::string& out_dir, bool& out_is_binary) {
+bool standard_sparse_dir(const fs::path& root, std::string& out_dir, bool& out_is_binary) {
     const fs::path candidates[] = {root / "sparse" / "0", root / "sparse"};
     for (const auto& d : candidates) {
         if (fs::is_regular_file(d / "images.bin") && fs::is_regular_file(d / "cameras.bin")) {
@@ -113,6 +114,7 @@ std::map<int, RawCamera> read_cameras_bin(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Failed to open " + path);
     const uint64_t count = read_val<uint64_t>(f);
+    if (count > fs::file_size(path) / 48) throw std::runtime_error("Invalid COLMAP camera count");
     std::map<int, RawCamera> out;
     for (uint64_t i = 0; i < count; ++i) {
         const int cam_id = read_val<int32_t>(f);
@@ -125,8 +127,11 @@ std::map<int, RawCamera> read_cameras_bin(const std::string& path) {
         c.width = static_cast<uint32_t>(w);
         c.height = static_cast<uint32_t>(h);
         c.params.resize(static_cast<size_t>(n_params));
-        f.read(reinterpret_cast<char*>(c.params.data()), n_params * sizeof(double));
-        out.emplace(cam_id, std::move(c));
+        if (w > UINT32_MAX || h > UINT32_MAX ||
+            !f.read(reinterpret_cast<char*>(c.params.data()), n_params * sizeof(double)) ||
+            !out.emplace(cam_id, std::move(c)).second) {
+            throw std::runtime_error("Invalid COLMAP camera record");
+        }
     }
     return out;
 }
@@ -153,7 +158,9 @@ std::map<int, RawCamera> read_cameras_txt(const std::string& path) {
         if (static_cast<int>(c.params.size()) < expected) {
             throw std::runtime_error("Too few params for camera " + std::to_string(cam_id) + " in " + path);
         }
-        out.emplace(cam_id, std::move(c));
+        if (w > UINT32_MAX || h > UINT32_MAX || !out.emplace(cam_id, std::move(c)).second) {
+            throw std::runtime_error("Invalid COLMAP camera record");
+        }
     }
     return out;
 }
@@ -162,6 +169,8 @@ std::vector<RawImage> read_images_bin(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Failed to open " + path);
     const uint64_t count = read_val<uint64_t>(f);
+    const uint64_t bytes = fs::file_size(path);
+    if (count > bytes / 73) throw std::runtime_error("Invalid COLMAP image count");
     std::vector<RawImage> out;
     out.reserve(static_cast<size_t>(count));
     for (uint64_t i = 0; i < count; ++i) {
@@ -176,8 +185,15 @@ std::vector<RawImage> read_images_bin(const std::string& path) {
         img.tz = read_val<double>(f);
         img.camera_id = read_val<int32_t>(f);
         char ch = 0;
-        while (f.get(ch) && ch != '\0') img.name.push_back(ch);
+        while (f.get(ch) && ch != '\0') {
+            if (img.name.size() >= 4096) throw std::runtime_error("Invalid COLMAP image name");
+            img.name.push_back(ch);
+        }
         const uint64_t num_pts2d = read_val<uint64_t>(f);
+        const uint64_t offset = f.tellg();
+        if (offset > bytes || num_pts2d > (bytes - offset) / 24) {
+            throw std::runtime_error("Truncated COLMAP image observations");
+        }
         f.seekg(static_cast<std::streamoff>(num_pts2d * 24u), std::ios::cur);
         out.push_back(std::move(img));
     }
@@ -212,6 +228,8 @@ void read_points3d_bin(const std::string& path, std::vector<float>& xyz, std::ve
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Failed to open " + path);
     const uint64_t count = read_val<uint64_t>(f);
+    const uint64_t bytes = fs::file_size(path);
+    if (count > bytes / 51) throw std::runtime_error("Invalid COLMAP point count");
     xyz.resize(static_cast<size_t>(count) * 3u);
     rgb.resize(static_cast<size_t>(count) * 3u);
     for (uint64_t i = 0; i < count; ++i) {
@@ -224,6 +242,10 @@ void read_points3d_bin(const std::string& path, std::vector<float>& xyz, std::ve
         const uint8_t b = read_val<uint8_t>(f);
         (void)read_val<double>(f);
         const uint64_t track_len = read_val<uint64_t>(f);
+        const uint64_t offset = f.tellg();
+        if (offset > bytes || track_len > (bytes - offset) / 8) {
+            throw std::runtime_error("Truncated COLMAP track");
+        }
         f.seekg(static_cast<std::streamoff>(track_len * 8u), std::ios::cur);
         xyz[3u * i + 0u] = static_cast<float>(x);
         xyz[3u * i + 1u] = static_cast<float>(y);
@@ -357,6 +379,9 @@ void read_points3d_ply(const std::string& path, std::vector<float>& xyz, std::ve
     }
     const bool has_rgb = (ir >= 0 && ig >= 0 && ib >= 0);
 
+    if (count > fs::file_size(path) / (is_binary_le ? stride : 3u)) {
+        throw std::runtime_error("Invalid PLY vertex count in " + path);
+    }
     xyz.assign(count * 3u, 0.0f);
     rgb.assign(count * 3u, 0.5f);
 
@@ -471,7 +496,8 @@ std::string resolve_depth_path(const fs::path& depths_folder, const std::string&
 std::unordered_map<std::string, std::string> load_manifest_path_map(
     const fs::path& folder,
     const char* manifest_filename,
-    const char* map_key) {
+    const char* map_key,
+    bool* vision_masks = nullptr) {
     std::unordered_map<std::string, std::string> out;
     if (folder.empty()) return out;
     const fs::path manifest_path = folder / manifest_filename;
@@ -485,6 +511,11 @@ std::unordered_map<std::string, std::string> load_manifest_path_map(
         id dm_obj = ((NSDictionary*)mobj)[ns_key];
         if (![dm_obj isKindOfClass:[NSDictionary class]]) return out;
         NSDictionary* dm = (NSDictionary*)dm_obj;
+        if (vision_masks) {
+            id config = ((NSDictionary*)mobj)[@"config"];
+            *vision_masks = [config isKindOfClass:[NSDictionary class]] &&
+                            [((NSDictionary*)config)[@"backend"] isEqual:@"apple_vision"];
+        }
         for (id k in dm) {
             id val = dm[k];
             if (![k isKindOfClass:[NSString class]] || ![val isKindOfClass:[NSString class]]) continue;
@@ -1845,8 +1876,24 @@ void decode_raw_view(
     MetalBuffer& out_mask,
     bool& out_has_mask,
     uint32_t& out_valid_pixels,
-    bool use_gpu = true) {
+    bool use_gpu = true,
+    bool* full_input_mask = nullptr,
+    bool replace_mask = false) {
     @autoreleasepool {
+        auto read_mask = [&](uint32_t w, uint32_t h, std::vector<uint8_t>& gray) {
+            if (replace_mask) {
+                // Preserve the masked loader's area resampling. Apply the
+                // support grid in corrected camera coordinates afterwards.
+                gray.assign(size_t(w) * h, 255);
+                return;
+            }
+            decode_external_mask_u8(mask_path, w, h, gray);
+            // Detect Vision's all-foreground fallback before resampling or
+            // remapping the lens, which can create a black validity border.
+            if (full_input_mask) {
+                *full_input_mask = std::all_of(gray.begin(), gray.end(), [](uint8_t v) { return v == 255; });
+            }
+        };
         NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:image_path.c_str()]];
         CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
         if (!src) throw std::runtime_error("ImageIO failed to open: " + image_path);
@@ -1912,7 +1959,7 @@ void decode_raw_view(
             if (use_alpha_mask) flags |= 1u;
             if (!mask_path.empty()) {
                 std::vector<uint8_t> ext_gray;
-                decode_external_mask_u8(mask_path, dec_w, dec_h, ext_gray);
+                read_mask(dec_w, dec_h, ext_gray);
                 sc.ext_mask.upload(dev, ext_gray.data(), dec_plane);
                 flags |= 2u;
             }
@@ -2021,7 +2068,7 @@ void decode_raw_view(
 
         if (!mask_path.empty()) {
             std::vector<uint8_t> ext_gray;
-            decode_external_mask_u8(mask_path, dec_w, dec_h, ext_gray);
+            read_mask(dec_w, dec_h, ext_gray);
             for (size_t i = 0; i < dec_plane; ++i) {
                 const bool ok = (ext_gray[i] > 127u);
                 dec_mask_u8[i] = (dec_mask_u8[i] != 0u && ok) ? 255u : 0u;
@@ -2282,6 +2329,26 @@ void populate_view_heic_and_gravity(
     }
 }
 
+uint32_t restrict_to_interior(const ColmapView& v, MetalBuffer& mask_buf, float* depth = nullptr) {
+    constexpr auto side = ColmapView::support_side;
+    const auto w = v.width, h = v.height;
+    if (v.interior_support.size() != side * side || mask_buf.size_bytes() < size_t(w) * h)
+        throw std::runtime_error("Invalid training support grid");
+    auto* mask = mask_buf.data_as<uint8_t>();
+    uint32_t count = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        const auto* row = v.interior_support.data() + (y * side / h) * side;
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t p = size_t(y) * w + x;
+            // Preserve invalid lens borders.
+            mask[p] &= row[x * side / w];
+            count += mask[p] != 0;
+            if (depth && !mask[p]) depth[p] = 0;
+        }
+    }
+    return count;
+}
+
 static void check_load_cancelled(const SceneLoadOptions& opts) {
     if (opts.should_cancel && opts.should_cancel()) throw std::runtime_error("Cancelled");
 }
@@ -2306,7 +2373,10 @@ ColmapScene load_colmap_impl(
     fs::path root(source_path);
     fs::path img_folder = root / opts.images_dir;
     bool using_pre_downscaled = false;
-    if (opts.images_dir == "images" && (opts.resolution == 2 || opts.resolution == 4 || opts.resolution == 8)) {
+    // A nested sidecar was validated against images/. Neighboring images_N
+    // folders can be incomplete or pre-undistorted by another exporter.
+    const bool nested = fs::path(sparse).lexically_relative(root).string().starts_with("colmap/");
+    if (!nested && opts.images_dir == "images" && (opts.resolution == 2 || opts.resolution == 4 || opts.resolution == 8)) {
         const fs::path pre = root / ("images_" + std::to_string(opts.resolution));
         if (fs::is_directory(pre)) {
             img_folder = pre;
@@ -2315,9 +2385,11 @@ ColmapScene load_colmap_impl(
     }
     const fs::path masks_folder = resolve_masks_dir(root, opts);
     const fs::path depths_folder = resolve_depths_dir(root, opts);
+    bool vision_masks = false;
     const auto manifest_mask_map = (opts.masks_dir != "none")
-        ? load_manifest_path_map(masks_folder, ".birefnet_cache_manifest.json", "mask_map")
+        ? load_manifest_path_map(masks_folder, ".birefnet_cache_manifest.json", "mask_map", &vision_masks)
         : std::unordered_map<std::string, std::string>{};
+    bool recover = opts.recover_vision_masks && vision_masks && !opts.invert_masks && !opts.alpha_masks;
 
     ColmapScene scene;
     scene.dataset_type = "COLMAP";
@@ -2423,7 +2495,10 @@ ColmapScene load_colmap_impl(
                 const std::string canon_img = fs::weakly_canonical(v.image_path).string();
                 auto mit = manifest_mask_map.find(canon_img);
                 if (mit != manifest_mask_map.end()) v.mask_path = mit->second;
-                else v.mask_path = resolve_mask_path(masks_folder, im.name);
+                else {
+                    recover = false;  // A manually supplied or mixed mask set.
+                    v.mask_path = resolve_mask_path(masks_folder, im.name);
+                }
             }
             v.depth_path = resolve_depth_path(depths_folder, im.name);
             populate_view_heic_and_gravity(v, scene, opts, gravity_map);
@@ -2447,7 +2522,7 @@ ColmapScene load_colmap_impl(
                             v.needs_undistort, v.dist_model_id,
                             v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
                             v.width, v.height, v.image_chw, v.mask_chw, v.has_mask, v.valid_pixels,
-                            v.gpu_image_prep);
+                            v.gpu_image_prep, recover ? &v.vision_mask_missing : nullptr);
             if (!v.depth_path.empty()) {
                 decode_and_align_depth(ctx, v.depth_path, v.depth_scale, v.json_depth_unit_scale, v.json_depth_scale,
                                        v.width, v.height, v.needs_undistort, v.dist_model_id,
@@ -2475,8 +2550,38 @@ ColmapScene load_colmap_impl(
                 ? (v.source_frame_id % 8 == 0)
                 : (i % 8u == 0u));
             build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb, v.gpu_image_prep);
-            if (is_test) test_views.push_back(std::move(v));
-            else train_views.push_back(std::move(v));
+            if (is_test) {
+                v.vision_mask_missing = false;
+                test_views.push_back(std::move(v));
+            } else train_views.push_back(std::move(v));
+        }
+    }
+
+    if (!recover || !rig_map.empty()) {
+        for (auto& v : train_views) v.vision_mask_missing = false;
+    } else {
+        check_load_cancelled(opts);
+        find_vision_mask_support(train_views, scene.points_xyz);
+        for (auto& v : train_views) {
+            check_load_cancelled(opts);
+            if (v.interior_support.empty()) {
+                if (v.vision_mask_missing)
+                    std::printf("  [Vision] %s: full-frame mask, insufficient support, skipping silhouette loss\n",
+                                v.name.c_str());
+                continue;
+            }
+            // A full mask retained all the original pixels. Only reload data
+            // if it was evicted or a wrong mask eliminated subject pixels.
+            if (v.vision_mask_missing && v.image_chw.valid()) {
+                v.valid_pixels = restrict_to_interior(v, v.mask_chw,
+                    v.has_depth ? v.depth_f32.data_as<float>() : nullptr);
+            } else {
+                decode_view_full_res(ctx, v, v.image_chw, v.mask_chw, v.valid_pixels, &v.has_mask,
+                                     &v.depth_f32, &v.has_depth);
+            }
+            std::printf("  [Vision] %s: %s mask, using %u interior pixels without silhouette loss\n",
+                        v.name.c_str(), v.vision_mask_missing ? "full-frame" : "inconsistent", v.valid_pixels);
+            build_view_mips_and_maybe_release(ctx, v, true, opts.image_cache_mb, v.gpu_image_prep);
         }
     }
 
@@ -3618,6 +3723,7 @@ ColmapScene load_arquickscan_impl(
 }  // namespace
 
 SilhouetteTarget ColmapView::silhouette_target(const MetalBuffer* mask, uint32_t valid_count) const {
+    if (skip_silhouette()) return {};
     // Lens correction can create a validity mask even without a foreground mask.
     // An empty segmentation is also unsafe to use as evidence against the whole object.
     if ((mask_path.empty() && !use_alpha_mask) || !mask || !mask->valid() || valid_count == 0) return {};
@@ -3642,11 +3748,13 @@ void decode_view_full_res(
     bool* out_has_depth) {
     uint32_t w = 0, h = 0;
     bool has_mask = false;
+    const bool interior = !v.interior_support.empty();
     decode_raw_view(ctx, v.image_path, v.mask_path, v.width, v.height,
                     v.keep_native_size, v.use_alpha_mask, v.invert_mask,
                     v.needs_undistort, v.dist_model_id,
                     v.raw_width, v.raw_height, v.raw_fx, v.raw_fy, v.raw_cx, v.raw_cy, v.dist_params,
-                    w, h, out_img, out_mask, has_mask, out_valid_pixels, v.gpu_image_prep);
+                    w, h, out_img, out_mask, has_mask, out_valid_pixels, v.gpu_image_prep, nullptr, interior);
+    if (interior) out_valid_pixels = restrict_to_interior(v, out_mask);
     if (out_has_mask) *out_has_mask = has_mask;
     if (out_depth) {
         bool has_depth = false;
@@ -3815,7 +3923,12 @@ bool inspect_reconstruction(const std::string& root_dir, ExistingReconstruction&
     try {
         const fs::path root(root_dir);
         ExistingReconstruction found;
-        if (!has_sparse_colmap(root, found.sparse_dir, found.binary)) return false;
+        if (!standard_sparse_dir(root, found.sparse_dir, found.binary)) {
+            // An explicit train/test split or a dedicated capture format takes
+            // precedence over intermediate files left by a reconstruction tool.
+            if (fs::exists(root / "transforms_train.json") || fs::exists(root / "ARQuickScan.json") ||
+                !standard_sparse_dir(root / "colmap", found.sparse_dir, found.binary)) return false;
+        }
         const auto& d = found.sparse_dir;
         const auto cameras = found.binary ? read_cameras_bin(d + "/cameras.bin") : read_cameras_txt(d + "/cameras.txt");
         const auto images = found.binary ? read_images_bin(d + "/images.bin") : read_images_txt(d + "/images.txt");
@@ -3870,13 +3983,18 @@ bool inspect_reconstruction(const std::string& root_dir, ExistingReconstruction&
         result = std::move(found);
         return true;
     } catch (const std::exception&) {
-        // Reject incomplete camera output so Studio can retry with COLMAP.
+        // A missing, unsupported or truncated model must not prevent a new solve.
         return false;
     }
 }
 
 bool resolve_colmap_sparse_dir(const std::string& root_dir, std::string& out_sparse_dir, bool& out_is_binary) {
-    return has_sparse_colmap(fs::path(root_dir), out_sparse_dir, out_is_binary);
+    if (standard_sparse_dir(root_dir, out_sparse_dir, out_is_binary)) return true;
+    ExistingReconstruction found;
+    if (!inspect_reconstruction(root_dir, found)) return false;
+    out_sparse_dir = found.sparse_dir;
+    out_is_binary = found.binary;
+    return true;
 }
 
 ColmapScene load_scene(
@@ -3896,7 +4014,7 @@ ColmapScene load_scene(
     }
     std::string sparse_dir;
     bool is_binary = true;
-    if (has_sparse_colmap(p, sparse_dir, is_binary)) {
+    if (resolve_colmap_sparse_dir(source_path, sparse_dir, is_binary)) {
         return load_colmap_impl(ctx, source_path, sparse_dir, is_binary, opts);
     }
     if (fs::is_regular_file(p / "transforms.json") || fs::is_regular_file(p / "transforms_train.json")) {

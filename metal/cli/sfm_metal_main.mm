@@ -5,6 +5,10 @@
 #include <mach-o/dyld.h>
 
 #include "ColmapSparse.h"
+#ifdef INSTANTGS_PARALLEL_VERIFICATION
+#include <sys/sysctl.h>
+extern "C" void plinth_set_verification_threads(cm_sparse_job*, uint32_t);
+#endif
 #include "metal/cli/heic_capture.h"
 #include "metal/cli/sfm_refine.h"
 #include "metal/cli/wide_lens.h"
@@ -526,6 +530,7 @@ int run_sparse_reconstruct(
     const std::string& name_map_path,
     const std::string& plinth_meta_path,
     const std::string& pairs_file_path,
+    const std::string& retry_pairs_file_path,
     const std::string& rig_manifest_path,
     const std::string& rough_poses_path,
     const std::string& matcher,
@@ -813,6 +818,10 @@ int run_sparse_reconstruct(
             out_err = err_buf;
             return jst == CM_SPARSE_SUCCESS ? CM_SPARSE_INTERNAL_ERROR : jst;
         }
+#ifdef INSTANTGS_PARALLEL_VERIFICATION
+        plinth_set_verification_threads(job, threads);
+        std::printf("SFM_THREADS verification=%u mapper=%u\n", std::clamp(threads, 1u, 8u), opts.num_threads);
+#endif
         g_active_job.store(job, std::memory_order_relaxed);
         jst = cm_sparse_job_run(job, on_progress, nullptr, &out_res);
         out_err = cm_sparse_job_error(job) ? cm_sparse_job_error(job) : "";
@@ -830,7 +839,10 @@ int run_sparse_reconstruct(
     }
 
     // Automatic single retry with boosted overlap & features if registration failed or < 90%.
-    const bool need_retry = pose_retry && !use_rough_poses && custom_pairs.empty() && N >= 4u &&
+    // Only the reduced Vision schedule supplies a second pair list. Other
+    // explicit schedules (including rigs) must keep their original pairs.
+    const bool retry_pairs = !custom_pairs.empty() && !retry_pairs_file_path.empty() && rig_manifest_path.empty();
+    const bool need_retry = pose_retry && !use_rough_poses && (custom_pairs.empty() || retry_pairs) && N >= 4u &&
                             (st != CM_SPARSE_SUCCESS ||
                              (res.registered_images < res.input_images &&
                               double(res.registered_images) < 0.90 * double(res.input_images)));
@@ -849,8 +861,17 @@ int run_sparse_reconstruct(
         }
         const fs::path retry_dir = out_p.parent_path() / (".igs_sfm_retry_" + std::to_string(getpid()));
         TempDirGuard retry_guard{retry_dir};
-        std::printf("SFM_RETRY overlap=%u stride=%u features=%u\n",
-                    retry_opts.sequential_overlap, retry_opts.keyframe_stride, retry_opts.max_num_features);
+        if (retry_pairs) {
+            std::vector<cm_sparse_pair> full_pairs;
+            if (load_pairs_file(retry_pairs_file_path, inputs, full_pairs)) {
+                if (full_pairs.size() > retry_opts.max_num_pairs) full_pairs.resize(retry_opts.max_num_pairs);
+                custom_pairs.swap(full_pairs);
+            }
+            std::printf("SFM_RETRY pairs=%zu features=%u\n", custom_pairs.size(), retry_opts.max_num_features);
+        } else {
+            std::printf("SFM_RETRY overlap=%u stride=%u features=%u\n",
+                        retry_opts.sequential_overlap, retry_opts.keyframe_stride, retry_opts.max_num_features);
+        }
         std::fflush(stdout);
         cm_sparse_result rres{};
         std::string rerr;
@@ -1093,6 +1114,10 @@ int run_refine_arquickscan(
             std::cerr << "instantgs-sfm-metal: refine create failed (" << int(st) << "): " << err_buf << "\n";
             return 1;
         }
+#ifdef INSTANTGS_PARALLEL_VERIFICATION
+        plinth_set_verification_threads(job, threads);
+        std::printf("SFM_THREADS verification=%u mapper=%u\n", std::clamp(threads, 1u, 8u), opts.num_threads);
+#endif
         g_active_job.store(job, std::memory_order_relaxed);
         cm_sparse_result res{};
         st = cm_sparse_job_run(job, on_progress, nullptr, &res);
@@ -1178,7 +1203,7 @@ int main(int argc, char** argv) {
     std::signal(SIGTERM, handle_signal);
 
     std::string images_dir, out_dir, metallib_arg, name_map_path, plinth_meta_path, refine_qs_dir;
-    std::string pairs_file_path, rig_manifest_path, rough_poses_path;
+    std::string pairs_file_path, retry_pairs_file_path, rig_manifest_path, rough_poses_path;
     std::string camera_model = "SIMPLE_RADIAL";
     std::string matcher = "auto";
     bool shared_intrinsics = true;
@@ -1192,6 +1217,14 @@ int main(int argc, char** argv) {
     uint32_t stride = 0u;
     double min_reg_frac = 0.5;
     uint32_t threads = 4u;
+#ifdef INSTANTGS_PARALLEL_VERIFICATION
+    // Keep the mapper at four. Only the independent two-view estimates scale.
+    uint32_t performance_cores = 0;
+    size_t size = sizeof(performance_cores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &performance_cores, &size, nullptr, 0) == 0) {
+        threads = std::clamp(performance_cores, 4u, 8u);
+    }
+#endif
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1208,6 +1241,7 @@ int main(int argc, char** argv) {
         else if (a == "--name-map") name_map_path = next();
         else if (a == "--plinth-meta") plinth_meta_path = next();
         else if (a == "--pairs-file") pairs_file_path = next();
+        else if (a == "--retry-pairs-file") retry_pairs_file_path = next();
         else if (a == "--rig-manifest") rig_manifest_path = next();
         else if (a == "--rough-poses") rough_poses_path = next();
         else if (a == "--camera-model") camera_model = next();
@@ -1227,6 +1261,7 @@ int main(int argc, char** argv) {
         else if (a == "-h" || a == "--help") {
             std::cout << "Usage:\n"
                       << "  instantgs-sfm-metal --images <dir> --out <dir> [options]\n"
+                      << "    [--pairs-file <path>] [--max-features <n>] [--retry-pairs-file <path>]\n"
                       << "  instantgs-sfm-metal --refine-arquickscan <dir> --out <dir> [options]\n";
             return 0;
         }
@@ -1251,7 +1286,7 @@ int main(int argc, char** argv) {
     }
     return run_sparse_reconstruct(
         images_dir, out_dir, metallib, name_map_path, plinth_meta_path,
-        pairs_file_path, rig_manifest_path, rough_poses_path, matcher,
+        pairs_file_path, retry_pairs_file_path, rig_manifest_path, rough_poses_path, matcher,
         parse_camera_model(camera_model), shared_intrinsics, multi_lens,
         refine_pp, refine_pp_per_image, pose_retry,
         max_image_size, max_features, overlap, stride, min_reg_frac, threads);

@@ -20,6 +20,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *detailSummary;
 @property (nonatomic, copy) NSString *projectionKind;  // "flat", "equirectangular", "fisheye", "unsupported"
 @property (nonatomic, copy) NSString *projectionNote;
+@property (nonatomic, copy) NSString *reconstructionKind;
 @end
 
 @interface IGSTrainConfig : NSObject
@@ -172,8 +173,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithMetallibPath:(nullable NSString *)metallibPath
                                         error:(NSError * _Nullable * _Nullable)error;
 
-+ (nullable NSDictionary<NSString *, id> *)existingReconstructionAtPath:(NSString *)path;
 + (IGSProbeResult *)probeInputAtPath:(NSString *)path;
++ (nullable NSDictionary<NSString *, id> *)existingReconstructionAtPath:(NSString *)path;
 + (NSDictionary<NSString *, NSNumber *> *)detectLocalTools;
 + (nullable NSDictionary<NSString *, id> *)alignColmapAtPath:(NSString *)workDir
                                              plinthMetaPath:(NSString *)metaPath

@@ -27,8 +27,14 @@ std::string to_lower(std::string s) {
     return s;
 }
 
-bool contains_ci(const std::string& hay, const std::string& needle) {
-    return to_lower(hay).find(to_lower(needle)) != std::string::npos;
+bool names_fisheye_lens(const std::string& name) {
+    // Manufacturers spell the same projection as "Fish Eye", "Fish-Eye"
+    // and "Fisheye". A short focal length alone is ambiguous on phones.
+    std::string key;
+    for (unsigned char c : name) {
+        if (std::isalnum(c)) key += static_cast<char>(std::tolower(c));
+    }
+    return key.find("fisheye") != std::string::npos;
 }
 
 bool is_video_ext_pm(const std::string& ext) {
@@ -535,6 +541,8 @@ ProjectionProbeResult probe_photo_projection(const std::string& path, bool allow
                     }
                     CFRelease(src);
                     return res;
+                } else if (gp_proj == "fisheye" || gp_proj == "fish-eye" || gp_proj == "fish eye") {
+                    res.kind = ProjectionKind::Fisheye;
                 } else {
                     res.kind = ProjectionKind::Unsupported;
                     res.reject_reason = "Unsupported GPano projection type: " + gp_proj;
@@ -545,7 +553,7 @@ ProjectionProbeResult probe_photo_projection(const std::string& path, bool allow
         }
 
         // 2. EXIF lens model indicating fisheye.
-        if (!res.lens_name.empty() && contains_ci(res.lens_name, "fisheye")) {
+        if (res.kind == ProjectionKind::Fisheye || names_fisheye_lens(res.lens_name)) {
             res.kind = ProjectionKind::Fisheye;
             res.from_tag = true;
             if (allow_heuristic) {
@@ -695,7 +703,7 @@ ProjectionProbeResult probe_video_projection(const std::string& path, bool allow
         }
 
         // 3. Lens metadata fisheye check.
-        if (!res.lens_name.empty() && contains_ci(res.lens_name, "fisheye")) {
+        if (names_fisheye_lens(res.lens_name)) {
             res.from_tag = true;
             res.kind = ProjectionKind::Fisheye;
             return res;

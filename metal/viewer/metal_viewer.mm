@@ -2319,6 +2319,7 @@ int main(int argc, char** argv) {
             }
             const bool progressive = (progressive_override == 1) ||
                                      (progressive_override == -1 && tcfg.iterations >= 800u);
+            load_opts.recover_vision_masks = tcfg.transparent_background && tcfg.visual_hull_cull;
             auto colmap = igs_metal::load_scene(ctx, source_path, load_opts);
             live_session = std::make_unique<igs_metal::LiveTrainSession>(
                 ctx, rasterizer, std::move(colmap), tcfg, progressive, fp16_sh, eval_split,

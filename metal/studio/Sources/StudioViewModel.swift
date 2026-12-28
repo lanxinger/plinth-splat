@@ -69,7 +69,27 @@ final class StudioViewModel: ObservableObject {
     @Published var maskPreviewMode: MaskPreviewMode = .cutout
     @Published var trainPhotoPaths: [String] = []
     @Published var localSamples: [LocalDatasetItem] = []
-    @Published var preprocess = PreprocessOptions()
+    @Published var preprocess = PreprocessOptions() {
+        didSet {
+            if oldValue.maskBackend != preprocess.maskBackend {
+                clearStaleGeneratedMasksIfNeeded()
+            }
+            // Change Settings retains the previous run's paths. Fast must not
+            // train against old DA3 output, even when preparation returns no depth.
+            if oldValue.monoDepthMode != .off, preprocess.monoDepthMode == .off,
+               !preprocessedDepthsDir.isEmpty,
+               URL(fileURLWithPath: preprocessedDepthsDir).lastPathComponent == "_da3_depths" {
+                if params.depthsDir == preprocessedDepthsDir {
+                    params.depthsDir = ""
+                    params.useDepthSupervision = false
+                    // The prepared run no longer has all its training inputs if
+                    // the user switches back before starting another run.
+                    preparedAlignmentSignature = nil
+                }
+                preprocessedDepthsDir = ""
+            }
+        }
+    }
     @Published var isPreprocessing: Bool = false {
         didSet { updateWorkSleepAssertion() }
     }
@@ -429,6 +449,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     var hasReusableAlignment: Bool {
+        if originalProbe?.isUnposedImages == true && !preprocess.reuseReconstruction { return false }
         guard let dir = preparedDatasetURL,
               let sig = preparedAlignmentSignature,
               sig == currentAlignmentSignature(),
@@ -541,12 +562,15 @@ final class StudioViewModel: ObservableObject {
         if let lm = LensMode(rawValue: p.lensMode) { preprocess.lensMode = lm }
         preprocess.photoMaxFrames = p.photoMaxFrames
         if let pb = PoseBackend(rawValue: p.poseBackend) { preprocess.poseBackend = pb }
+        preprocess.reuseReconstruction = p.reuseReconstruction ?? true
         if let cm = SfMCameraModel(rawValue: p.sfmCameraModel) { preprocess.sfmCameraModel = cm }
         preprocess.sfmSharedIntrinsics = p.sfmSharedIntrinsics
         preprocess.sfmMultiLensGrouping = p.sfmMultiLensGrouping
         preprocess.sfmRefinePrincipalPoint = p.sfmRefinePrincipalPoint
         preprocess.sfmPoseRetry = p.sfmPoseRetry
         if let sm = SfMMatcher(rawValue: p.sfmMatcher) { preprocess.sfmMatcher = sm }
+        if let limit = p.limitVisionPairs { preprocess.limitVisionPairs = limit }
+        if let limit = p.limitSIFTFeatures { preprocess.limitSIFTFeatures = limit }
         preprocess.sfmBlurFilter = p.sfmBlurFilter
         preprocess.neuralModel = p.neuralModel
         preprocess.neuralMaxPoints = p.neuralMaxPoints
@@ -655,12 +679,15 @@ final class StudioViewModel: ObservableObject {
             lensMode: preprocess.lensMode.rawValue,
             photoMaxFrames: preprocess.photoMaxFrames,
             poseBackend: preprocess.poseBackend.rawValue,
+            reuseReconstruction: preprocess.reuseReconstruction,
             sfmCameraModel: preprocess.sfmCameraModel.rawValue,
             sfmSharedIntrinsics: preprocess.sfmSharedIntrinsics,
             sfmMultiLensGrouping: preprocess.sfmMultiLensGrouping,
             sfmRefinePrincipalPoint: preprocess.sfmRefinePrincipalPoint,
             sfmPoseRetry: preprocess.sfmPoseRetry,
             sfmMatcher: preprocess.sfmMatcher.rawValue,
+            limitVisionPairs: preprocess.limitVisionPairs,
+            limitSIFTFeatures: preprocess.limitSIFTFeatures,
             sfmBlurFilter: preprocess.sfmBlurFilter,
             neuralModel: preprocess.neuralModel,
             neuralMaxPoints: preprocess.neuralMaxPoints,
@@ -2296,8 +2323,15 @@ final class StudioViewModel: ObservableObject {
         }
         preparedDatasetURL = nil
         preparedAlignmentSignature = nil
-        if isVideo {
+        if isVideo || probe?.isUnposedImages == true {
+            // A re-solve can change filenames, registration and lens mapping.
+            // Let the mask generator check its manifest against the new inputs.
             clearGeneratedMasks()
+            if !preprocessedDepthsDir.isEmpty && params.depthsDir == preprocessedDepthsDir {
+                params.depthsDir = ""
+                params.useDepthSupervision = false
+                preprocessedDepthsDir = ""
+            }
         } else {
             clearStaleGeneratedMasksIfNeeded()
         }
@@ -2734,7 +2768,12 @@ final class StudioViewModel: ObservableObject {
             return
         }
         clearStaleGeneratedMasksIfNeeded()
-        if hasReusableAlignment, let aligned = preparedDatasetURL {
+        // Change Settings keeps the last alignment in memory. Re-enter native
+        // preparation for automatic stills to verify the on-disk files again.
+        let verifyCameras = probe?.isUnposedImages == true && preprocess.canReuseReconstruction &&
+            (probe?.reconstructionKind.isEmpty == false ||
+             (probe?.projectionKind == "flat" && preparedDatasetURL?.lastPathComponent == "sfm_work"))
+        if !verifyCameras, hasReusableAlignment, let aligned = preparedDatasetURL {
             if captureMode == .object,
                let pr = Optional(IGSStudioEngine.probeInput(atPath: aligned.path)),
                !pr.hasMasks,

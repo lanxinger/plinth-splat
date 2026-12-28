@@ -1,5 +1,22 @@
 import SwiftUI
 
+struct ImagePreparationPicker: View {
+    @Binding var options: PreprocessOptions
+
+    var body: some View {
+        PlinthSegmentedPicker(
+            selection: Binding<ImagePreparationPreset?>(
+                get: { options.imagePreparationPreset },
+                set: { if let preset = $0 { options.apply(preset) } }
+            ),
+            items: ImagePreparationPreset.allCases.map(Optional.some),
+            label: { $0?.rawValue ?? "" },
+            fitLabels: true
+        )
+        .accessibilityLabel("Image Preparation")
+    }
+}
+
 struct ConfigureInspectorView: View {
     @ObservedObject var vm: StudioViewModel
     @State private var showAdvanced = false
@@ -42,7 +59,7 @@ struct ConfigureInspectorView: View {
             // Scrollable settings
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    // 1. Capture Type (Object vs Environment, with Turntable option under Object)
+                    // Capture Type (Object vs Environment, with Turntable option under Object)
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Capture Type")
                             .font(PlinthDesign.titleFont(13))
@@ -77,37 +94,34 @@ struct ConfigureInspectorView: View {
                                 gossamerNote(vm.objectMasksEnabled
                                     ? "Uses masks to train opacity. Turn off to ignore pixels outside the subject."
                                     : "Enable masks in Masking & Depth to train opacity.")
-
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Button {
-                                        vm.runBiRefNetAutoMaskOnly()
-                                    } label: {
-                                        Text(vm.isPreprocessing
-                                            ? "Generating Masks…"
-                                            : (hasMasks ? "Regenerate Masks" : "Preview Masks"))
-                                    }
-                                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true, fullWidth: true))
-                                    .disabled(vm.isPreprocessing || pr?.isVideo == true || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
-
-                                    if hasMasks {
-                                        let readyText = vm.lastMaskBackendLabel.isEmpty
-                                            ? "Masks ready"
-                                            : "Masks ready (\(vm.lastMaskBackendLabel))"
-                                        Label(readyText, systemImage: "checkmark.circle.fill")
-                                            .font(PlinthDesign.bodyFont(11))
-                                            .foregroundStyle(PlinthDesign.success)
-                                    }
-
-                                    modelDownloadControl(for: .biRefNet)
-                                }
                             }
                             .padding(.top, 2)
                         }
                     }
 
-                    // 2. Quality (Quick 3K / Standard 15K / High Quality 30K)
+                    if isUnposedOrVideo || vm.captureMode == .object {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if isUnposedOrVideo {
+                                HStack {
+                                    Text("Image Preparation")
+                                        .font(PlinthDesign.titleFont(13))
+                                        .foregroundStyle(PlinthDesign.text)
+                                    if vm.preprocess.imagePreparationPreset == nil {
+                                        PlinthBadge(text: "Custom")
+                                    }
+                                }
+                                ImagePreparationPicker(options: $vm.preprocess)
+                                    .disabled(vm.isPreprocessing)
+                                gossamerNote(preparationDescription)
+                            }
+                            if vm.captureMode == .object {
+                                maskPreviewControls(hasMasks: hasMasks)
+                            }
+                        }
+                    }
+
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Quality")
+                        Text("Training Quality")
                             .font(PlinthDesign.titleFont(13))
                             .foregroundStyle(PlinthDesign.text)
                         PlinthSegmentedPicker(
@@ -121,7 +135,7 @@ struct ConfigureInspectorView: View {
                         gossamerNote(dynamicQualityDescription)
                     }
 
-                    // 3. Video Frames (only when input is video)
+                    // Video Frames (only when input is video)
                     if pr?.isVideo == true {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
@@ -145,7 +159,7 @@ struct ConfigureInspectorView: View {
                         }
                     }
 
-                    if let pr, pr.projectionKind == "equirectangular" || pr.projectionKind == "fisheye" || pr.projectionKind == "unsupported" {
+                    if let pr, isUnposedOrVideo && showsTopLevelLensProjection {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Lens Projection")
                                 .font(PlinthDesign.titleFont(13))
@@ -314,6 +328,69 @@ struct ConfigureInspectorView: View {
         }
     }
 
+    private func maskPreviewControls(hasMasks: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                vm.runBiRefNetAutoMaskOnly()
+            } label: {
+                Text(vm.isPreprocessing
+                    ? "Generating Masks…"
+                    : (hasMasks ? "Regenerate Masks" : "Preview Masks"))
+            }
+            .buttonStyle(PlinthSecondaryButtonStyle(compact: true, fullWidth: true))
+            .disabled(vm.isPreprocessing || vm.probe?.isVideo == true || vm.snapshot.isLiveTraining || vm.isRunningTraining || vm.isLoadingScene)
+
+            if hasMasks {
+                let readyText = vm.lastMaskBackendLabel.isEmpty
+                    ? "Masks ready"
+                    : "Masks ready (\(vm.lastMaskBackendLabel))"
+                Label(readyText, systemImage: "checkmark.circle.fill")
+                    .font(PlinthDesign.bodyFont(11))
+                    .foregroundStyle(PlinthDesign.success)
+            }
+
+            if (vm.preprocess.maskBackend == .birefnet && !vm.hasBiRefNetCoreML) || vm.isDownloadingBiRefNet {
+                modelDownloadControl(for: .biRefNet)
+            }
+        }
+    }
+
+    private var preparationDescription: String {
+        let p = vm.preprocess
+        guard let preset = p.imagePreparationPreset else {
+            return "Using the individual options in Advanced Settings."
+        }
+        var details = [String]()
+        if let probe = vm.probe {
+            let wide = p.lensMode == .fisheye || p.lensMode == .equirectangular ||
+                (p.lensMode == .auto && ["fisheye", "equirectangular"].contains(probe.projectionKind))
+            let count = p.photoMaxFrames > 0 ? min(p.photoMaxFrames, probe.viewCount) : probe.viewCount
+            let prefersDesktop = count > 128 && (vm.localTools["colmap_metal"] == true || vm.localTools["colmap"] == true)
+            if p.canReuseReconstruction && !probe.reconstructionKind.isEmpty {
+                details.append("Reuse \(probe.reconstructionKind) cameras")
+            } else if !prefersDesktop && p.canLimitVisionMatching(imageCount: count, ordered: probe.isVideo, isWideRig: wide) {
+                details.append(preset.reduceMatching ? "Faster matching" : "Full matching")
+            } else {
+                details.append("Auto alignment")
+            }
+        }
+        if vm.captureMode == .object && vm.objectMasksEnabled && p.autoMaskMode != .off {
+            if vm.params.alphaMasks || (!vm.params.masksDir.isEmpty && vm.params.masksDir != vm.preprocessedMasksDir) {
+                details.append("Supplied masks")
+            } else {
+                details.append(p.maskBackend == .birefnet && vm.hasBiRefNetCoreML ? "BiRefNet masks" : "Apple Vision masks")
+            }
+        }
+        if vm.probe?.hasSensorDepth == true {
+            details.append("Sensor depth")
+        } else if p.monoDepthMode == .off {
+            details.append("DA3 off")
+        } else {
+            details.append(vm.hasDA3CoreML ? "DA3 if needed" : "DA3 unavailable")
+        }
+        return details.joined(separator: " · ")
+    }
+
     private var dynamicQualityDescription: String {
         let iterStr = vm.params.iterations.formatted()
         let resLabel: String = {
@@ -326,7 +403,8 @@ struct ConfigureInspectorView: View {
         }()
         let isCustomized = vm.params.iterations != vm.params.preset.defaultIterations ||
             vm.params.resolution != vm.params.preset.defaultResolution
-        let needsAlign = (vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true) && !vm.hasReusableAlignment
+        let supplied = vm.preprocess.canReuseReconstruction && vm.probe?.reconstructionKind.isEmpty == false
+        let needsAlign = (vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true) && !vm.hasReusableAlignment && !supplied
         let est = estimatedTimeRange(needsAlign: needsAlign)
         let prefix = isCustomized ? "Custom" : vm.params.preset.title
         return "\(prefix): \(iterStr) iterations at \(resLabel) · \(est)."
@@ -350,7 +428,10 @@ struct ConfigureInspectorView: View {
     private var primaryButtonTitle: String {
         if vm.hasReusableAlignment { return "Make Splat" }
         if vm.probe?.isVideo == true { return "Extract & Make Splat" }
-        if vm.probe?.isUnposedImages == true { return "Pose & Make Splat" }
+        if let probe = vm.probe, probe.isUnposedImages {
+            if vm.preprocess.canReuseReconstruction && !probe.reconstructionKind.isEmpty { return "Make Splat" }
+            return "Pose & Make Splat"
+        }
         return "Make Splat"
     }
 
@@ -446,13 +527,17 @@ struct ConfigureInspectorView: View {
             .font(.caption)
 
             if vm.preprocess.poseBackend == .auto {
-                gossamerNote("Auto tries Gossamer for 33–256 ordinary photos with default matching settings and installed weights. Otherwise it uses COLMAP. Video, turntables and wide-lens rigs keep their dedicated workflows.")
+                if vm.probe?.isUnposedImages == true {
+                    Toggle("Reuse existing cameras", isOn: $vm.preprocess.reuseReconstruction)
+                    gossamerNote("Use a matching reconstruction or a previous solve from this output folder. Turn off to estimate the cameras again.")
+                }
+                gossamerNote("Fast tries Gossamer on 16–256 ordinary photos when its weights are installed. Otherwise it uses COLMAP. Video, turntables and wide-lens rigs keep their dedicated workflows.")
             }
 
             if vm.preprocess.poseBackend == .gossamer ||
-                (vm.preprocess.poseBackend == .auto && vm.probe?.isUnposedImages == true) {
+                (vm.preprocess.poseBackend == .auto && vm.preprocess.imagePreparationPreset == .fast && vm.probe?.isUnposedImages == true) {
                 modelDownloadControl(for: .gossamer)
-                gossamerNote("COLMAP retries automatically if Gossamer fails, places fewer than 95% of the photos or has weak geometry.")
+                gossamerNote("COLMAP retries automatically if Gossamer fails or the geometry is weak. Coverage requires all photos below 16, all but one for 16–19, and at least 95% for larger sets. A higher minimum always applies.")
             }
 
             if vm.preprocess.poseBackend == .vggtmuHybrid {
@@ -480,6 +565,16 @@ struct ConfigureInspectorView: View {
                     }
                 }
                 .font(.caption)
+
+                if vm.probe?.isUnposedImages == true,
+                   vm.preprocess.poseBackend == .auto || vm.preprocess.poseBackend == .colmapSparse,
+                   vm.preprocess.sfmMatcher == .auto || vm.preprocess.sfmMatcher == .visionPairs {
+                    Toggle("Limit Vision to 12 neighbors", isOn: $vm.preprocess.limitVisionPairs)
+                        .font(.caption)
+                    Toggle("Limit SIFT to 4,096 features", isOn: $vm.preprocess.limitSIFTFeatures)
+                        .font(.caption)
+                    gossamerNote("These limits apply to built-in COLMAP on 33–256 standard photos. Turntable and wide-lens captures use full matching.")
+                }
 
                 Toggle("Shared Camera Intrinsics", isOn: $vm.preprocess.sfmSharedIntrinsics)
                     .font(.caption)

@@ -42,7 +42,7 @@ struct BatchQueueView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 12) {
-                    Text("Defaults:")
+                    Text("Defaults")
                         .font(PlinthDesign.bodyMediumFont(11))
                         .foregroundStyle(PlinthDesign.secondaryText)
                     PlinthSegmentedPicker(
@@ -70,6 +70,17 @@ struct BatchQueueView: View {
                         Toggle("Turntable", isOn: $vm.batchTurntable)
                             .font(PlinthDesign.bodyFont(11))
                     }
+                }
+
+                HStack(spacing: 12) {
+                    Text("Image Preparation")
+                        .font(PlinthDesign.bodyMediumFont(11))
+                    ImagePreparationPicker(options: $vm.preprocess)
+                        .frame(width: 310)
+                        .disabled(vm.isWorkingPhase)
+                    Text(vm.preprocess.imagePreparationPreset == nil ? "Custom · See Advanced Settings" : "Shared with Configure")
+                        .font(PlinthDesign.bodyFont(11))
+                        .foregroundStyle(PlinthDesign.secondaryText)
                 }
 
                 HStack(spacing: 14) {
@@ -232,7 +243,7 @@ struct BatchQueueView: View {
             }
         }
         .padding(18)
-        .frame(width: 700, height: 450)
+        .frame(width: 700, height: 480)
         .overlay(alignment: .bottom) {
             StudioToastOverlay(vm: vm)
                 .padding(.bottom, 16)

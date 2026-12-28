@@ -1,0 +1,189 @@
+--- a/ios/src/colmap_sparse.mm
++++ b/ios/src/colmap_sparse.mm
+@@ -7,6 +7,7 @@
+ #include "colmap/sensor/bitmap.h"
+ #include "colmap/sensor/rig.h"
+ #include "colmap/util/cache.h"
++#include "colmap/util/threading.h"
+
+ #include <algorithm>
+ #include <array>
+@@ -16,7 +17,9 @@
+ #include <cmath>
+ #include <cstdio>
+ #include <cstring>
++#include <deque>
+ #include <filesystem>
++#include <future>
+ #include <memory>
+ #include <mutex>
+ #include <stdexcept>
+@@ -380,6 +383,7 @@
+ }  // namespace
+
+ struct cm_sparse_job {
++  uint32_t verification_threads = 0;
+   cm_sparse_options options;
+   std::vector<Input> images;
+   std::vector<std::pair<size_t, size_t>> pairs;
+@@ -547,60 +551,92 @@
+     return &cached.cam_rays;
+   };
+
++  // Metal, the feature cache and SQLite stay on the calling thread. Only
++  // seeded two-view estimation runs concurrently. Commit in input order.
++  struct PendingPair {
++    std::shared_ptr<CachedFeatures> feat1, feat2;
++    colmap::FeatureMatches matches;
++    std::future<colmap::TwoViewGeometry> geometry;
++  };
+   colmap::DatabaseTransaction transaction(&database);
++  std::deque<PendingPair> pending;
++  // Destroy the pool first on cancellation: running tasks borrow deque entries.
++  const uint32_t workers = job.verification_threads ? job.verification_threads : job.options.num_threads;
++  colmap::ThreadPool verifiers(workers);
++  const size_t window = 3 * workers;
++  size_t next = 0;
+   for (size_t i = 0; i < job.pairs.size(); ++i) {
+     @autoreleasepool {
++      while (next < job.pairs.size() && pending.size() < window) {
++        job.Check();
++        const auto indices = job.pairs[next++];
++        const auto& left = job.images[indices.first];
++        const auto& right = job.images[indices.second];
++        auto& work = pending.emplace_back();
++        work.feat1 = feature_cache.Get(left.image_id);
++        work.feat2 = feature_cache.Get(right.image_id);
++        if (work.feat1->keypoints.empty() || work.feat2->keypoints.empty()) continue;
++        const auto& desc1 = work.feat1->descriptors.data;
++        const auto& desc2 = work.feat2->descriptors.data;
++        std::vector<sift_metal::MatchResult> metal_matches;
++        Require(matcher.Match(desc1.data(),
++                              desc1.rows(),
++                              desc2.data(),
++                              desc2.rows(),
++                              {},
++                              &metal_matches,
++                              left.image_id,
++                              right.image_id),
++                CM_SPARSE_RESOURCE_ERROR,
++                "Metal feature matching failed");
++        ConvertMatches(metal_matches, &work.matches);
++        // Keep task failures in our future so the pool can unwind safely.
++        auto verify = std::make_shared<std::packaged_task<colmap::TwoViewGeometry()>>(
++            [&job, &left, &right, &work, &geometry_options] {
++              job.Check();
++              return colmap::EstimateTwoViewGeometry(left.camera,
++                                                     work.feat1->points2D,
++                                                     right.camera,
++                                                     work.feat2->points2D,
++                                                     work.matches,
++                                                     geometry_options);
++            });
++        work.geometry = verify->get_future();
++        verifiers.AddTask([verify] { (*verify)(); });
++      }
+       const auto& first = job.images[job.pairs[i].first];
+       const auto& second = job.images[job.pairs[i].second];
+-      const auto feat1 = feature_cache.Get(first.image_id);
+-      const auto feat2 = feature_cache.Get(second.image_id);
+-      colmap::FeatureMatches matches;
++      auto& work = pending.front();
++      const auto& feat1 = work.feat1;
++      const auto& feat2 = work.feat2;
++      const auto& matches = work.matches;
+       colmap::TwoViewGeometry geometry;
+-      if (!feat1->keypoints.empty() && !feat2->keypoints.empty()) {
+-        std::vector<sift_metal::MatchResult> metal_matches;
+-        const uint64_t cache_key1 = static_cast<uint64_t>(first.image_id);
+-        const uint64_t cache_key2 = static_cast<uint64_t>(second.image_id);
+-        Require(matcher.Match(feat1->descriptors.data.data(),
+-                              feat1->descriptors.data.rows(),
+-                              feat2->descriptors.data.data(),
+-                              feat2->descriptors.data.rows(),
+-                              {},
+-                              &metal_matches,
+-                              cache_key1,
+-                              cache_key2),
+-                CM_SPARSE_RESOURCE_ERROR,
+-                "Metal feature matching failed");
+-        ConvertMatches(metal_matches, &matches);
+-        job.Check();
+-        geometry = colmap::EstimateTwoViewGeometry(first.camera,
+-                                                   feat1->points2D,
+-                                                   second.camera,
+-                                                   feat2->points2D,
+-                                                   matches,
+-                                                   geometry_options);
+-        if (geometry.inlier_matches.size() >= size_t(geometry_options.min_num_inliers)) {
+-          const std::vector<sift_metal::MatchCamRayWithJac>* rays1 = nullptr;
+-          const std::vector<sift_metal::MatchCamRayWithJac>* rays2 = nullptr;
+-          if (geometry.E) {
+-            if (!geometry.camera1) rays1 = ensure_cam_rays(*feat1, first.camera);
+-            if (!geometry.camera2) rays2 = ensure_cam_rays(*feat2, second.camera);
+-          }
+-          GuideMatches(matcher,
+-                       first.camera,
+-                       cache_key1,
+-                       feat1->descriptors,
+-                       feat1->keypoints,
+-                       feat1->match_keypoints,
+-                       rays1,
+-                       second.camera,
+-                       cache_key2,
+-                       feat2->descriptors,
+-                       feat2->keypoints,
+-                       feat2->match_keypoints,
+-                       rays2,
+-                       geometry_options.ransac_options.max_error,
+-                       &geometry);
++      if (work.geometry.valid()) geometry = work.geometry.get();
++      job.Check();
++      if (geometry.inlier_matches.size() >= size_t(geometry_options.min_num_inliers)) {
++        const uint64_t cache_key1 = first.image_id;
++        const uint64_t cache_key2 = second.image_id;
++        const std::vector<sift_metal::MatchCamRayWithJac>* rays1 = nullptr;
++        const std::vector<sift_metal::MatchCamRayWithJac>* rays2 = nullptr;
++        if (geometry.E) {
++          if (!geometry.camera1) rays1 = ensure_cam_rays(*feat1, first.camera);
++          if (!geometry.camera2) rays2 = ensure_cam_rays(*feat2, second.camera);
+         }
++        GuideMatches(matcher,
++                     first.camera,
++                     cache_key1,
++                     feat1->descriptors,
++                     feat1->keypoints,
++                     feat1->match_keypoints,
++                     rays1,
++                     second.camera,
++                     cache_key2,
++                     feat2->descriptors,
++                     feat2->keypoints,
++                     feat2->match_keypoints,
++                     rays2,
++                     geometry_options.ransac_options.max_error,
++                     &geometry);
+       }
+       database.WriteMatches(first.image_id, second.image_id, matches);
+       // Match the desktop verifier's storage contract: skipped pairs have no
+@@ -614,6 +650,7 @@
+         database.WriteTwoViewGeometry(first.image_id, second.image_id, geometry);
+       }
+     }
++    pending.pop_front();
+     job.Notify(CM_SPARSE_MATCHING, i + 1, job.pairs.size());
+   }
+ }
+@@ -864,6 +901,12 @@
+ }  // namespace
+
+ extern "C" {
++// Plinth-only setting on an opaque job, before cm_sparse_job_run. Keep the
++// upstream public options and the mapper's one-to-four thread contract intact.
++void plinth_set_verification_threads(cm_sparse_job* job, uint32_t threads) {
++  job->verification_threads = std::clamp(threads, 1u, 8u);
++}
++
+ uint32_t cm_sparse_abi_version(void) { return CM_SPARSE_ABI_VERSION; }
+
+ cm_sparse_options cm_sparse_default_options(void) {
