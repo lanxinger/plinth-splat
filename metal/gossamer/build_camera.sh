@@ -35,7 +35,7 @@ patch -s -d "$core" -p1 < "$here/../patches/gossamer-refinement.patch"
 xcrun -sdk macosx swiftc -swift-version 6 -parse-as-library -O -whole-module-optimization \
     -target arm64-apple-macosx15.0 -module-name GossamerCore \
     "$core"/*.swift "$core"/*/*.swift "$here/CameraReport.swift" "$here/PlinthCamera.swift" \
-    "$here/DescriptorMatcher.swift" "$here/CameraSolver.swift" "$here/CameraWork.swift" \
+    "$here/DescriptorMatcher.swift" "$here/CameraSolver.swift" "$here/PreparationMemory.swift" "$here/CameraWork.swift" \
     "$here/PairMatching.swift" "$here/FeatureExtraction.swift" "$here/ColorCalibration.swift" -o "$scratch/instantgs-gossamer"
 mkdir -p "$build/Gossamer"
 cp -R "$core/Shaders" "$build/Gossamer/"

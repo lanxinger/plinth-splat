@@ -1,15 +1,31 @@
 --- a/Photos/PhotoSet.swift
 +++ b/Photos/PhotoSet.swift
-@@ -60,4 +60,15 @@
+@@ -60,4 +60,31 @@
      }
 
-+    // A worker can share immutable DecodedPhoto buffers, never the mutable
-+    // processor, queue or cache. Only accept complete, ordinary still sets.
-+    func cachedSnapshot() -> (@Sendable (GPU) throws -> PhotoSet)? {
-+        guard kept.count == infos.count, infos.allSatisfy({ $0.cut == nil && $0.time == nil }) else { return nil }
-+        return { [infos, kept] gpu in
-+            let local = PhotoSet(infos, processor: try ImageProcessor(gpu: gpu), room: 0)
-+            local.kept = kept
++    // Reserve all remaining RGBA buffers before overlapping SIFT. Only
++    // ordinary stills with one source per photo can use independent batches.
++    var pendingPhotoBytes: UInt64? {
++        guard sources.elementsEqual(infos.indices) else { return nil }
++        var pending = 0
++        for (i, info) in infos.enumerated() {
++            guard info.cut == nil, info.time == nil else { return nil }
++            if kept[i] != nil { continue }
++            guard info.width > 0, info.height > 0,
++                  info.width <= (room - used - pending) / 4 / info.height else { return nil }
++            pending += info.width * info.height * 4
++        }
++        return UInt64(pending)
++    }
++
++    typealias Snapshot = @Sendable (ImageProcessor) -> PhotoSet
++
++    func cachedSnapshot(_ range: Range<Int>) -> Snapshot? {
++        let pixels = range.compactMap { kept[$0] }
++        guard pixels.count == range.count else { return nil }
++        return { [infos = Array(infos[range])] processor in
++            let local = PhotoSet(infos, processor: processor, room: 0)
++            local.kept = Dictionary(uniqueKeysWithValues: zip(pixels.indices, pixels))
 +            return local
 +        }
 +    }
@@ -18,13 +34,56 @@
 
 --- a/Photos/CameraFinder.swift
 +++ b/Photos/CameraFinder.swift
-@@ -133,9 +133,40 @@
-         let core = min(settings.core ?? VGGTMu.typicalCount, able.count), chosen = (0..<core).map { able[$0 * able.count / core] }
+@@ -118,9 +118,38 @@
+         let shape = min(max(Double(common.y) / Double(common.x), limits.lowerBound), limits.upperBound)
+         let crops = infos.map { VGGTMu.crop(width: $0.width, height: $0.height, to: input, shape: shape) }
++        let core = min(settings.core ?? VGGTMu.typicalCount, able.count)
+         var images: [PixelImage] = []
+-        try photos.process(all, { (.crop(origin: crops[$0].origin, size: crops[$0].size), input.width, input.height) }) { batch in
+-            try guessing(0.1 * Double(images.count) / Double(n))
+-            images += batch.map(\.image)
+-        }
++        var worker: PlinthFeatureExtraction?
++        defer { worker?.cancelAndWait() }
++        func readPhotos(overlap: Bool) throws {
++            try photos.process(all, { (.crop(origin: crops[$0].origin, size: crops[$0].size), input.width, input.height) }) { batch in
++                try guessing(0.1 * Double(images.count) / Double(n))
++                let start = images.count
++                images += batch.map(\.image)
++                guard overlap else { return }
++                // Recheck the cache budget as decoding progresses.
++                let first = worker == nil
++                if first {
++                    worker = PlinthFeatureExtraction(photos, longestSide: settings.matchingSize,
++                                                     limit: settings.matches.details, frames: core)
++                }
++                if worker?.submit(photos, (first ? 0 : start)..<images.count) == false {
++                    worker?.cancelAndWait()
++                    worker = nil
++                }
++            }
++        }
++        do {
++            try readPhotos(overlap: true)
++        } catch GossamerError.gpu(let reason) where worker != nil {
++            worker?.cancelAndWait()
++            worker = nil
++            try Interruption.check()
++            images = []
++            photos.processor.gpu.forget()
++            print("GOSSAMER_FEATURES retry photos reason=\(reason)")
++            try readPhotos(overlap: false)
++        }
++        if worker == nil { print("GOSSAMER_FEATURES sequential reason=resources-or-cache") }
+         lap("read photos")
+         // Of a panorama or fisheye photo, the network places the front. The other sides follow from it.
+@@ -131,11 +160,35 @@
+             return rigs[info.source]
+         }
+-        let core = min(settings.core ?? VGGTMu.typicalCount, able.count), chosen = (0..<core).map { able[$0 * able.count / core] }
++        let chosen = (0..<core).map { able[$0 * able.count / core] }
          try Interruption.check()
 -        let (predictions, embeddings) = try running!.predict(images, chosen: chosen) { try guessing(0.1 + 0.9 * $0) }
-+        var worker = PlinthFeatureExtraction.start(photos, longestSide: settings.matchingSize,
-+                                                   limit: settings.matches.details, frames: chosen.count)
-+        defer { worker?.cancelAndWait() }
 +        func predict() throws -> ([CameraNetwork.Prediction], [[Float]]) {
 +            try running!.predict(images, chosen: chosen) { try guessing(0.1 + 0.9 * $0) }
 +        }
@@ -49,18 +108,14 @@
          images = []
          clock = Date()
 +
-+        let prepared = try worker?.finish(check: Interruption.check) { error in
-+            // Discard any partial output and let the refiner extract all photos.
-+            print("GOSSAMER_FEATURES retry sequential reason=\(error)")
-+            return nil
-+        }
++        let prepared = try worker?.finish()
 +        if worker != nil {
 +            worker = nil
 +            lap("feature wait")
 +        }
 
          // From the network's image to the whole photo, then to the size where details are matched.
-@@ -170,5 +201,5 @@
+@@ -170,5 +223,5 @@
          show(guesses, [])
          let pairs = CameraRefiner.similar(embeddings, core: chosen, neighbors: settings.neighbors, apart: rigOf)
 -        let found = try refiner.refine(shots, pairs: pairs, bends: true, count: settings.matches, retries: settings.retries, progress: placing, watch: { cameras, points in

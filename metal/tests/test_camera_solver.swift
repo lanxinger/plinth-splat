@@ -174,6 +174,12 @@ struct CameraSolverTests {
         precondition(!features(active))
         precondition(active.canOverlapFeatures(photos: 168, pixels: 1600 * 1200, limit: 8192, frames: 100, allocated: 768 << 20))
         precondition(!memory(2 << 30).canOverlapFeatures(photos: 168, pixels: 1600 * 1200, limit: 8192, frames: 100, allocated: .max))
+        func streaming(_ pending: UInt64) -> Bool {
+            large.canOverlapFeatures(photos: 168, pixels: 1600 * 1200, limit: 8192, frames: 100,
+                                     pendingPhotos: pending)
+        }
+        precondition(streaming(2 << 30) && !streaming(5 << 30))
+        precondition(!streaming(large.available) && !streaming(.max))
         precondition(!large.canOverlapFeatures(photos: .max, pixels: 1, limit: 1, frames: 1))
         precondition(!large.canOverlapFeatures(photos: 4, pixels: 1, limit: 1, frames: 5))
         precondition(overlap(large) && !overlap(large, 0) && !overlap(large, .max))
@@ -189,6 +195,37 @@ struct CameraSolverTests {
         precondition(cache.blocks[0].valid && !cache.blocks[1].valid)
         cache.blocks[0] = .invalid
         precondition(!cache.blocks[0].valid)
+    }
+
+    static func checkBatchFeed() throws {
+        let feed = PlinthBatchFeed<[Int]>(pendingPhotos: 2048)
+        let first = DispatchSemaphore(value: 0)
+        let worker = PlinthMatchJob { check in
+            var photos = [Int]()
+            while let batch = feed.next() {
+                try check()
+                photos += batch
+                first.signal()
+            }
+            return photos
+        }
+        feed.submit([0, 1], pendingPhotos: 1024)
+        precondition(first.wait(timeout: .now() + 5) == .success && feed.pendingPhotos == 1024)
+        feed.submit([2, 3], pendingPhotos: 128)
+        feed.submit([4], pendingPhotos: 0)
+        feed.close()
+        let result = try worker.finish(check: {}) { _ in fatalError("Unexpected retry") }
+        precondition(result == Array(0...4) && feed.pendingPhotos == 0)
+
+        // A producer error must release a worker waiting for the next batch.
+        let empty = PlinthBatchFeed<Int>(pendingPhotos: 4096)
+        let finished = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            precondition(empty.next() == nil)
+            finished.signal()
+        }
+        empty.close()
+        precondition(finished.wait(timeout: .now() + 5) == .success)
     }
 
     static func checkScheduling() throws {
@@ -302,6 +339,7 @@ struct CameraSolverTests {
         try checkColorScheduling()
         checkPairEquations()
         checkMemory()
+        try checkBatchFeed()
         try checkScheduling()
         for count in [0, 1, 4095, 4096, 10003] {
             checkOrder([Float(1).nextDown, 0.5, 0, 0.5, 0.25], count: count)

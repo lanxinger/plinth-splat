@@ -5,6 +5,7 @@ import CoreVideo
 import CryptoKit
 import Foundation
 import ImageIO
+import Synchronization
 import UniformTypeIdentifiers
 import Vision
 
@@ -301,8 +302,7 @@ enum NativeCoreMLRunner {
         defaultModelsDirectory.appendingPathComponent(CoreMLModelKind.biRefNet.installFileName, isDirectory: true)
     }
 
-    static func verifyChecksum(of file: URL, for kind: CoreMLModelKind,
-                               cancelled: () -> Bool = { false }) throws {
+    private static func checksum(of file: URL, cancelled: () -> Bool = { false }) throws -> String {
         var hash = SHA256()
         let input = try FileHandle(forReadingFrom: file)
         defer { try? input.close() }
@@ -310,7 +310,12 @@ enum NativeCoreMLRunner {
             if cancelled() { throw CancellationError() }
             hash.update(data: chunk)
         }
-        let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func verifyChecksum(of file: URL, for kind: CoreMLModelKind,
+                               cancelled: () -> Bool = { false }) throws {
+        let actual = try checksum(of: file, cancelled: cancelled)
         guard actual == kind.expectedSHA256 else {
             throw NativeCoreMLError.message("\(kind.displayName) checksum mismatch (got \(actual.prefix(12))…).")
         }
@@ -772,18 +777,31 @@ enum NativeCoreMLRunner {
         return try MLModel(contentsOf: loadURL, configuration: config)
     }
 
-    static func fileSignature(for url: URL) -> [String: Any] {
-        let attrs = (try? FileManager.default.attributesOfItem(atPath: url.path)) ?? [:]
-        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-        var hasher = SHA256()
-        if let fh = try? FileHandle(forReadingFrom: url) {
-            defer { try? fh.close() }
-            while let chunk = try? fh.read(upToCount: 1024 * 1024), !chunk.isEmpty {
-                hasher.update(data: chunk)
-            }
+    struct ImageSignature: Sendable {
+        let size: Int64
+        let digest: String
+        var manifest: [String: Any] { ["size": size, "sha256": digest] }
+
+        init(_ url: URL) throws {
+            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+            size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            digest = try checksum(of: url)
         }
-        let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        return ["size": size, "sha256": hex]
+    }
+
+    static func fileSignature(for url: URL) -> [String: Any] {
+        (try? ImageSignature(url).manifest) ?? [:]
+    }
+
+    // Hash only the next small group. Keep manifest updates, progress and
+    // cancellation on the caller. A failed read is retried there in order.
+    static func maskSignatures(_ urls: [URL]) -> [ImageSignature?] {
+        let slots = Mutex([ImageSignature?](repeating: nil, count: urls.count))
+        DispatchQueue.concurrentPerform(iterations: urls.count) { i in
+            let signature = autoreleasepool { try? ImageSignature(urls[i]) }
+            slots.withLock { $0[i] = signature }
+        }
+        return slots.withLock { $0 }
     }
 
     private static func hasSparseColmap(at root: URL) -> Bool {
@@ -960,8 +978,14 @@ enum NativeCoreMLRunner {
         return discoverImages(in: baseDir)
     }
 
-    static func loadOrientedCGImage(from url: URL) -> CGImage? {
+    static func loadOrientedCGImage(from url: URL, prefetch: Bool = false) -> CGImage? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        if prefetch {
+            guard let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                  let width = props[kCGImagePropertyPixelWidth] as? Int,
+                  let height = props[kCGImagePropertyPixelHeight] as? Int,
+                  PlinthCameraMemory.current.canPrefetch(width: width, height: height) else { return nil }
+        }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -1174,6 +1198,26 @@ enum NativeCoreMLRunner {
         }
     }
 
+    // Used only on the private staged inputs. The serial queue owns the
+    // single decoded image. Always join it before moving or discarding files.
+    final class VisionInput: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "PlinthSplat.nextVisionPhoto", qos: .userInitiated)
+        private var image: CGImage?
+
+        func submit(_ url: URL) {
+            queue.async { [self] in
+                image = autoreleasepool { loadOrientedCGImage(from: url, prefetch: true) }
+            }
+        }
+
+        func take() -> CGImage? {
+            queue.sync {
+                defer { image = nil }
+                return image
+            }
+        }
+    }
+
     // Hide PNG encoding behind the next Vision request. Keep at most one
     // pending image, serialize error access and drain before publishing the cache.
     final class MaskWriter: @unchecked Sendable {
@@ -1277,11 +1321,12 @@ enum NativeCoreMLRunner {
     }
 
     static func generateCaptureMasks(dataset: URL, output: URL, options: PreprocessOptions,
+                                     prefetch: Bool = false,
                                      shouldCancel: () -> Bool, onStatus: (String) -> Void) throws -> URL {
         try generateMasks(datasetURL: dataset, outDir: output, backend: options.maskBackend,
                           coremlPath: options.maskCoremlPath, resolution: options.maskRes,
                           threshold: options.maskThreshold, dilatePx: options.maskDilatePx,
-                          erodePx: options.maskErodePx, soft: false, shouldCancel: shouldCancel,
+                          erodePx: options.maskErodePx, soft: false, prefetch: prefetch, shouldCancel: shouldCancel,
                           onProgress: { _, _, message in onStatus(message) })
     }
 
@@ -1296,6 +1341,7 @@ enum NativeCoreMLRunner {
         dilatePx: Int = 0,
         erodePx: Int = 0,
         soft: Bool = false,
+        prefetch: Bool = false,
         shouldCancel: () -> Bool,
         onProgress: (Int, Int, String) -> Void
     ) throws -> URL {
@@ -1418,6 +1464,9 @@ enum NativeCoreMLRunner {
 
         var recordedFrames: [String: [String: Any]] = [:]
         var maskMap: [String: String] = [:]
+        let next = prefetch && isVision && !configMatches ? VisionInput() : nil
+        defer { _ = next?.take() }
+        var signatures: ArraySlice<ImageSignature?> = []
         let writer = isVision ? MaskWriter() : nil
         defer { try? writer?.finish() } // Also join pending writes on cancellation or error.
         let total = images.count
@@ -1426,7 +1475,14 @@ enum NativeCoreMLRunner {
             if shouldCancel() {
                 throw NativeCoreMLError.message("Mask generation cancelled")
             }
-            let sig = fileSignature(for: item.url)
+            if isVision && configMatches && signatures.isEmpty {
+                let count = min(total - idx, PlinthCameraMemory.current.signatureWorkers)
+                if count > 1 {
+                    signatures = maskSignatures(images[idx..<(idx + count)].map(\.url))[...]
+                }
+            }
+            let pending = signatures.popFirst() ?? nil
+            let sig = try (pending ?? ImageSignature(item.url)).manifest
             let dst = maskDir.appendingPathComponent("\(item.relStem).png")
             if configMatches,
                let prevSig = prevFrames[item.relStem],
@@ -1439,9 +1495,10 @@ enum NativeCoreMLRunner {
                 continue
             }
 
-            guard let cg = loadOrientedCGImage(from: item.url) else {
+            guard let cg = next?.take() ?? loadOrientedCGImage(from: item.url) else {
                 throw NativeCoreMLError.message("Failed decoding image \(item.url.lastPathComponent)")
             }
+            if idx + 1 < total { next?.submit(images[idx + 1].url) }
             let origW = cg.width
             let origH = cg.height
             let rawPlane: [Float]

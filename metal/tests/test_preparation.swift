@@ -17,6 +17,7 @@ struct PreparationTests {
         try testMaskWriter()
         try testParallelStaging()
         try testMaskPrefetch()
+        try testVisionInputs()
         try testMatchRows()
         try testGossamer()
         try testFisheyeConsensus()
@@ -298,6 +299,68 @@ struct PreparationTests {
         } catch { }
     }
 
+    static func testVisionInputs() throws {
+        let high = PlinthCameraMemory(physical: 24 << 30, available: 8 << 30, processors: 12)
+        let low = PlinthCameraMemory(physical: 24 << 30, available: 16 << 20, processors: 12)
+        let small = PlinthCameraMemory(physical: 8 << 30, available: 8 << 30, processors: 2)
+        precondition(high.canPrefetch(width: 4032, height: 3024))
+        precondition(high.signatureWorkers == 4 && high.canVerifyDuringStaging)
+        for memory in [low, small] {
+            precondition(!memory.canPrefetch(width: 640, height: 480))
+            precondition(memory.signatureWorkers == 1 && !memory.canVerifyDuringStaging)
+        }
+        precondition(!high.canPrefetch(width: Int.max, height: 10))
+        precondition(!high.canPrefetch(width: 0, height: 0))
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let images = root.appendingPathComponent("images")
+        let masks = NativeCoreMLRunner.captureMaskDirectory(in: root)
+        defer { try? fm.removeItem(at: root) }
+        for url in [images, masks] {
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+        }
+        var frames: [String: [String: Any]] = [:]
+        var urls = [URL]()
+        for i in 0..<9 {
+            let url = images.appendingPathComponent("view_\(i).png")
+            try NativeCoreMLRunner.saveGrayscalePNG([UInt8](repeating: UInt8(i), count: 256),
+                                                   width: 16, height: 16, to: url)
+            try fm.copyItem(at: url, to: masks.appendingPathComponent(url.lastPathComponent))
+            frames["view_\(i)"] = NativeCoreMLRunner.fileSignature(for: url)
+            urls.append(url)
+        }
+        let missing = root.appendingPathComponent("missing.png")
+        let signatures = NativeCoreMLRunner.maskSignatures([urls[2], missing, urls[0], urls[1]])
+        precondition(signatures[1] == nil)
+        for (slot, i) in [(0, 2), (2, 0), (3, 1)] {
+            precondition(NSDictionary(dictionary: signatures[slot]!.manifest).isEqual(to: frames["view_\(i)"]!))
+        }
+        let next = NativeCoreMLRunner.VisionInput()
+        next.submit(missing)
+        precondition(next.take() == nil)
+        next.submit(urls[0])
+        let decoded = next.take() ?? NativeCoreMLRunner.loadOrientedCGImage(from: urls[0])
+        precondition(decoded?.width == 16 && decoded?.height == 16 && next.take() == nil)
+
+        // Verify two full signature groups and a short tail using a real manifest.
+        let config: [String: Any] = ["backend": "apple_vision", "coreml_output": "", "res": 0,
+                                     "threshold": 0.5, "dilate": 0, "erode": 0, "soft": false]
+        let manifest = masks.appendingPathComponent(".birefnet_cache_manifest.json")
+        try JSONSerialization.data(withJSONObject: ["config": config, "frames": frames]).write(to: manifest)
+        var hits = [Int]()
+        _ = try NativeCoreMLRunner.generateMasks(datasetURL: root, outDir: root, backend: .appleVision,
+            coremlPath: "", shouldCancel: { false }, onProgress: { i, _, text in
+                if text.contains("(cached)") { hits.append(i) }
+            })
+        precondition(hits == Array(1...9))
+        do {
+            _ = try NativeCoreMLRunner.generateMasks(datasetURL: root, outDir: root, backend: .appleVision,
+                coremlPath: "", shouldCancel: { true }, onProgress: { _, _, _ in })
+            preconditionFailure("Accepted cancelled mask validation")
+        } catch { precondition(error.localizedDescription.contains("cancelled")) }
+    }
+
     static func testGossamer() throws {
         var p = PreprocessOptions()
         func uses(_ n: Int, ordered: Bool = false, wide: Bool = false) -> Bool {
@@ -354,9 +417,17 @@ struct PreparationTests {
         let source = images.appendingPathComponent("input.jpg")
         try Data([0, 1, 2]).write(to: source)
         precondition(!NativeCoreMLRunner.isValidModel(kind, at: source))
+        let original = NativeCapturePipeline.GossamerWeightCheck.Identity(source)
+        precondition(original != nil && original == NativeCapturePipeline.GossamerWeightCheck.Identity(source))
+        try Data([0, 1, 2]).write(to: source, options: .atomic)
+        precondition(original != NativeCapturePipeline.GossamerWeightCheck.Identity(source))
+        let check = NativeCapturePipeline.GossamerWeightCheck(model: source, cancelToken: NativePipelineCancelToken())
+        defer { check.cancelAndWait() }
+        precondition(!check.matches(source))
         do {
             _ = try NativeCapturePipeline.runGossamer(workDir: dir, imageCount: 3, minimum: 2,
                 executable: URL(fileURLWithPath: "/usr/bin/false"), model: source,
+                weightCheck: check,
                 cancelToken: NativePipelineCancelToken(), onStatus: { _ in }, onLog: { _ in }, onProgress: nil)
             preconditionFailure("Accepted invalid model")
         } catch {
