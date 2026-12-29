@@ -6,6 +6,7 @@
 #include "metal/shaders/shader_types.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -1035,6 +1036,37 @@ float mcmc_scale_multiplier(float alpha_old, float alpha_new, uint32_t N) {
     return std::clamp(static_cast<float>(double(alpha_old) / denom), 0.1f, 2.0f);
 }
 
+void regularize_mcmc_scales(MetalRasterizer& rast, const ColmapScene& scene) {
+    // Very large, distant splats can cover the foreground when their centers
+    // project far outside the image. Relax only axes whose three-sigma reach
+    // exceeds both the capture radius and the distance to the camera centroid.
+    // Use training cameras only, and leave the inactive 2DGS axis alone.
+    if (scene.train_views.empty() || !(scene.cameras_extent > 0.0)) return;
+    const bool is_2dgs = rast.is_2dgs();
+    std::array<double, 3> center{};
+    for (const auto& view : scene.train_views)
+        for (size_t j = 0; j < 3; ++j) center[j] += view.position[j];
+    for (double& c : center) c /= double(scene.train_views.size());
+    const float extent = float(scene.cameras_extent);
+    const float min_log = std::log(extent / 3.0f);
+    const float* positions = rast.means3D_buf().data_as<float>();
+    float* scales = rast.scales_raw_buf().data_as<float>();
+    const size_t axes = is_2dgs ? 2 : 3;
+    for (size_t i = 0; i < rast.gaussian_count(); ++i) {
+        float* s = scales + 3 * i;
+        if (s[0] <= min_log && s[1] <= min_log && (is_2dgs || s[2] <= min_log)) continue;
+        float dist2 = 0.0f;
+        for (size_t j = 0; j < 3; ++j) {
+            const float d = positions[3 * i + j] - float(center[j]);
+            dist2 += d * d;
+        }
+        const float target = std::log(std::max(extent, std::sqrt(dist2)) / 3.0f);
+        for (size_t j = 0; j < axes; ++j) {
+            if (s[j] > target) s[j] = 0.5f * (s[j] + target);
+        }
+    }
+}
+
 void zero_adam_slot(MetalTrainer& tr, uint32_t idx, uint32_t sh_values) {
     const size_t i3 = size_t(idx) * 3u;
     const size_t i4 = size_t(idx) * 4u;
@@ -1062,7 +1094,8 @@ void zero_adam_slot(MetalTrainer& tr, uint32_t idx, uint32_t sh_values) {
 
 }  // namespace
 
-DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t seed) {
+DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t seed,
+                                               const ColmapScene* scene) {
     DensityEventStats stats{};
     const uint32_t P = rast_.gaussian_count();
     stats.count_before = P;
@@ -1075,6 +1108,8 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
     const DensificationStats* dstats = densification_stats_.valid()
         ? densification_stats_.data_as<DensificationStats>()
         : nullptr;
+
+    if (scene && cfg.lambda_scale_reg > 0.0f) regularize_mcmc_scales(rast_, *scene);
 
     std::vector<uint32_t> dead_idx, live_idx;
     std::vector<float> live_a, live_g;
@@ -1127,37 +1162,41 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
 
     std::mt19937 rng(seed ^ 0x4D434D43u);
     std::uniform_real_distribution<double> u01(0.0, sum_w);
-    auto sample_live = [&]() -> uint32_t {
-        const double r = u01(rng);
-        auto it = std::lower_bound(cdf.begin(), cdf.end(), r);
-        const size_t pos = std::min<size_t>(static_cast<size_t>(it - cdf.begin()), live_idx.size() - 1u);
-        return live_idx[pos];
+    // A live parent may be too faint to split. Require *every* copy to
+    // survive the next relocation and the renderer's base alpha cutoff.
+    const float min_alpha = std::max(cfg.mcmc_min_opacity, 1.0f / IGS_INV_MIN_ALPHA);
+    auto split_alpha = [](float a, uint32_t n) {
+        return 1.0f - std::pow(1.0f - std::clamp(a, 1.0e-4f, 1.0f - 1.0e-4f), 1.0f / float(n));
     };
-
-    // Map each dead slot + each accepted growth slot to a sampled live parent.
-    // Only allocate and expose growth slots that actually found an eligible parent (< 51 copies).
     std::vector<uint32_t> mult(P, 1u);
     std::vector<std::pair<uint32_t, uint32_t>> spawns;  // (dst_slot, src_parent)
     spawns.reserve(dead_idx.size() + max_add_n);
-    for (uint32_t d : dead_idx) {
-        const uint32_t src = sample_live();
-        if (mult[src] < 51u) {
+    auto spawn = [&](uint32_t dst) {
+        // Bounded retries keep a depleted pool from stalling densification.
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const auto it = std::lower_bound(cdf.begin(), cdf.end(), u01(rng));
+            const size_t pos = std::min<size_t>(it - cdf.begin(), live_idx.size() - 1u);
+            const uint32_t src = live_idx[pos];
+            if (mult[src] >= 51u || !(split_alpha(live_a[pos], mult[src] + 1u) > min_alpha)) continue;
             ++mult[src];
-            spawns.push_back({d, src});
+            spawns.emplace_back(dst, src);
+            return true;
         }
-    }
+        return false;
+    };
+    for (uint32_t d : dead_idx) spawn(d);
+    stats.pruned = static_cast<uint32_t>(spawns.size());
     uint32_t actual_add = 0u;
     for (uint32_t k = 0; k < max_add_n; ++k) {
-        const uint32_t src = sample_live();
-        if (mult[src] < 51u) {
-            ++mult[src];
-            spawns.push_back({P + actual_add, src});
-            ++actual_add;
-        }
+        if (spawn(P + actual_add)) ++actual_add;
     }
     const uint32_t new_P = P + actual_add;
 
     if (spawns.empty()) return stats;
+
+    // Packed blocks cannot be copied per parent or reindexed by the Morton
+    // gather. Promote them before topology changes. DC-only inputs stay lazy.
+    if (!rast_.sh_rest_is_float()) rast_.switch_to_float_sh_rest();
 
     // Grow buffers if adding new slots.
     if (new_P > P) {
@@ -1172,8 +1211,10 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
         grow_buf(rast_.rotations_buf(),  size_t(P) * 4u * sizeof(float), size_t(new_P) * 4u * sizeof(float));
         grow_buf(rast_.opacities_buf(),  size_t(P) * sizeof(float),      size_t(new_P) * sizeof(float));
         grow_buf(rast_.sh_dc_buf(),      size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
-        grow_buf(rast_.sh_rest_f_buf(),  size_t(P) * rast_.sh_values() * sizeof(float),
-                                         size_t(new_P) * rast_.sh_values() * sizeof(float));
+        if (rast_.sh_rest_f_buf().valid()) {
+            grow_buf(rast_.sh_rest_f_buf(), size_t(P) * rast_.sh_values() * sizeof(float),
+                     size_t(new_P) * rast_.sh_values() * sizeof(float));
+        }
         grow_buf(trainer_.m_means3D_buf(),   size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
         grow_buf(trainer_.v_means3D_buf(),   size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
         grow_buf(trainer_.m_scales_buf(),    size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
@@ -1207,7 +1248,7 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
         const uint32_t N = mult[i];
         if (N <= 1u) continue;
         const float a_old = std::clamp(mcmc_sigmoid(op[i]), 1.0e-4f, 1.0f - 1.0e-4f);
-        const float a_new = 1.0f - std::pow(1.0f - a_old, 1.0f / float(N));
+        const float a_new = split_alpha(a_old, N);
         const float log_sm = std::log(mcmc_scale_multiplier(a_old, a_new, N));
         op[i] = mcmc_logit(a_new);
         sc[3u * i + 0u] += log_sm;
@@ -1232,7 +1273,6 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
     }
 
     stats.cloned = static_cast<uint32_t>(spawns.size());
-    stats.pruned = static_cast<uint32_t>(dead_idx.size());
     stats.count_after = new_P;
     reset_stats();
     return stats;

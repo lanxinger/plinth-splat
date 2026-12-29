@@ -2,12 +2,15 @@
 #include "metal/common/sh_rest_codes.h"
 #include "metal/common/sh_rotation.h"
 #include "metal/rasterizer/metal_rasterizer.h"
+#include "metal/training/metal_densification.h"
 #include "metal/training/metal_trainer.h"
 #include "metal/training/training_schedule.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <unistd.h>
@@ -74,6 +77,63 @@ void test_sh4_decimation(MetalContext& ctx, const fs::path& dir) {
         const float expected = decoded.means3D[3*i] < 0.5f ? -0.5f : 0.5f;
         check(std::abs(decoded.sh_rest_f[i*72+71]-expected) < 0.01f, "SH4 palette lost final term");
     }
+}
+
+void test_optimizer_scene_changes(MetalContext& ctx, const fs::path& dir) {
+    constexpr uint32_t W = 32, H = 24;
+    std::vector<float> xyz(8*3), sc(8*3, -2.f), q(8*4), op(8, 1.f), dc(8*3), rest(8*45);
+    for (int i = 0; i < 8; ++i) {
+        xyz[3*i] = .12f * (i - 4);
+        xyz[3*i+2] = 2.f;
+        q[4*i] = 1.f;
+    }
+    GaussianScene scene{8, 3, 1.f, xyz.data(), sc.data(), q.data(), op.data(), dc.data(), nullptr, 0, rest.data()};
+    CameraParams cam{};
+    cam.viewmatrix[0] = cam.viewmatrix[5] = cam.viewmatrix[10] = cam.viewmatrix[15] = 1;
+    cam.tan_fovx = cam.tan_fovy = .8f;
+    MetalBuffer target = ctx.make_buffer(3*W*H);
+    std::memset(target.data(), 91, target.size_bytes());
+    MetalRasterizer rast(ctx);
+    rast.upload_gaussians(scene);
+    MetalTrainer tr(ctx, rast);
+    auto batch = [&] {
+        tr.train_batch_step_ex({cam, cam}, {&target, &target}, {W, W}, {H, H}, {}, {}, {}, {});
+    };
+    batch();
+    // Both layouts require 360 higher-order SH values, but different geometry.
+    scene.count = 5;
+    scene.sh_degree = 4;
+    rast.upload_gaussians(scene);
+    tr.train_step(cam, W, H, {}, target, {}, {});
+    check(tr.step() == 1 && tr.m_means3D_buf().size_bytes() == 5*3*sizeof(float),
+          "SH3 to SH4 replacement did not reset the optimizer");
+    scene.count = 8;
+    scene.sh_degree = 3;
+    rast.upload_gaussians(scene);
+    batch();
+    check(tr.step() == 1 && tr.m_means3D_buf().size_bytes() == 8*3*sizeof(float),
+          "SH4 to SH3 batch replacement did not resize geometry");
+    rast.upload_gaussians(scene);
+    bool rejected = false;
+    try { tr.save_optimizer_state((dir/"stale.bin").string()); }
+    catch (const std::runtime_error&) { rejected = true; }
+    check(rejected && !fs::exists(dir/"stale.bin"), "saved optimizer state for a previous scene");
+    rast.set_sh_degree(0);
+    batch();
+    const auto* grad = tr.grad_sh_rest_buf().data_as<float>();
+    check(tr.step() == 1 && std::all_of(grad, grad + rest.size(), [](float x) { return x == 0.f; }),
+          "same-layout reupload retained old state or inactive gradients");
+    rast.set_sh_degree(1);
+    batch();
+    grad = tr.grad_sh_rest_buf().data_as<float>();
+    check(tr.step() == 2 && std::any_of(grad, grad + rest.size(), [](float x) { return x != 0.f; }),
+          "SH ramp reset the optimizer or skipped active gradients");
+    // Pruning migrates the moments and must preserve the Adam step.
+    DensityManager density(ctx, rast, tr);
+    rast.opacities_buf().data_as<float>()[0] = -20.f;
+    density.run_prune(.01f, 0.f);
+    batch();
+    check(rast.gaussian_count() == 7 && tr.step() == 3, "pruning discarded migrated optimizer state");
 }
 
 void test_sh4(MetalContext& ctx, const fs::path& dir) {
@@ -230,6 +290,7 @@ int main() {
         MetalContext ctx;
         test_sh4(ctx, dir);
         test_sh4_decimation(ctx, dir);
+        test_optimizer_scene_changes(ctx, dir);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "SH4 test: %s\n", e.what());
         fs::remove_all(dir);

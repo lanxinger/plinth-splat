@@ -3,6 +3,7 @@
 
 #include "metal/common/exporters.h"
 #include "metal/common/mesh_export.h"
+#include "metal/common/sh_rest_codes.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
 #include "metal/shaders/shader_types.h"
@@ -252,21 +253,21 @@ void test_3_mcmc_densification(MetalContext& ctx) {
     DensityManager dm(ctx, rast, trainer);
     TrainConfig cfg{};
     cfg.use_mcmc = true;
-    cfg.mcmc_cap = 80u;
+    cfg.mcmc_cap = 70u;
     cfg.mcmc_min_opacity = 0.005f;
 
-    // Verify exact Eq. 9 opacity conservation on a known scalar check + GPU relocation.
+    // The growth budget allows six new slots in addition to the 16 relocations.
     const auto stats = dm.run_mcmc_step(cfg, 12345u);
-    check(rast.gaussian_count() <= cfg.mcmc_cap, "MCMC exceeded mcmc_cap");
-    check(stats.pruned >= 16u || stats.cloned >= 0u, "MCMC stats sane");
-    // Dead Gaussians should have been relocated/revived -> count alive > 48.
+    check(stats.count_before == P && stats.count_after == cfg.mcmc_cap &&
+          rast.gaussian_count() == cfg.mcmc_cap, "MCMC did not grow exactly to its cap");
+    check(stats.pruned == 16u && stats.cloned == 22u, "MCMC miscounted relocations or growth");
     uint32_t alive = 0;
     const float* opp = rast.opacities_buf().data_as<float>();
     for (uint32_t i = 0; i < rast.gaussian_count(); ++i) {
         const float a = 1.0f / (1.0f + std::exp(-opp[i]));
         if (a > cfg.mcmc_min_opacity) ++alive;
     }
-    check(alive >= rast.gaussian_count(), "All relocated MCMC Gaussians should be above min_opacity");
+    check(alive == rast.gaussian_count(), "All relocated MCMC Gaussians should be above min_opacity");
 
     // Verify noise injection moves positions deterministically and gates down high opacity.
     std::vector<float> before_xyz(rast.means3D_buf().data_as<float>(),
@@ -287,7 +288,140 @@ void test_3_mcmc_densification(MetalContext& ctx) {
     check(std::isfinite(d_opaque) && std::isfinite(d_transp), "MCMC noise produced NaN/Inf");
     check(d_transp > d_opaque && d_transp < 2.0f, "MCMC noise should perturb low-opacity Gaussian more than opaque Gaussian (bounded)");
 
-    // Codex regression: 1 live parent + 399 dead slots must never expose zero-filled growth slots.
+    // Scale regularization must be centered on the training cameras. Check
+    // near, far and unaffected axes without any relocation or new slots.
+    {
+        ColmapScene scene;
+        scene.train_views.resize(2);
+        scene.train_views[0].position = {97.0, 0.0, 0.0};
+        scene.train_views[1].position = {103.0, 0.0, 0.0};
+        scene.test_views.resize(1);
+        scene.test_views[0].position = {-500.0, 0.0, 0.0};
+        scene.cameras_extent = 6.0;
+        const float large = std::log(8.0f);
+        std::vector<float> positions{100, 0, 0, 112, 0, 0, 130, 0, 0};
+        std::vector<float> scales{large, -2, large, large, -2, -2, large, -2, -2};
+        std::vector<float> logits(3, 0.0f);
+        GaussianScene input = gs;
+        input.count = 3;
+        input.means3D = positions.data();
+        input.scales_raw = scales.data();
+        input.opacities = logits.data();
+        for (bool flat : {false, true}) {
+            MetalRasterizer target(ctx);
+            target.set_2dgs(flat);
+            target.upload_gaussians(input);
+            MetalTrainer tr(ctx, target);
+            DensityManager density(ctx, target, tr);
+            TrainConfig options = cfg;
+            options.mcmc_cap = 2;
+            options.lambda_scale_reg = 0.0f;
+            density.run_mcmc_step(options, 42, &scene);
+            const auto* out = target.scales_raw_buf().data_as<float>();
+            check(std::equal(scales.begin(), scales.end(), out), "Disabled MCMC scale penalty changed scales");
+            options.lambda_scale_reg = cfg.lambda_scale_reg;
+            const auto result = density.run_mcmc_step(options, 42, &scene);
+            check(result.count_after == 3 && !result.cloned && !result.pruned,
+                  "MCMC scale regularization modified the starting cloud size");
+            check(std::abs(out[0] - std::log(4.0f)) < 1e-6f &&
+                  std::abs(out[3] - 0.5f * (large + std::log(4.0f))) < 1e-6f,
+                  "MCMC scale regularization ignored camera extent or distance");
+            check(out[1] == -2 && out[6] == large && out[2] == (flat ? large : out[0]),
+                  "MCMC scale regularization changed an unaffected axis");
+        }
+    }
+
+    // SH0 inputs may have no higher-band buffer at all, including during growth.
+    {
+        MetalRasterizer dc_only(ctx);
+        GaussianScene input = gs;
+        input.sh_rest_f = nullptr;
+        dc_only.upload_gaussians(input);
+        check(!dc_only.sh_rest_f_buf().valid(), "Expected an SH0 input without float SH storage");
+        MetalTrainer tr(ctx, dc_only);
+        DensityManager density(ctx, dc_only, tr);
+        const auto result = density.run_mcmc_step(cfg, 12345u);
+        check(result.count_after == cfg.mcmc_cap && dc_only.gaussian_count() == cfg.mcmc_cap &&
+              result.pruned == 16u && result.cloned == 22u, "SH0 growth or relocation failed");
+        const float* colors = dc_only.sh_dc_buf().data_as<float>();
+        for (uint32_t i = P; i < cfg.mcmc_cap; ++i)
+            check(colors[3u*i] == 0.5f, "SH0 growth lost the parent color");
+    }
+
+    // A packed upload must be unpacked before growing or reordering individual splats.
+    {
+        MetalRasterizer packed(ctx);
+        std::vector<float> band(P * 45, 0.25f);
+        const auto codes = quantize_sh_rest(band.data(), P);
+        GaussianScene input = gs;
+        input.sh_degree = 3;
+        input.sh_rest_f = nullptr;
+        input.sh_rest_q = codes.data();
+        input.sh_rest_q_bytes = codes.size();
+        packed.upload_gaussians(input);
+        MetalTrainer tr(ctx, packed);
+        DensityManager density(ctx, packed, tr);
+        density.run_mcmc_step(cfg, 12345u);
+        density.reorder_morton();
+        check(packed.sh_rest_is_float() && packed.gaussian_count() == cfg.mcmc_cap,
+              "Packed SH growth did not produce trainable coefficients");
+        const auto* rest = packed.sh_rest_f_buf().data_as<float>();
+        for (size_t j = 0; j < cfg.mcmc_cap * 45u; ++j)
+            check(std::fabs(rest[j] - 0.25f) < 0.005f, "MCMC growth lost a packed SH coefficient");
+    }
+
+    // A weak donor cannot support a second visible copy. With multiple donors,
+    // each additional spawn must still keep all copies above the threshold.
+    {
+        constexpr std::array<float, 3> alpha = {0.006f, 0.017f, 0.023f};
+        std::vector<float> logits(P, -10.0f), tags(P * 3u, 0.0f);
+        GaussianScene input = gs;
+        input.opacities = logits.data();
+        input.means3D = tags.data();
+        for (uint32_t donors : {1u, 3u}) {
+            for (uint32_t i = 0; i < donors; ++i) {
+                logits[i] = std::log(alpha[i] / (1.0f - alpha[i]));
+                tags[3u*i] = float(i + 1u);
+            }
+            MetalRasterizer target(ctx);
+            target.upload_gaussians(input);
+            MetalTrainer tr(ctx, target);
+            DensityManager density(ctx, target, tr);
+            const auto result = density.run_mcmc_step(cfg, 12345u);
+            const uint32_t relocated = donors == 1u ? 0u : 5u;
+            check(result.count_after == P && target.gaussian_count() == P,
+                  "MCMC grew without an eligible parent");
+            check(result.pruned == relocated && result.cloned == relocated,
+                  "MCMC counted rejected relocations as accepted");
+            const float* positions = target.means3D_buf().data_as<float>();
+            const float* out = target.opacities_buf().data_as<float>();
+            check(out[0] == logits[0], "MCMC split a parent below the two-copy threshold");
+            std::array<uint32_t, 3> copies{};
+            std::array<double, 3> transmission = {1.0, 1.0, 1.0};
+            for (uint32_t i = 0; i < P; ++i) {
+                const float tag = positions[3u*i];
+                if (tag == 0.0f) {
+                    check(out[i] == logits[i], "Rejected relocation changed a dead slot");
+                    continue;
+                }
+                check(tag >= 1.0f && tag <= float(donors), "Unknown MCMC parent");
+                const uint32_t parent = uint32_t(tag) - 1u;
+                const double a = 1.0 / (1.0 + std::exp(-double(out[i])));
+                check(a > cfg.mcmc_min_opacity, "MCMC spawned a sub-threshold copy");
+                ++copies[parent];
+                transmission[parent] *= 1.0 - a;
+            }
+            // Eq. 9 permits at most 1, 3 and 4 copies, including the parents.
+            constexpr std::array<uint32_t, 3> expected = {1u, 3u, 4u};
+            for (uint32_t i = 0; i < donors; ++i) {
+                check(copies[i] == expected[i], "MCMC ignored the donor's opacity budget");
+                check(std::abs(1.0 - transmission[i] - alpha[i]) < 1.0e-6,
+                      "MCMC did not conserve combined opacity");
+            }
+        }
+    }
+
+    // One live parent and 399 dead slots must never expose zero-filled growth slots.
     {
         const uint32_t P2 = 400u;
         std::vector<float> xyz2(P2 * 3u, 0.0f), sc2(P2 * 3u, -2.0f), rot2(P2 * 4u, 0.0f),
@@ -309,6 +443,7 @@ void test_3_mcmc_densification(MetalContext& ctx) {
         c2.use_mcmc = true; c2.mcmc_cap = 500u; c2.mcmc_min_opacity = 0.005f;
         const auto s2 = dm2.run_mcmc_step(c2, 777u);
         check(s2.count_after == rast2.gaussian_count(), "MCMC count_after mismatch");
+        check(s2.pruned == 50u && s2.cloned == 50u, "MCMC must count only 50 accepted relocations");
         check(rast2.gaussian_count() == P2, "MCMC should not grow when single parent hits 51-copy cap");
         const float* rr = rast2.rotations_buf().data_as<float>();
         for (uint32_t i = 0; i < rast2.gaussian_count(); ++i) {

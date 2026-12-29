@@ -54,10 +54,12 @@ void load_spz(const std::string& path, OwnedGaussianData& out);
 void load_splat(const std::string& path, OwnedGaussianData& out);
 
 // Writes only the active bands, in channel-major PLY order.
-void export_ply(const std::string& path, const ExportGaussianData& data);
+void export_ply(const std::string& path, const ExportGaussianData& data,
+                const std::string& checkpoint_id = {});
 
 // Loads a standard 3DGS / InstantGS binary little-endian point_cloud.ply into host float arrays.
-void load_ply_gaussians(const std::string& path, OwnedGaussianData& out);
+void load_ply_gaussians(const std::string& path, OwnedGaussianData& out,
+                        std::string* checkpoint_id = nullptr);
 
 // Resolves a --resume DIR|PLY path into (ply_path, optional optimizer_path, parsed_iteration).
 bool resolve_resume_checkpoint(

@@ -123,6 +123,8 @@ python3 metal/scripts/capture_to_splat.py /path/to/walkthrough.mov --out ./out/v
 python3 metal/scripts/capture_to_splat.py /path/to/turntable_photos --out ./out/turntable --turntable --transparent-background --visual-hull-cull
 ```
 
+Video extraction replaces previously generated frames only after a successful run. If an older `video_frames` directory contains files but lacks the staging marker, choose a fresh `--out` directory to preserve those files.
+
 ### Training CLI (`instantgs-train`)
 
 ```bash
@@ -142,8 +144,14 @@ python3 metal/scripts/capture_to_splat.py /path/to/turntable_photos --out ./out/
   --decimate 100000 --export_sog ./out/scene_100k.sog
 
 # Resume from a saved checkpoint
-./build/instantgs-train -s /path/to/scene -m ./out/scene_q7k --resume ./out/scene_q7k --iterations 15000
+./build/instantgs-train -s /path/to/scene -m ./out/scene_q7k --resume ./out/scene_q7k --iterations 15000 --eval
 ```
+
+Like Studio Quick, the CLI preserves the full starting cloud, including when you resume. `--max_gaussians` limits growth during standard training. In MCMC mode, `--mcmc_cap` serves the same purpose. If the starting count exceeds the limit, the CLI warns you and training can finish above it. Normal pruning still applies.
+
+Tight growth limits can reduce detail. If you only need a smaller deliverable, leave room for growth during training and use `--decimate N` on SPLAT, SPZ or SOG export. The PLY checkpoint keeps the full trained model.
+
+Use the same `--eval` setting when saving and resuming. Add `--save_resume` again to save optimizer state at the new iteration. Replacing an iteration without that flag retires its previous optimizer state.
 
 ### Native Metal Viewer (`instantgs-viewer`)
 
@@ -232,6 +240,8 @@ cmake -S . -B build -G Ninja -DINSTANTGS_BUILD_TESTS=ON
 cmake --build build
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave19-test
+# Requires ColmapSparse and Truck images in build/datasets/truck/images.
+# Set COLMAP_BIN to include the optional desktop global_mapper comparison.
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave20-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave22-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave23-test

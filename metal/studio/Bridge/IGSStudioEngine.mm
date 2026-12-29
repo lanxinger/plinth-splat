@@ -153,6 +153,16 @@ namespace fs = std::filesystem;
 }
 @end
 
+@implementation IGSExportSnapshot {
+    igs_metal::OwnedGaussianData _data;
+}
+- (instancetype)initWithData:(igs_metal::OwnedGaussianData&&)data {
+    if ((self = [super init])) _data = std::move(data);
+    return self;
+}
+- (const igs_metal::OwnedGaussianData&)data { return _data; }
+@end
+
 @implementation IGSExportResult
 - (instancetype)init {
     if ((self = [super init])) {
@@ -993,9 +1003,10 @@ static void build_studio_frustum(OverlayVertex* out, const igs::CameraEntry& cam
     OverlayVertex corners[5]{};
     const double fx = std::max(1.0, camera.fx);
     const double fy = std::max(1.0, camera.fy);
+    const auto offset = igs::entry_principal_offset(camera);
     for (int i = 0; i < 5; ++i) {
-        const double x = (i == 1 || i == 2 ? 1.0 : -1.0) * camera.width / (2.0 * fx);
-        const double y = (i >= 2 ? 1.0 : -1.0) * camera.height / (2.0 * fy);
+        const double x = ((i == 1 || i == 2 ? 0.5 : -0.5) - offset[0]) * camera.width / fx;
+        const double y = ((i >= 2 ? 0.5 : -0.5) - offset[1]) * camera.height / fy;
         corners[i].x = static_cast<float>(camera.position[0]);
         corners[i].y = static_cast<float>(camera.position[1]);
         corners[i].z = static_cast<float>(camera.position[2]);
@@ -1988,7 +1999,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
 
         if (fs::is_directory(p) && fs::is_regular_file(p / "config.json") && fs::is_directory(p / "point_cloud")) {
             mf = igs::load_model_folder(sp, -1);
-            const igs::PlyGaussians ply = igs::load_ply(mf.ply_path);
+            const igs::PlyGaussians ply = igs::load_ply(mf.ply_path, igs::PlySHStorage::OmitUnusedBands);
             cbm = static_cast<float>(mf.compact_box_mult > 0 ? mf.compact_box_mult : 0.25);
             owned.count = static_cast<uint32_t>(ply.count);
             owned.sh_degree = static_cast<uint32_t>(ply.sh_degree);
@@ -2008,7 +2019,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
             igs_metal::load_splat(sp, owned);
             mf.model_path = sp;
         } else if (ext == ".ply") {
-            const igs::PlyGaussians ply = igs::load_ply(sp);
+            const igs::PlyGaussians ply = igs::load_ply(sp, igs::PlySHStorage::OmitUnusedBands);
             owned.count = static_cast<uint32_t>(ply.count);
             owned.sh_degree = static_cast<uint32_t>(ply.sh_degree);
             owned.means3D = ply.xyz;
@@ -2041,6 +2052,8 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         if (mf.cameras_extent <= 0.0) mf.cameras_extent = diag * 0.6;
         _model = std::move(mf);
         _trainPPs.clear();
+        _trainPPs.reserve(_model.train_cameras.size());
+        for (const auto& entry : _model.train_cameras) _trainPPs.push_back(igs::entry_principal_offset(entry));
         _trainImagePaths.clear();
         _useActiveTrainPP = !_model.train_cameras.empty();
         _sceneName = p.filename().string();
@@ -3005,9 +3018,28 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     return r;
 }
 
+- (nullable IGSExportSnapshot *)prepareExportWithDecimateCount:(uint32_t)decimateCount
+                                                        error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    try {
+        return [[IGSExportSnapshot alloc] initWithData:[self _gatherForExportWithDecimate:decimateCount]];
+    } catch (const std::exception& e) {
+        set_error(error, 12, e.what());
+        return nil;
+    }
+}
+
 - (nullable IGSExportResult *)exportSOGToPath:(NSString *)path
                                   paletteSize:(uint32_t)paletteSize
                                 decimateCount:(uint32_t)decimateCount
+                                        error:(NSError * _Nullable * _Nullable)error {
+    IGSExportSnapshot* snapshot = [self prepareExportWithDecimateCount:decimateCount error:error];
+    return snapshot ? [self exportSOGToPath:path paletteSize:paletteSize snapshot:snapshot error:error] : nil;
+}
+
+- (nullable IGSExportResult *)exportSOGToPath:(NSString *)path
+                                  paletteSize:(uint32_t)paletteSize
+                                     snapshot:(IGSExportSnapshot *)snapshot
                                         error:(NSError * _Nullable * _Nullable)error {
     std::lock_guard<std::recursive_mutex> lk(_mu);
     try {
@@ -3015,7 +3047,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         const std::string outP([path UTF8String]);
         const auto parent = fs::path(outP).parent_path();
         if (!parent.empty()) fs::create_directories(parent);
-        const igs_metal::OwnedGaussianData data = [self _gatherForExportWithDecimate:decimateCount];
+        const auto& data = [snapshot data];
         igs_metal::SogExportOptions opts{};
         opts.sh_palette_size = paletteSize;
         opts.gpu_ctx = _ctx.get();
@@ -3032,13 +3064,21 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
                                fractionalBits:(uint8_t)fractionalBits
                                 decimateCount:(uint32_t)decimateCount
                                         error:(NSError * _Nullable * _Nullable)error {
+    IGSExportSnapshot* snapshot = [self prepareExportWithDecimateCount:decimateCount error:error];
+    return snapshot ? [self exportSPZToPath:path fractionalBits:fractionalBits snapshot:snapshot error:error] : nil;
+}
+
+- (nullable IGSExportResult *)exportSPZToPath:(NSString *)path
+                               fractionalBits:(uint8_t)fractionalBits
+                                     snapshot:(IGSExportSnapshot *)snapshot
+                                        error:(NSError * _Nullable * _Nullable)error {
     std::lock_guard<std::recursive_mutex> lk(_mu);
     try {
         const auto t0 = std::chrono::steady_clock::now();
         const std::string outP([path UTF8String]);
         const auto parent = fs::path(outP).parent_path();
         if (!parent.empty()) fs::create_directories(parent);
-        const igs_metal::OwnedGaussianData data = [self _gatherForExportWithDecimate:decimateCount];
+        const auto& data = [snapshot data];
         igs_metal::export_spz(outP, make_export_view(data), fractionalBits == 0 ? 12 : fractionalBits);
         return [self _makeExportResultPath:outP startT:t0 count:data.count
                                    summary:IGSStudioEngine.spzExportLabel.UTF8String];
@@ -3051,13 +3091,20 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
 - (nullable IGSExportResult *)exportSplatToPath:(NSString *)path
                                   decimateCount:(uint32_t)decimateCount
                                           error:(NSError * _Nullable * _Nullable)error {
+    IGSExportSnapshot* snapshot = [self prepareExportWithDecimateCount:decimateCount error:error];
+    return snapshot ? [self exportSplatToPath:path snapshot:snapshot error:error] : nil;
+}
+
+- (nullable IGSExportResult *)exportSplatToPath:(NSString *)path
+                                       snapshot:(IGSExportSnapshot *)snapshot
+                                          error:(NSError * _Nullable * _Nullable)error {
     std::lock_guard<std::recursive_mutex> lk(_mu);
     try {
         const auto t0 = std::chrono::steady_clock::now();
         const std::string outP([path UTF8String]);
         const auto parent = fs::path(outP).parent_path();
         if (!parent.empty()) fs::create_directories(parent);
-        const igs_metal::OwnedGaussianData data = [self _gatherForExportWithDecimate:decimateCount];
+        const auto& data = [snapshot data];
         igs_metal::export_splat(outP, make_export_view(data));
         return [self _makeExportResultPath:outP startT:t0 count:data.count
                                    summary:"Web-viewer .splat (32 B/G)"];

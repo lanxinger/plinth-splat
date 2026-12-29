@@ -84,6 +84,8 @@ public:
         const ExternalBufferRef& sh_rest_f);
     void clear();
     uint32_t gaussian_count() const { return count_; }
+    // Changes on scene replacement, not when densification migrates the optimizer.
+    uint64_t scene_generation() const { return scene_generation_; }
     uint64_t forward_generation() const { return forward_generation_; }
 
     // Renders CHW float32 image into out_chw (size 3 * width * height).
@@ -474,6 +476,7 @@ private:
 
     // Uploaded Gaussian scene buffers.
     uint32_t count_ = 0;
+    uint64_t scene_generation_ = 0;
     uint64_t forward_generation_ = 0;
     uint32_t sh_degree_ = 3;
     uint32_t sh_stride_ = 15;

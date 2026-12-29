@@ -15,6 +15,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -640,22 +641,55 @@ def try_auto_neural_pose_pipeline(
     invert_masks: bool = False,
 ) -> Optional[tuple[Path, int, str]]:
     """Attempts DA3-Pose then VGGT automatically when COLMAP is unavailable or fails."""
+    failures: list[str] = []
+    attempted = False
     for backend, mod_name in (("da3", "depth_anything_3"), ("vggt", "vggt")):
         try:
             __import__(mod_name)
-        except ImportError:
+        except (ImportError, OSError, RuntimeError) as exc:
+            failures.append(f"{backend.upper()} import failed ({exc})")
             continue
-        dep_dir, reg = run_neural_pose_pipeline(
-            work_dir, out_dir,
-            backend=backend,
-            model_id=model_id,
-            max_points=max_points,
-            conf_percentile=conf_percentile,
-            inference_images_dir=inference_images_dir,
-            mask_paths=mask_paths,
-            invert_masks=invert_masks,
-        )
-        return dep_dir, reg, backend.upper()
+        attempted = True
+        # A predictor or export can fail partway through. Each attempt sees the
+        # original photos but writes to its own sparse model and depth cache.
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=work_dir, prefix=".pose_") as tmp_work, \
+             tempfile.TemporaryDirectory(dir=out_dir, prefix=".depth_") as tmp_out:
+            stage = Path(tmp_work)
+            (stage / "images").symlink_to((work_dir / "images").resolve(), target_is_directory=True)
+            try:
+                depths, reg = run_neural_pose_pipeline(
+                    stage, Path(tmp_out),
+                    backend=backend,
+                    model_id=model_id,
+                    max_points=max_points,
+                    conf_percentile=conf_percentile,
+                    inference_images_dir=inference_images_dir,
+                    mask_paths=mask_paths,
+                    invert_masks=invert_masks,
+                )
+            except (ImportError, OSError, RuntimeError, ValueError, np.linalg.LinAlgError) as exc:
+                failures.append(f"{backend.upper()} failed ({exc})")
+                print(f"[neural_pose] {failures[-1]}", file=sys.stderr)
+                continue
+
+            # Publish only generated files. Preserve unrelated content and move
+            # the cache manifest last so it never advertises incomplete maps.
+            model = work_dir / "sparse" / "0"
+            dep_dir = out_dir / "_neural_depths"
+            model.mkdir(parents=True, exist_ok=True)
+            dep_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("cameras.txt", "images.txt", "points3D.ply"):
+                (stage / "sparse" / "0" / name).replace(model / name)
+            for name in ("cameras.bin", "images.bin", "points3D.bin", "points3D.txt"):
+                (model / name).unlink(missing_ok=True)
+            for path in depths.glob("*.npy"):
+                path.replace(dep_dir / path.name)
+            manifest = ".da3_cache_manifest.json"
+            (depths / manifest).replace(dep_dir / manifest)
+            return dep_dir, reg, backend.upper()
+    if attempted:
+        raise RuntimeError("Automatic neural pose failed. " + " / ".join(failures))
     return None
 
 

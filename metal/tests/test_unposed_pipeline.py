@@ -7,6 +7,7 @@ import json
 import math
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -37,6 +38,164 @@ def _make_textured_image(path: Path, w: int, h: int, seed: int, blurry: bool = F
 
 
 class TestUnposedPipeline(unittest.TestCase):
+    def test_video_staging_preserves_unowned_files_and_last_good_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(c2s, "find_ffmpeg", return_value="ffmpeg"):
+            root = Path(td)
+            video = root / "input.mov"
+            video.write_bytes(b"truncated")
+            out = root / "out"
+            raw = out / "_video_raw_frames" / "keep.txt"
+            images = out / "video_frames" / "images"
+            raw.parent.mkdir(parents=True)
+            raw.write_text("original")
+            images.mkdir(parents=True)
+            (images / "keep.txt").write_text("original")
+            with self.assertRaisesRegex(ValueError, "unowned"):
+                c2s.extract_sharp_video_frames(video, out)
+            self.assertEqual((images / "keep.txt").read_text(), "original")
+            images.parent.rename(root / "preserved")
+
+            def decode(cmd):
+                Path(cmd[-1] % 1).write_bytes(b"good")
+
+            with mock.patch.object(c2s.subprocess, "check_call", side_effect=decode):
+                work = c2s.extract_sharp_video_frames(video, out)
+            self.assertTrue((work / c2s._SFM_WORK_MARKER).is_file())
+            with mock.patch.object(c2s.subprocess, "check_call", side_effect=subprocess.CalledProcessError(1, "ffmpeg")):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    c2s.extract_sharp_video_frames(video, out)
+            self.assertEqual((images / "frame_00000.jpg").read_bytes(), b"good")
+            self.assertEqual(raw.read_text(), "original")
+            self.assertFalse(any(out.glob(".video_frames*")))
+
+    def test_sharpness_scored_only_once_when_blur_filter_and_frame_limit_active(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "photos"
+            src.mkdir()
+            for i in range(10):
+                _make_textured_image(src / f"{i}.jpg", 64, 48, seed=i)
+            with mock.patch.object(c2s, "frame_sharpness_laplacian", side_effect=lambda p: 10 + int(p.stem)) as score:
+                work, count = c2s.prepare_unposed_images(src, Path(td) / "out", max_frames=5, blur_filter=True)
+            self.assertEqual(count, 5)
+            self.assertEqual(score.call_count, 10)
+            self.assertEqual(sorted(p.stem for p in (work / "images").iterdir()), list("13579"))
+
+    def test_turntable_restoration_preserves_calibrated_orientation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            original, masks, pub = work / "original", work / "masks", work / "images"
+            for folder in original, masks, pub:
+                folder.mkdir()
+            mapping = {}
+            for orientation in (2, 6):
+                name = f"photo{orientation}.jpg"
+                pub_name = f"00000{orientation}.jpg"
+                rgb = Image.new("RGB", (120, 80), "blue")
+                rgb.paste("red", (0, 0, 60, 80))
+                exif = Image.Exif()
+                exif[274] = orientation
+                rgb.save(original / name, exif=exif)
+                Image.new("L", rgb.size, 255).save(masks / f"photo{orientation}.png")
+                mapping[pub_name] = {"orig_name": name}
+            masked, _ = c2s._create_masked_sfm_images(original, masks, work / "masked")
+            for pub_name, item in mapping.items():
+                with Image.open(masked / item["orig_name"]) as im:
+                    im.resize((60, 40)).save(pub / pub_name)
+            name_map = work / "map.json"
+            name_map.write_text(json.dumps(mapping))
+            c2s._restore_unmasked_colmap_sparse_images(work, original, name_map)
+            for pub_name in mapping:
+                with Image.open(pub / pub_name) as im:
+                    self.assertEqual(im.size, (60, 40))
+                    self.assertGreater(im.getpixel((10, 30))[0], 240)
+                    self.assertGreater(im.getpixel((50, 10))[2], 240)
+                    self.assertEqual(im.getexif().get(274, 1), 1)
+
+    def test_auto_neural_pose_retries_failed_backend_in_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, {"depth_anything_3": mock.Mock(), "vggt": mock.Mock()}):
+            root = Path(td)
+            work = root / "work"
+            out = root / "out"
+            (work / "images").mkdir(parents=True)
+            for i in range(2):
+                _make_textured_image(work / "images" / f"{i}.jpg", 64, 48, seed=i)
+            real_pipeline = npose.run_neural_pose_pipeline
+
+            def predict(stage, temporary, backend, **kwargs):
+                partial = stage / "sparse" / "0" / "cameras.bin"
+                partial_depth = temporary / "_neural_depths" / "stale.npy"
+                if backend == "da3":
+                    partial.parent.mkdir(parents=True)
+                    partial_depth.parent.mkdir(parents=True)
+                    partial.write_bytes(b"broken")
+                    partial_depth.write_bytes(b"broken")
+                    raise RuntimeError("DA3 inference failed")
+                self.assertFalse(partial.exists() or partial_depth.exists())
+                return real_pipeline(stage, temporary, backend=backend, **kwargs)
+
+            poses = np.repeat(np.eye(3, 4)[None], 2, axis=0)
+            intrinsics = np.repeat(np.eye(3)[None], 2, axis=0)
+            prediction = (poses, intrinsics, np.ones((2, 24, 32)), None, None, None)
+            with mock.patch.object(npose, "run_neural_pose_pipeline", side_effect=predict), \
+                 mock.patch.object(npose, "run_vggt_mps", return_value=prediction):
+                result = npose.try_auto_neural_pose_pipeline(work, out)
+            dep_dir = out / "_neural_depths"
+            self.assertEqual(result, (dep_dir, 2, "VGGT"))
+            self.assertFalse((dep_dir / "stale.npy").exists())
+            self.assertTrue((work / "sparse" / "0" / "points3D.ply").is_file())
+            manifest = (dep_dir / ".da3_cache_manifest.json").read_bytes()
+            self.assertEqual(json.loads(manifest)["config"]["backend"], "neural_vggt")
+            with mock.patch.object(npose, "run_da3_pose_mps", side_effect=RuntimeError("DA3 error")), \
+                 mock.patch.object(npose, "run_vggt_mps", side_effect=RuntimeError("VGGT error")), \
+                 self.assertRaisesRegex(RuntimeError, "DA3 error.*VGGT error"):
+                npose.try_auto_neural_pose_pipeline(work, out)
+            self.assertEqual((dep_dir / ".da3_cache_manifest.json").read_bytes(), manifest)
+            self.assertFalse(any(work.glob(".pose_*")) or any(out.glob(".depth_*")))
+
+    def test_lidar_uses_distorted_pixel_locations_for_tracks_and_projection(self) -> None:
+        for mode in ("tracked-text", "tracked-binary", "untracked"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                sparse = root / "sparse" / "0"
+                sparse.mkdir(parents=True)
+                (root / "depths").mkdir()
+                (sparse / "cameras.txt").write_text("1 OPENCV 640 640 480 480 240 320 0.15 0 0 0\n")
+                depth = np.full((320, 320), 8.0, np.float32)
+                points, tracks = [], []
+                for i in range(25):
+                    x = 0.5 + 0.05 * (i % 5)
+                    y = -0.2 + 0.1 * (i // 5)
+                    points.append(f"{i+1} {2*x-1} {2*y} 2 0 0 0 0\n")
+                    k = 1 + .15 * (x*x + y*y)
+                    u, v = 480*x*k + 240, 480*y*k + 320
+                    if mode != "untracked":
+                        # A residual separates measured features from reprojected points.
+                        v += 6
+                        tracks.append((u, v, i + 1))
+                    px, py = int(u / 2), int(v / 2)
+                    depth[py-1:py+2, px-1:px+2] = 4
+                (sparse / "points3D.txt").write_text("".join(points))
+                if mode == "tracked-binary":
+                    pose = struct.pack("<Qi7di", 1, 1, 1, 0, 0, 0, 1, 0, 0, 1)
+                    obs = b"".join(struct.pack("<ddq", *track) for track in tracks)
+                    (sparse / "images.bin").write_bytes(pose + b"a.jpg\0" + struct.pack("<Q", len(tracks)) + obs)
+                else:
+                    obs = " ".join(f"{u} {v} {pid}" for u, v, pid in tracks)
+                    (sparse / "images.txt").write_text(f"1 1 0 0 0 1 0 0 1 a.jpg\n{obs}\n")
+                np.save(root / "depths" / "a.npy", depth)
+                meta = root / "plinth_meta.json"
+                meta.write_text(json.dumps({
+                    "has_depth": True, "has_metric_depth": True,
+                    "by_stem": {"a": {"has_depth": True, "is_metric_depth": True}},
+                }))
+                self.assertEqual(c2s.align_colmap_with_plinth_meta(root, meta), (True, "metric", False))
+                xyz = np.loadtxt(sparse / "points3D.txt")
+                self.assertTrue(np.allclose(xyz[:, 3], 4))
+                if mode == "tracked-binary":
+                    self.assertEqual(struct.unpack_from("<Qi7di", (sparse / "images.bin").read_bytes())[6], 2)
+                else:
+                    self.assertEqual(float((sparse / "images.txt").read_text().splitlines()[1].split()[5]), 2)
+
     def test_unposed_photo_prep_and_blur_filter(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             src = Path(td) / "photos"

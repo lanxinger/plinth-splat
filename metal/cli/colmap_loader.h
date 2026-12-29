@@ -15,6 +15,7 @@
 #include "metal/runtime/metal_context.h"
 #include "metal/shaders/shader_types.h"
 #include "metal/training/ppisp_state.h"
+#include "metal/training/view_sampler.h"
 
 namespace igs_metal {
 
@@ -188,7 +189,8 @@ public:
     }
 
     Handle acquire_full_res(MetalContext& ctx, const ColmapView& v);
-    void prefetch_next_batch(const ColmapScene& scene, const std::mt19937& rng, size_t count) const;
+    void prefetch_next_batch(const ColmapScene& scene, const std::mt19937& rng, size_t count,
+                             const TrainingViewSampler& sampler = TrainingViewSampler{}) const;
 
     void get_full_res(
         MetalContext& ctx,

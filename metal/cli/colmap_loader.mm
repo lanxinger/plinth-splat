@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "metal/cli/colmap_loader.h"
+#include "metal/cli/colmap_distortion.h"
 #include "metal/cli/heic_capture.h"
 #include "metal/cli/vision_mask_support.h"
 #include "metal/cli/wide_lens.h"
@@ -482,62 +483,68 @@ void read_points3d_ply(const std::string& path, std::vector<float>& xyz, std::ve
     }
 }
 
-std::string resolve_file_case_insensitive(const fs::path& folder, const std::string& name, bool allow_stem_fallback) {
-    const fs::path exact = folder / name;
-    if (fs::is_regular_file(exact)) return exact.string();
-
-    const fs::path target_rel(name);
-    const fs::path search_dir = target_rel.has_parent_path() ? (folder / target_rel.parent_path()) : folder;
-    const std::string want_lower = to_lower(target_rel.filename().string());
-    if (fs::is_directory(search_dir)) {
-        for (const auto& entry : fs::directory_iterator(search_dir)) {
-            if (!entry.is_regular_file()) continue;
-            if (to_lower(entry.path().filename().string()) == want_lower) {
-                return entry.path().string();
-            }
-        }
-        if (allow_stem_fallback) {
-            const std::string want_stem = to_lower(target_rel.stem().string());
-            for (const auto& entry : fs::directory_iterator(search_dir)) {
+// Scoped to one scene load. Fast-path exact matches and enumerate each directory
+// at most once for sidecars with a different case, extension, or stem suffix.
+class SceneFileIndex {
+    struct Directory {
+        std::unordered_map<std::string, std::string> names, stems;
+    };
+    std::unordered_map<std::string, Directory> directories_;
+public:
+    std::string resolve(const fs::path& folder, const std::string& name, bool allow_stem) {
+        const fs::path exact = folder / name;
+        if (fs::is_regular_file(exact)) return exact.string();
+        const fs::path dir = exact.parent_path();
+        auto [it, fresh] = directories_.try_emplace(dir.string());
+        auto& index = it->second;
+        if (fresh && fs::is_directory(dir)) {
+            for (const auto& entry : fs::directory_iterator(dir)) {
                 if (!entry.is_regular_file()) continue;
-                if (to_lower(entry.path().stem().string()) == want_stem) {
-                    return entry.path().string();
-                }
+                const auto& file = entry.path();
+                // Preserve the original first-match behavior on ambiguous fallbacks.
+                index.names.try_emplace(to_lower(file.filename().string()), file.string());
+                index.stems.try_emplace(to_lower(file.stem().string()), file.string());
             }
         }
+        auto by_name = index.names.find(to_lower(exact.filename().string()));
+        if (by_name != index.names.end()) return by_name->second;
+        if (allow_stem) {
+            auto by_stem = index.stems.find(to_lower(exact.stem().string()));
+            if (by_stem != index.stems.end()) return by_stem->second;
+        }
+        return {};
     }
-    return "";
-}
+};
 
-std::string resolve_image_path(const fs::path& folder, const std::string& name) {
-    const std::string found = resolve_file_case_insensitive(folder, name, true);
+std::string resolve_image_path(SceneFileIndex& files, const fs::path& folder, const std::string& name) {
+    const std::string found = files.resolve(folder, name, true);
     if (found.empty()) throw std::runtime_error("Image file not found: " + (folder / name).string());
     return found;
 }
 
-std::string resolve_mask_path(const fs::path& masks_folder, const std::string& raw_name) {
+std::string resolve_mask_path(SceneFileIndex& files, const fs::path& masks_folder, const std::string& raw_name) {
     if (masks_folder.empty() || !fs::is_directory(masks_folder)) return "";
-    std::string p = resolve_file_case_insensitive(masks_folder, raw_name, false);
+    std::string p = files.resolve(masks_folder, raw_name, false);
     if (!p.empty()) return p;
-    p = resolve_file_case_insensitive(masks_folder, raw_name + ".png", false);
+    p = files.resolve(masks_folder, raw_name + ".png", false);
     if (!p.empty()) return p;
-    p = resolve_file_case_insensitive(masks_folder, raw_name, true);
+    p = files.resolve(masks_folder, raw_name, true);
     return p;
 }
 
-std::string resolve_depth_path(const fs::path& depths_folder, const std::string& raw_name) {
+std::string resolve_depth_path(SceneFileIndex& files, const fs::path& depths_folder, const std::string& raw_name) {
     if (depths_folder.empty() || !fs::is_directory(depths_folder)) return "";
-    std::string p = resolve_file_case_insensitive(depths_folder, raw_name, false);
+    std::string p = files.resolve(depths_folder, raw_name, false);
     if (!p.empty()) return p;
     const std::string stem = fs::path(raw_name).stem().string();
     const std::string parent = fs::path(raw_name).parent_path().string();
     const char* exts[] = {".npy", ".pfm", ".png", ".tiff", ".tif"};
     for (const char* ext : exts) {
         const std::string cand = parent.empty() ? (stem + ext) : (parent + "/" + stem + ext);
-        p = resolve_file_case_insensitive(depths_folder, cand, false);
+        p = files.resolve(depths_folder, cand, false);
         if (!p.empty()) return p;
     }
-    return resolve_file_case_insensitive(depths_folder, raw_name, true);
+    return files.resolve(depths_folder, raw_name, true);
 }
 
 std::unordered_map<std::string, std::string> load_manifest_path_map(
@@ -580,10 +587,11 @@ std::unordered_map<std::string, std::string> load_manifest_path_map(
 }
 
 std::string resolve_transforms_relative_path(
+    SceneFileIndex& files,
     const fs::path& root_dir,
     const std::string& raw_file_path,
     const fs::path& folder,
-    std::string (*resolver)(const fs::path&, const std::string&)) {
+    std::string (*resolver)(SceneFileIndex&, const fs::path&, const std::string&)) {
     if (folder.empty()) return "";
     const fs::path fp_path = fs::path(raw_file_path).lexically_normal();
     auto is_escaping = [](const std::string& s) {
@@ -601,15 +609,15 @@ std::string resolve_transforms_relative_path(
     }
     std::string found;
     if (!rel_str.empty() && rel_str != fp_path.filename().generic_string()) {
-        found = resolver(folder, rel_str);
+        found = resolver(files, folder, rel_str);
     } else if (rel_str.empty()) {
         const std::string parent_name = fp_path.parent_path().filename().string();
         if (!parent_name.empty() && parent_name != "." && parent_name != "..") {
-            found = resolver(folder, parent_name + "/" + fp_path.filename().string());
+            found = resolver(files, folder, parent_name + "/" + fp_path.filename().string());
         }
     }
     if (found.empty()) {
-        found = resolver(folder, fp_path.filename().string());
+        found = resolver(files, folder, fp_path.filename().string());
     }
     return found;
 }
@@ -1048,8 +1056,6 @@ void resample_depth_f32(
         }
     }
 }
-
-void distort_normalized(int model_id, const std::array<double, 8>& d, double x, double y, double& xd, double& yd);
 
 void undistort_depth_f32(
     const float* src, uint32_t W, uint32_t H,
@@ -1532,67 +1538,6 @@ void decode_external_mask_u8(const std::string& path, uint32_t target_w, uint32_
         CGContextDrawImage(gc, CGRectMake(0, 0, target_w, target_h), img);
         CGContextRelease(gc);
         CGImageRelease(img);
-    }
-}
-
-void distort_normalized(int model_id, const std::array<double, 8>& d, double x, double y, double& xd, double& yd) {
-    const double k1 = d[0], k2 = d[1], p1 = d[2], p2 = d[3];
-    const double k3 = d[4], k4 = d[5], k5 = d[6], k6 = d[7];
-    if (model_id == 2) {
-        const double r2 = x * x + y * y;
-        const double rad = 1.0 + k1 * r2;
-        xd = x * rad;
-        yd = y * rad;
-    } else if (model_id == 3) {
-        const double r2 = x * x + y * y;
-        const double rad = 1.0 + k1 * r2 + k2 * r2 * r2;
-        xd = x * rad;
-        yd = y * rad;
-    } else if (model_id == 4) {
-        const double r2 = x * x + y * y;
-        const double r4 = r2 * r2;
-        const double rad = 1.0 + k1 * r2 + k2 * r4;
-        xd = x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
-        yd = y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
-    } else if (model_id == 6) {
-        // FULL_OPENCV: rational radial model (k1..k6) + tangential (p1, p2).
-        const double r2 = x * x + y * y;
-        const double r4 = r2 * r2;
-        const double r6 = r4 * r2;
-        const double denom = 1.0 + k4 * r2 + k5 * r4 + k6 * r6;
-        if (std::fabs(denom) < 1.0e-6) {
-            xd = 1.0e9;
-            yd = 1.0e9;
-            return;
-        }
-        const double rad = (1.0 + k1 * r2 + k2 * r4 + k3 * r6) / denom;
-        xd = x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
-        yd = y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
-    } else if (model_id == 5 || model_id == 8 || model_id == 9) {
-        // Equidistant fisheye: OPENCV_FISHEYE (5: k1..k4), SIMPLE_RADIAL_FISHEYE (8: k1), RADIAL_FISHEYE (9: k1,k2).
-        const double r = std::sqrt(x * x + y * y);
-        if (r < 1.0e-8) {
-            xd = x;
-            yd = y;
-        } else {
-            const double th = std::atan(r);
-            const double th2 = th * th;
-            const double th4 = th2 * th2;
-            double poly = 1.0 + k1 * th2;
-            if (model_id == 9) {
-                poly += k2 * th4;
-            } else if (model_id == 5) {
-                const double th6 = th4 * th2;
-                const double th8 = th4 * th4;
-                poly += k2 * th4 + p1 * th6 + p2 * th8;
-            }
-            const double s = (th * poly) / r;
-            xd = x * s;
-            yd = y * s;
-        }
-    } else {
-        xd = x;
-        yd = y;
     }
 }
 
@@ -2490,6 +2435,7 @@ ColmapScene load_colmap_impl(
             using_pre_downscaled = true;
         }
     }
+    SceneFileIndex files;
     const fs::path masks_folder = resolve_masks_dir(root, opts);
     const fs::path depths_folder = resolve_depths_dir(root, opts);
     bool vision_masks = false;
@@ -2598,17 +2544,17 @@ ColmapScene load_colmap_impl(
             if (!seen_stems.insert(v.stem).second) {
                 throw std::runtime_error("Duplicate image stem in COLMAP scene: " + v.stem);
             }
-            v.image_path = resolve_image_path(img_folder, im.name);
+            v.image_path = resolve_image_path(files, img_folder, im.name);
             if (opts.masks_dir != "none") {
                 const std::string canon_img = fs::weakly_canonical(v.image_path).string();
                 auto mit = manifest_mask_map.find(canon_img);
                 if (mit != manifest_mask_map.end()) v.mask_path = mit->second;
                 else {
                     recover = false;  // A manually supplied or mixed mask set.
-                    v.mask_path = resolve_mask_path(masks_folder, im.name);
+                    v.mask_path = resolve_mask_path(files, masks_folder, im.name);
                 }
             }
-            v.depth_path = resolve_depth_path(depths_folder, im.name);
+            v.depth_path = resolve_depth_path(files, depths_folder, im.name);
             populate_view_heic_and_gravity(v, scene, opts, gravity_map);
             v.depth_scale = opts.depth_scale;
             v.dist_model_id = rc.model_id;
@@ -2748,6 +2694,7 @@ int parse_transforms_camera_model(const std::string& model_str, const std::array
 enum class ViewSplitMode { AllTrain, AllTest, EvalEvery8 };
 
 void append_views_from_transforms_json(
+    SceneFileIndex& files,
     MetalContext& ctx,
     const fs::path& json_path,
     const fs::path& masks_folder,
@@ -2851,7 +2798,7 @@ void append_views_from_transforms_json(
             @autoreleasepool {
                 const auto& pf = sorted_frames[frame_idx];
                 NSDictionary* fd = pf.dict;
-                const std::string resolved_img = resolve_image_path(root_dir, pf.file_path);
+                const std::string resolved_img = resolve_image_path(files, root_dir, pf.file_path);
                 uint32_t raw_w = static_cast<uint32_t>(json_num(fd, @"w", g_w));
                 uint32_t raw_h = static_cast<uint32_t>(json_num(fd, @"h", g_h));
                 if (raw_w == 0u || raw_h == 0u) {
@@ -2969,7 +2916,7 @@ void append_views_from_transforms_json(
                         if (mit != manifest_mask_map.end()) {
                             mask_full = mit->second;
                         } else {
-                            mask_full = resolve_transforms_relative_path(root_dir, pf.file_path, masks_folder, resolve_mask_path);
+                            mask_full = resolve_transforms_relative_path(files, root_dir, pf.file_path, masks_folder, resolve_mask_path);
                         }
                     } else if (!pf.mask_path.empty()) {
                         const fs::path mp = root_dir / pf.mask_path;
@@ -2981,7 +2928,7 @@ void append_views_from_transforms_json(
                         if (mit != manifest_mask_map.end()) {
                             mask_full = mit->second;
                         } else {
-                            mask_full = resolve_transforms_relative_path(root_dir, pf.file_path, masks_folder, resolve_mask_path);
+                            mask_full = resolve_transforms_relative_path(files, root_dir, pf.file_path, masks_folder, resolve_mask_path);
                         }
                     }
                 }
@@ -3001,7 +2948,7 @@ void append_views_from_transforms_json(
                         }
                     }
                     if (depth_full.empty()) {
-                        depth_full = resolve_transforms_relative_path(root_dir, pf.file_path, depths_folder, resolve_depth_path);
+                        depth_full = resolve_transforms_relative_path(files, root_dir, pf.file_path, depths_folder, resolve_depth_path);
                     }
                     // Attach embedded HEIC depth BEFORE building training mipmaps and releasing full-res buffers.
                     if (depth_full.empty()) {
@@ -3112,6 +3059,7 @@ ColmapScene load_transforms_impl(
         train_json = root / "transforms.json";
     }
 
+    SceneFileIndex files;
     const fs::path masks_folder = resolve_masks_dir(root, opts);
     const fs::path depths_folder = resolve_depths_dir(root, opts);
     const auto manifest_mask_map = (opts.masks_dir != "none")
@@ -3128,18 +3076,18 @@ ColmapScene load_transforms_impl(
     std::vector<ColmapView> train_views, test_views;
 
     if (paired_split) {
-        append_views_from_transforms_json(ctx, train_json, masks_folder, depths_folder, opts, ViewSplitMode::AllTrain,
+        append_views_from_transforms_json(files, ctx, train_json, masks_folder, depths_folder, opts, ViewSplitMode::AllTrain,
                                           ply_file, train_views, test_views,
                                           seen_paths, used_stems, scene.masked_view_count,
                                           scene.depth_view_count, scene.undistorted_view_count, warned_distortion,
                                           scene.has_metric_depth);
-        append_views_from_transforms_json(ctx, test_json, masks_folder, depths_folder, opts, ViewSplitMode::AllTest,
+        append_views_from_transforms_json(files, ctx, test_json, masks_folder, depths_folder, opts, ViewSplitMode::AllTest,
                                           ply_file, train_views, test_views,
                                           seen_paths, used_stems, scene.masked_view_count,
                                           scene.depth_view_count, scene.undistorted_view_count, warned_distortion,
                                           scene.has_metric_depth);
     } else {
-        append_views_from_transforms_json(ctx, train_json, masks_folder, depths_folder, opts,
+        append_views_from_transforms_json(files, ctx, train_json, masks_folder, depths_folder, opts,
                                           opts.eval_split ? ViewSplitMode::EvalEvery8 : ViewSplitMode::AllTrain,
                                           ply_file, train_views, test_views,
                                           seen_paths, used_stems, scene.masked_view_count,
@@ -3307,6 +3255,7 @@ ColmapScene load_polycam_keyframes_impl(
     if (!has_polycam_keyframes(root, img_dir, cam_dir, dep_dir)) {
         throw std::runtime_error("Invalid Polycam keyframes layout at: " + root.string());
     }
+    SceneFileIndex files;
     const fs::path masks_folder = resolve_masks_dir(root, opts);
     const fs::path explicit_depths = (!opts.depths_dir.empty()) ? resolve_depths_dir(root, opts) : dep_dir;
     const auto manifest_mask_map = (opts.masks_dir != "none")
@@ -3390,10 +3339,10 @@ ColmapScene load_polycam_keyframes_impl(
                 const std::string canon_img = fs::weakly_canonical(v.image_path).string();
                 auto mit = manifest_mask_map.find(canon_img);
                 if (mit != manifest_mask_map.end()) v.mask_path = mit->second;
-                else v.mask_path = resolve_mask_path(masks_folder, v.name);
+                else v.mask_path = resolve_mask_path(files, masks_folder, v.name);
             }
             if (!explicit_depths.empty()) {
-                v.depth_path = resolve_depth_path(explicit_depths, v.name);
+                v.depth_path = resolve_depth_path(files, explicit_depths, v.name);
             }
             v.depth_scale = opts.depth_scale;
             v.json_depth_unit_scale = 0.001f;  // Polycam uint16 PNG depth is millimeters.
@@ -3465,6 +3414,7 @@ ColmapScene load_record3d_impl(
     if (!fs::is_regular_file(meta_path) || !fs::is_directory(rgbd_dir)) {
         throw std::runtime_error("Invalid Record3D layout (expected metadata + rgbd/): " + root.string());
     }
+    SceneFileIndex files;
     const fs::path masks_folder = resolve_masks_dir(root, opts);
     const fs::path explicit_depths = (!opts.depths_dir.empty()) ? resolve_depths_dir(root, opts) : fs::path{};
     const auto manifest_mask_map = (opts.masks_dir != "none")
@@ -3563,7 +3513,7 @@ ColmapScene load_record3d_impl(
                     const std::string canon_img = fs::weakly_canonical(v.image_path).string();
                     auto mit = manifest_mask_map.find(canon_img);
                     if (mit != manifest_mask_map.end()) v.mask_path = mit->second;
-                    else v.mask_path = resolve_mask_path(masks_folder, v.name);
+                    else v.mask_path = resolve_mask_path(files, masks_folder, v.name);
                 }
                 if (opts.depths_dir != "none") {
                     if (!explicit_depths.empty()) {
@@ -3571,7 +3521,7 @@ ColmapScene load_record3d_impl(
                         if (fs::is_regular_file(dep_cand)) {
                             v.depth_path = dep_cand.string();
                         } else {
-                            v.depth_path = resolve_depth_path(explicit_depths, v.name);
+                            v.depth_path = resolve_depth_path(files, explicit_depths, v.name);
                         }
                         if (to_lower(fs::path(v.depth_path).extension().string()) == ".depth") {
                             v.raw_depth_w = dw;
@@ -3649,6 +3599,7 @@ ColmapScene load_arquickscan_impl(
     if (!fs::is_regular_file(manifest_path)) {
         throw std::runtime_error("ARQuickScan.json not found at: " + manifest_path.string());
     }
+    SceneFileIndex files;
     const fs::path masks_folder = resolve_masks_dir(root, opts);
     const fs::path explicit_depths = (!opts.depths_dir.empty()) ? resolve_depths_dir(root, opts) : fs::path{};
     const auto manifest_mask_map = (opts.masks_dir != "none")
@@ -3749,11 +3700,11 @@ ColmapScene load_arquickscan_impl(
                     const std::string canon_img = fs::weakly_canonical(v.image_path).string();
                     auto mit = manifest_mask_map.find(canon_img);
                     if (mit != manifest_mask_map.end()) v.mask_path = mit->second;
-                    else v.mask_path = resolve_mask_path(masks_folder, v.name);
+                    else v.mask_path = resolve_mask_path(files, masks_folder, v.name);
                 }
                 if (opts.depths_dir != "none") {
                     if (!explicit_depths.empty()) {
-                        v.depth_path = resolve_depth_path(explicit_depths, v.name);
+                        v.depth_path = resolve_depth_path(files, explicit_depths, v.name);
                     } else {
                         const std::string sm_dep = json_str(fd, @"smoothedDepthFilename");
                         const std::string sm_conf = json_str(fd, @"smoothedConfidenceFilename");
@@ -3980,14 +3931,13 @@ static std::string json_escape_string(const std::string& s) {
 
 }  // namespace
 
-void ViewImageCache::prefetch_next_batch(const ColmapScene& scene, const std::mt19937& rng, size_t count) const {
+void ViewImageCache::prefetch_next_batch(const ColmapScene& scene, const std::mt19937& rng, size_t count,
+                                         const TrainingViewSampler& sampler) const {
     if (!scene.stored_image_bytes || scene.train_views.empty()) return;
-    auto next = rng;
-    std::uniform_int_distribution<size_t> draw(0, scene.train_views.size() - 1);
-    for (size_t i = 0; i < count; ++i) {
-        const auto& v = scene.train_views[draw(next)];
+    sampler.preview_full_res(rng, scene.train_views.size(), count, [&](size_t index) {
+        const auto& v = scene.train_views[index];
         if (v.stored_image && !map_.contains(&v)) v.stored_image->prefetch();
-    }
+    });
 }
 
 ViewImageCache::Handle ViewImageCache::acquire_full_res(MetalContext& ctx, const ColmapView& v) {
@@ -4301,12 +4251,14 @@ void save_instantgs_metadata(
 
     {
         std::ofstream cfg(model_dir + "/config.json");
+        cfg.exceptions(std::ios::failbit | std::ios::badbit);
         cfg << "{\n"
             << "  \"cameras_extent\": " << scene.cameras_extent << ",\n"
             << "  \"compact_box_mult\": " << compact_box_mult << ",\n"
             << "  \"eval\": " << (eval_split ? "true" : "false") << ",\n"
             << "  \"white_background\": " << (white_background ? "true" : "false") << "\n"
             << "}\n";
+        cfg.close();
     }
 
     std::vector<std::pair<const ColmapView*, const char*>> ordered;
@@ -4315,6 +4267,7 @@ void save_instantgs_metadata(
     for (const auto& v : scene.train_views) ordered.emplace_back(&v, "train");
 
     std::ofstream cj(model_dir + "/cameras.json");
+    cj.exceptions(std::ios::failbit | std::ios::badbit);
     cj << "[\n";
     for (size_t i = 0; i < ordered.size(); ++i) {
         const auto& v = *ordered[i].first;
@@ -4340,10 +4293,12 @@ void save_instantgs_metadata(
            << "  }" << (i + 1 < ordered.size() ? "," : "") << "\n";
     }
     cj << "]\n";
+    cj.close();
 
     const size_t P = scene.points_xyz.size() / 3u;
     if (P > 0) {
         std::ofstream pf(model_dir + "/input.ply", std::ios::binary);
+        pf.exceptions(std::ios::failbit | std::ios::badbit);
         pf << "ply\nformat binary_little_endian 1.0\n"
            << "element vertex " << P << "\n"
            << "property float x\nproperty float y\nproperty float z\n"
@@ -4358,6 +4313,7 @@ void save_instantgs_metadata(
             };
             pf.write(reinterpret_cast<const char*>(rgb), 3);
         }
+        pf.close();
     }
 }
 

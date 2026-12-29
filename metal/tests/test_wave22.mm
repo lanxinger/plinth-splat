@@ -26,8 +26,9 @@ static int fail(const char* msg) {
     return 1;
 }
 
-static bool test_plinth_align_cpp() {
-    std::printf("[1/4] Testing native C++ align_colmap_with_plinth_meta (binary COLMAP + PLY + gravity + scale)...\n");
+static bool test_plinth_align_cpp(bool tracked) {
+    std::printf("[1/4] Testing native LiDAR alignment (distorted %s, PLY, gravity)...\n",
+                tracked ? "observations" : "projection");
     const fs::path work = fs::temp_directory_path() / "instantgs_wave22_align_test";
     std::error_code ec;
     fs::remove_all(work, ec);
@@ -36,13 +37,13 @@ static bool test_plinth_align_cpp() {
     fs::create_directories(sp0);
     fs::create_directories(dep);
 
-    // Write cameras.bin: 1 PINHOLE camera (id=1, model_id=1, 64x64, fx=fy=64, cx=cy=32)
+    // Distorted OPENCV raster, twice the depth resolution.
     {
         std::ofstream f(sp0 / "cameras.bin", std::ios::binary);
         uint64_t nc = 1;
-        int32_t cid = 1, mid = 1;
-        uint64_t w = 64, h = 64;
-        double ps[4] = {64.0, 64.0, 32.0, 32.0};
+        int32_t cid = 1, mid = 4;
+        uint64_t w = 640, h = 640;
+        double ps[8] = {480.0, 480.0, 240.0, 320.0, 0.15, 0.0, 0.0, 0.0};
         f.write(reinterpret_cast<const char*>(&nc), 8);
         f.write(reinterpret_cast<const char*>(&cid), 4);
         f.write(reinterpret_cast<const char*>(&mid), 4);
@@ -70,7 +71,7 @@ static bool test_plinth_align_cpp() {
 
         for (int i = 0; i < kPts; ++i) {
             uint64_t pid = uint64_t(i + 1);
-            double x = -0.4 + 0.2 * (i % 5);
+            double x = 0.1 * (i % 5);
             double y = -0.4 + 0.2 * (i / 5);
             double z = 2.0;
             uint8_t rgb_err[11]{};
@@ -92,23 +93,29 @@ static bool test_plinth_align_cpp() {
         }
     }
 
-    // Write images.bin: 2 identity cameras observing all 25 points via POINT3D_ID tracks
+    // Wrong pinhole projections sample 8 m. Measured locations in the tracked
+    // case include a residual so even perfect reprojection is insufficient.
+    std::vector<float> dvals(320 * 320, 8.0f);
     {
         std::ofstream f(sp0 / "images.bin", std::ios::binary);
         uint64_t ni = 2;
         f.write(reinterpret_cast<const char*>(&ni), 8);
         for (int v = 0; v < 2; ++v) {
             int32_t iid = v + 1, cid = 1;
-            double pose[7] = {1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            double pose[7] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0};
             std::string name = (v == 0) ? "000001.jpg" : "000002.jpg";
             f.write(reinterpret_cast<const char*>(&iid), 4);
             f.write(reinterpret_cast<const char*>(pose), sizeof(pose));
             f.write(reinterpret_cast<const char*>(&cid), 4);
             f.write(name.c_str(), name.size() + 1);
-            uint64_t n2d = kPts;
+            uint64_t n2d = tracked ? kPts : 0;
             f.write(reinterpret_cast<const char*>(&n2d), 8);
             for (int i = 0; i < kPts; ++i) {
-                double xy[2] = {32.0, 32.0};
+                const double x = 0.5 + 0.05 * (i % 5), y = -0.2 + 0.1 * (i / 5);
+                const double k = 1 + .15 * (x * x + y * y);
+                double xy[2] = {480 * x * k + 240, 480 * y * k + 320 + (tracked ? 6 : 0)};
+                dvals[int(xy[1] / 2) * 320 + int(xy[0] / 2)] = 5.0f;
+                if (!tracked) continue;
                 uint64_t pid = uint64_t(i + 1);
                 f.write(reinterpret_cast<const char*>(xy), 16);
                 f.write(reinterpret_cast<const char*>(&pid), 8);
@@ -116,12 +123,10 @@ static bool test_plinth_align_cpp() {
         }
     }
 
-    // Write constant 5.0m depth .npy files using IGSStudioEngine.writeNpyFloat32
-    std::vector<float> dvals(64 * 64, 5.0f);
     NSData* ddata = [NSData dataWithBytes:dvals.data() length:dvals.size() * sizeof(float)];
     NSError* err = nil;
-    if (![IGSStudioEngine writeNpyFloat32:ddata width:64 height:64 toPath:[NSString stringWithUTF8String:(dep / "000001.npy").c_str()] error:&err] ||
-        ![IGSStudioEngine writeNpyFloat32:ddata width:64 height:64 toPath:[NSString stringWithUTF8String:(dep / "000002.npy").c_str()] error:&err]) {
+    if (![IGSStudioEngine writeNpyFloat32:ddata width:320 height:320 toPath:[NSString stringWithUTF8String:(dep / "000001.npy").c_str()] error:&err] ||
+        ![IGSStudioEngine writeNpyFloat32:ddata width:320 height:320 toPath:[NSString stringWithUTF8String:(dep / "000002.npy").c_str()] error:&err]) {
         std::cerr << "writeNpyFloat32 error: " << (err ? err.localizedDescription.UTF8String : "unknown") << "\n";
         return false;
     }
@@ -155,6 +160,13 @@ static bool test_plinth_align_cpp() {
         return false;
     }
     if (!fs::is_regular_file(work / "gravity.json")) return fail("gravity.json missing") == 0;
+    std::ifstream poses(sp0 / "images.bin", std::ios::binary);
+    poses.seekg(8 + 4 + 4 * sizeof(double));
+    double tx = 0;
+    if (!poses.read(reinterpret_cast<char*>(&tx), sizeof(tx)) || std::abs(tx - 2.5) > 1e-6) {
+        std::cerr << "  images.bin unexpected scaled translation: " << tx << "\n";
+        return false;
+    }
     // Verify points3D.bin scaled to ~5.0 length and gravity leveled
     std::ifstream pf(sp0 / "points3D.bin", std::ios::binary);
     uint64_t np = 0, pid = 0;
@@ -163,7 +175,7 @@ static bool test_plinth_align_cpp() {
     pf.read(reinterpret_cast<char*>(&pid), 8);
     pf.read(reinterpret_cast<char*>(xyz), sizeof(xyz));
     const double norm_bin = std::sqrt(xyz[0]*xyz[0] + xyz[1]*xyz[1] + xyz[2]*xyz[2]);
-    if (std::abs(norm_bin - 2.5 * std::sqrt(0.16 + 0.16 + 4.0)) > 0.1) {
+    if (std::abs(norm_bin - 2.5 * std::sqrt(0.16 + 4.0)) > 0.1) {
         std::cerr << "  points3D.bin unexpected norm: " << norm_bin << "\n";
         return false;
     }
@@ -294,7 +306,7 @@ static bool test_avfoundation_video_roundtrip() {
 
 int main() {
     @autoreleasepool {
-        if (!test_plinth_align_cpp()) return 1;
+        if (!test_plinth_align_cpp(true) || !test_plinth_align_cpp(false)) return 1;
         if (!test_npy_roundtrip()) return 1;
         if (!test_detect_local_tools()) return 1;
         if (!test_avfoundation_video_roundtrip()) return 1;

@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <unistd.h>
+#include <uuid/uuid.h>
 #include <vector>
 
 namespace igs_metal {
@@ -460,13 +461,14 @@ void MetalTrainer::encode_normal_consistency_loss(
     nu.height = height;
     nu.focal_x = float(width) / (2.0f * cam.tan_fovx);
     nu.focal_y = float(height) / (2.0f * cam.tan_fovy);
-    nu.cx = 0.5f * float(width) + cam.cx_offset_frac * float(width);
-    nu.cy = 0.5f * float(height) + cam.cy_offset_frac * float(height);
+    nu.cx = camera_cx_px(cam, width);
+    nu.cy = camera_cy_px(cam, height);
     nu.lambda_normal = lambda_normal;
     nu.has_mask = has_mask ? 1u : 0u;
     nu.accum_depth = accum_depth ? 1u : 0u;
     ctx_.encode_compute(encoder, "normal_count_valid",
-                        {rendered_depth.binding(), final_T.binding(), mask_b, normal_valid_count_.binding()},
+                        {rendered_normal.binding(), rendered_depth.binding(), final_T.binding(),
+                         mask_b, normal_valid_count_.binding()},
                         {{&nu, sizeof(nu)}},
                         width, height, 1, IGS_BLOCK_X, IGS_BLOCK_Y, 1, true);
     ctx_.encode_compute(encoder, "loss_normal_consistency",
@@ -620,12 +622,22 @@ void MetalTrainer::apply_appearance_backward(
     std::memcpy(out_grad_params, app_grad_.data_as<float>(), 12u * sizeof(float));
 }
 
+bool MetalTrainer::optimizer_matches_scene() const {
+    // Different count/stride pairs can occupy exactly the same number of SH bytes.
+    // Densification moves the moments with their Gaussians and preserves the generation.
+    const size_t count = rast_.gaussian_count();
+    const size_t moment_size = fp16_sh_moments_ ? sizeof(uint16_t) : sizeof(float);
+    return optimizer_scene_generation_ == rast_.scene_generation() &&
+           m_means3D_.size_bytes() == count * 3u * sizeof(float) &&
+           m_sh_rest_.size_bytes() == count * rast_.sh_values() * moment_size;
+}
+
 void MetalTrainer::reset_optimizer() {
     flush_async();
+    release_batch_accumulators();
     reset_ema();
     step_ = 0;
     const uint32_t P = rast_.gaussian_count();
-    if (P == 0u) return;
     void* dev = ctx_.mtl_device();
     const size_t p3 = static_cast<size_t>(P) * 3u * sizeof(float);
     const size_t p4 = static_cast<size_t>(P) * 4u * sizeof(float);
@@ -647,6 +659,7 @@ void MetalTrainer::reset_optimizer() {
     grad_opacities_.resize(dev, p1);
     grad_sh_dc_.resize(dev, p3);
     grad_sh_rest_.resize(dev, rest_bytes);
+    optimizer_scene_generation_ = rast_.scene_generation();
 }
 
 const MetalBuffer* MetalTrainer::encode_silhouette_loss(
@@ -1009,11 +1022,7 @@ TrainStepResult MetalTrainer::train_step(
     const MetalBuffer* mask_u8,
     uint32_t valid_pixels) {
     flush_async();
-    // Python can re-upload a scene with a different SH layout on the same rasterizer.
-    const size_t moment_size = fp16_sh_moments_ ? sizeof(uint16_t) : sizeof(float);
-    if (m_sh_rest_.size_bytes() != size_t(rast_.gaussian_count()) * rast_.sh_values() * moment_size) {
-        reset_optimizer();
-    }
+    if (!optimizer_matches_scene()) reset_optimizer();
     TrainStepResult res{};
     if (profile_stages) {
         const auto fwd_t = rast_.forward_training(cam, width, height, bg, scale_modifier, pred_chw_, true);
@@ -1151,6 +1160,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
     const uint32_t B = static_cast<uint32_t>(cams.size());
     const uint32_t P = rast_.gaussian_count();
     if (B == 0u || P == 0u) return res;
+    if (!optimizer_matches_scene()) reset_optimizer();
 
     const bool use_ppisp = ppisp_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
     const bool use_bg = !use_ppisp && bilagrid_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
@@ -1539,7 +1549,10 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
     acc_rot_.resize(dev, size_t(c4) * sizeof(float));
     acc_op_.resize(dev, size_t(c1) * sizeof(float));
     acc_dc_.resize(dev, size_t(c3) * sizeof(float));
-    acc_rest_.resize(dev, size_t(rest_count) * sizeof(float));
+    // At degree zero backward writes all-zero higher-band gradients. Use a single
+    // scratch buffer until the first active band needs an accumulator.
+    const bool active_rest = rast_.sh_degree() > 0u;
+    if (active_rest) acc_rest_.resize(dev, size_t(rest_count) * sizeof(float));
 
     const float inv_B = 1.0f / float(B);
     double loss_sum = 0.0;
@@ -1625,7 +1638,8 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         }
         if (v == 0u) {
             rast_.encode_backward_preprocess(enc, cams[v], vw, vh, opts.scale_modifier, projected_grads_,
-                                             acc_xyz_, acc_sc_, acc_rot_, acc_op_, acc_dc_, acc_rest_, dg_ptr,
+                                             acc_xyz_, acc_sc_, acc_rot_, acc_op_, acc_dc_,
+                                             active_rest ? acc_rest_ : grad_sh_rest_, dg_ptr,
                                              use_pose ? &grad_cam_pose_ : nullptr);
             if (use_normal) {
                 rast_.encode_backward_add_normal_grad(enc, cams[v], vw, vh, opts.scale_modifier,
@@ -1652,7 +1666,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             accum(acc_rot_, grad_rotations_, c4, false);
             accum(acc_op_, grad_opacities_, c1, false);
             accum(acc_dc_, grad_sh_dc_, c3, false);
-            accum(acc_rest_, grad_sh_rest_, rest_count, false);
+            if (active_rest) accum(acc_rest_, grad_sh_rest_, rest_count, false);
         }
         if (opts.encode_step_stats) opts.encode_step_stats(enc, v, vw, vh);
         if (use_bg) encode_bilagrid_adam(enc, view_id, adam_cfg);
@@ -1689,14 +1703,15 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                             n, 1, 1, 256, 1, 1, false);
     };
     scale_g(acc_xyz_, c3); scale_g(acc_sc_, c3); scale_g(acc_rot_, c4);
-    scale_g(acc_op_, c1);  scale_g(acc_dc_, c3); scale_g(acc_rest_, rest_count);
+    scale_g(acc_op_, c1);  scale_g(acc_dc_, c3);
+    if (active_rest) scale_g(acc_rest_, rest_count);
 
     std::swap(grad_means3D_, acc_xyz_);
     std::swap(grad_scales_, acc_sc_);
     std::swap(grad_rotations_, acc_rot_);
     std::swap(grad_opacities_, acc_op_);
     std::swap(grad_sh_dc_, acc_dc_);
-    std::swap(grad_sh_rest_, acc_rest_);
+    if (active_rest) std::swap(grad_sh_rest_, acc_rest_);
 
     apply_adam_on_encoder(enc_step, adam_cfg);
     if (opts.update_ema) encode_ema_update(enc_step, opts.ema_decay, nullptr, true);
@@ -1799,9 +1814,9 @@ struct BakedExport {
 };
 }  // namespace
 
-void MetalTrainer::export_ply(const std::string& path) const {
+void MetalTrainer::export_ply(const std::string& path, const std::string& checkpoint_id) const {
     flush_async();
-    igs_metal::export_ply(path, BakedExport(rast_, ppisp_).data);
+    igs_metal::export_ply(path, BakedExport(rast_, ppisp_).data, checkpoint_id);
 }
 
 namespace {
@@ -1813,7 +1828,9 @@ struct OptimizerCheckpointHeader {
     uint32_t fp16_sh_moments;
     uint32_t sh_degree;
     float compact_box_mult;
-    uint32_t reserved[5];
+    // Previously reserved and zeroed in both IGSO v1 and v2.
+    uuid_t checkpoint_id;
+    uint32_t split;  // 0 legacy/standalone, 1 all train, 2 held-out evaluation
 };
 static_assert(sizeof(OptimizerCheckpointHeader) == 48, "OptimizerCheckpointHeader must be 48 bytes");
 
@@ -1892,8 +1909,13 @@ bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
 void MetalTrainer::save_optimizer_state(
     const std::string& path,
     const std::vector<ColmapView>* opt_poses_views,
-    const std::vector<ColmapView>* scene_views) const {
+    const std::vector<ColmapView>* scene_views,
+    const std::string& checkpoint_id,
+    bool eval_split) const {
     flush_async();
+    if (!optimizer_matches_scene()) {
+        throw std::runtime_error("Cannot save optimizer state after a scene replacement. Reset or train first.");
+    }
     const uint32_t P = rast_.gaussian_count();
     const std::filesystem::path target_path(path);
     const std::filesystem::path parent = target_path.parent_path();
@@ -1914,6 +1936,11 @@ void MetalTrainer::save_optimizer_state(
         hdr.fp16_sh_moments = fp16_sh_moments_ ? 1u : 0u;
         hdr.sh_degree = rast_.sh_degree();
         hdr.compact_box_mult = rast_.compact_box_mult();
+        if (!checkpoint_id.empty()) {
+            if (uuid_parse(checkpoint_id.c_str(), hdr.checkpoint_id) != 0)
+                throw std::invalid_argument("Invalid checkpoint identifier");
+            hdr.split = eval_split ? 2u : 1u;
+        }
         f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
 
         auto write_buf = [&](const MetalBuffer& buf, size_t bytes) {
@@ -2031,7 +2058,9 @@ bool MetalTrainer::load_optimizer_state(
     float* out_compact_box_mult,
     uint32_t* out_sh_degree,
     std::vector<ColmapView>* out_opt_poses_views,
-    const std::vector<ColmapView>* scene_views) {
+    const std::vector<ColmapView>* scene_views,
+    const std::string& checkpoint_id,
+    bool eval_split) {
     flush_async();
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return false;
@@ -2044,6 +2073,15 @@ bool MetalTrainer::load_optimizer_state(
     f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
     if (!f || std::memcmp(hdr.magic, "IGSO", 4) != 0 || (hdr.version != 1u && hdr.version != 2u)) return false;
     const uint32_t P = rast_.gaussian_count();
+    // Legacy files have zeroed reserved bytes and can only pair with an untagged PLY.
+    uuid_t expected_id{};
+    if (!checkpoint_id.empty() && uuid_parse(checkpoint_id.c_str(), expected_id) != 0) return false;
+    if (uuid_compare(expected_id, hdr.checkpoint_id) != 0 || hdr.split > 2u) return false;
+    if (hdr.split && hdr.split != (eval_split ? 2u : 1u)) {
+        throw std::runtime_error(hdr.split == 2u
+            ? "Checkpoint used a held-out evaluation split. Enable --eval to resume."
+            : "Checkpoint used all views for training. Disable --eval to resume.");
+    }
     const uint32_t saved_stride = hdr.version == 2u ? IGS_SH4_REST_COEFFS : IGS_SH_REST_COEFFS;
     if (hdr.count != P || hdr.fp16_sh_moments > 1u || hdr.sh_degree > IGS_SH_MAX_DEGREE ||
         igs_sh_dim(hdr.sh_degree) > saved_stride) return false;
@@ -2341,6 +2379,11 @@ bool MetalTrainer::load_optimizer_state(
     }
     if (out_sh_degree) *out_sh_degree = std::min(rast_.sh_stride() == IGS_SH4_REST_COEFFS ? 4u : 3u, hdr.sh_degree);
     return true;
+}
+
+void MetalTrainer::decimate_for_export(uint32_t target_count, OwnedGaussianData& out) const {
+    flush_async();
+    decimate_gaussians(BakedExport(rast_, ppisp_).data, target_count, out, &ctx_);
 }
 
 void MetalTrainer::export_splat(const std::string& path) const {

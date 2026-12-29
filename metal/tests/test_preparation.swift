@@ -10,6 +10,7 @@ struct PreparationTests {
     static func main() throws {
         testPresets()
         testMatchingScope()
+        try testCheckpointTargets()
         try testCameraOutputs()
         testPhotoDiagnostics()
         try testThumbnailCache()
@@ -25,6 +26,28 @@ struct PreparationTests {
         try testCameraReuse()
         testDepthPercentile()
         print("Image preparation tests passed")
+    }
+
+    static func testCheckpointTargets() throws {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: folder) }
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let files = ExportJobSelection.checkpointTargets(in: folder, iteration: 42)
+        func collisions() -> [String] {
+            files.filter { fm.fileExists(atPath: $0.path) }.map(\.lastPathComponent)
+        }
+        precondition(collisions().isEmpty)
+        for name in ["config.json", "cameras.json", "input.ply"] {
+            try Data().write(to: folder.appendingPathComponent(name))
+        }
+        precondition(collisions() == ["config.json", "cameras.json", "input.ply"])
+        let step = folder.appendingPathComponent("point_cloud/iteration_42")
+        try fm.createDirectory(at: step, withIntermediateDirectories: true)
+        try Data().write(to: step.appendingPathComponent("optimizer.bin"))
+        precondition(collisions().last == "optimizer.bin")
+        try Data().write(to: step.appendingPathComponent("point_cloud.ply"))
+        precondition(collisions().count == 5)
     }
 
     static func testCameraOutputs() throws {
@@ -134,6 +157,19 @@ struct PreparationTests {
         let movie = root.appendingPathComponent("broken.mov")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try Data([0, 1, 2]).write(to: movie)
+        let work = root.appendingPathComponent("video_work")
+        let images = work.appendingPathComponent("images")
+        let original = images.appendingPathComponent("previous.jpg")
+        try FileManager.default.createDirectory(at: images, withIntermediateDirectories: true)
+        try Data([42]).write(to: original)
+        do {
+            _ = try NativeCapturePipeline.extractSharpVideoFrames(videoURL: movie, outDir: root, fps: 2,
+                maxFrames: 10, cancelToken: NativePipelineCancelToken(), onStatus: { _ in }, onLog: { _ in })
+            preconditionFailure("Accepted an unowned video folder")
+        } catch {
+            precondition(error.localizedDescription.contains("unowned"))
+        }
+        try Data("instantgs\n".utf8).write(to: work.appendingPathComponent(".instantgs_sfm_work"))
         for cancelled in [false, true] {
             let token = NativePipelineCancelToken()
             if cancelled { token.cancel() }
@@ -144,6 +180,9 @@ struct PreparationTests {
             } catch {
                 precondition(error.localizedDescription.contains(cancelled ? "Cancelled" : movie.lastPathComponent))
             }
+            let preserved = try Data(contentsOf: original)
+            let files = try FileManager.default.contentsOfDirectory(atPath: root.path)
+            precondition(preserved == Data([42]) && !files.contains { $0.hasPrefix(".video_work_stage_") })
         }
     }
 

@@ -160,6 +160,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *summary;
 @end
 
+/// Immutable, optionally decimated copy for one batch of splat file exports.
+@interface IGSExportSnapshot : NSObject
+- (instancetype)init NS_UNAVAILABLE;
+@end
+
 @interface IGSStudioEngine : NSObject
 @property (class, nonatomic, readonly) NSString *spzExportLabel;
 
@@ -302,6 +307,20 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)redoEdit;
 
 // Exports (supported in both Live Training and Edit/View modes)
+- (nullable IGSExportSnapshot *)prepareExportWithDecimateCount:(uint32_t)decimateCount
+                                                        error:(NSError * _Nullable * _Nullable)error
+    NS_SWIFT_NAME(prepareExport(decimateCount:));
+- (nullable IGSExportResult *)exportSOGToPath:(NSString *)path
+                                  paletteSize:(uint32_t)paletteSize
+                                     snapshot:(IGSExportSnapshot *)snapshot
+                                        error:(NSError * _Nullable * _Nullable)error;
+- (nullable IGSExportResult *)exportSPZToPath:(NSString *)path
+                               fractionalBits:(uint8_t)fractionalBits
+                                     snapshot:(IGSExportSnapshot *)snapshot
+                                        error:(NSError * _Nullable * _Nullable)error;
+- (nullable IGSExportResult *)exportSplatToPath:(NSString *)path
+                                       snapshot:(IGSExportSnapshot *)snapshot
+                                          error:(NSError * _Nullable * _Nullable)error;
 - (nullable IGSExportResult *)exportSOGToPath:(NSString *)path
                                   paletteSize:(uint32_t)paletteSize
                                 decimateCount:(uint32_t)decimateCount

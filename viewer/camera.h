@@ -32,6 +32,8 @@ IgsCamera camera_from_pose(const Mat3& c2w_rotation, const Vec3& centre, double 
 IgsCamera camera_from_entry(const CameraEntry& e, int& width, int& height);
 double entry_tan_fovx(const CameraEntry& e);
 double entry_tan_fovy(const CameraEntry& e);
+// Principal point relative to the pixel-center midpoint, in fractions of the original image size.
+std::array<float, 2> entry_principal_offset(const CameraEntry& e);
 
 struct Pose {
     Mat3 rotation{};   // camera-to-world (columns: right, down, forward)
@@ -40,6 +42,7 @@ struct Pose {
     // A training camera's own tan_fovx, used at its image size (native_w x native_h); otherwise from the aspect.
     double tan_fovx = 0;
     int native_w = 0, native_h = 0;
+    std::array<float, 2> principal_offset{};
 };
 
 // A cameras.json entry's pose exactly as camera_from_entry renders it (rotation as stored, its own field of view).

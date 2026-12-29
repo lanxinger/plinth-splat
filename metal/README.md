@@ -1,6 +1,6 @@
 # Plinth Splat — Technical Reference & Wave Log (Metal 4.1)
 
-See the repository root [README.md](../README.md) for the quick-start overview, Plinth ecosystem context, and credits. This document holds the detailed architecture notes, full CLI flag reference, and wave-by-wave Apple M4 Pro benchmark log for the native **Metal 4.1** (`-std=metal4.1`, macOS 27+) engine built on **MetalFX**, **unified memory (`MTLResourceStorageModeShared`)**, **ImageIO**, and **ImGui Metal**. All original upstream Linux/CUDA files remain untouched.
+See the repository root [README.md](../README.md) for the quick-start overview, Plinth ecosystem context, and credits. This document holds the detailed architecture notes, full CLI flag reference, and wave-by-wave Apple M4 Pro benchmark log for the native **Metal 4.1** (`-std=metal4.1`, macOS 27+) engine built on **MetalFX**, **unified memory (`MTLResourceStorageModeShared`)**, **ImageIO**, and **ImGui Metal**. The original Linux/CUDA implementation is available as a reference.
 
 > **macOS version note:** Wave 7 / `0.5.0`+ targets **macOS 27+ (Metal 4.1)**. For the final Metal 3.1 release (macOS 14–26), see [v0.4.0-metal](https://github.com/lanxinger/plinth-splat/releases/tag/v0.4.0-metal).
 
@@ -55,7 +55,7 @@ Key optimizations for Apple Silicon:
 - **Wave 9 speed, MCMC, over-unity decimation, textured meshes, viewer editing & macOS app**:
   - **Zero-atomic `--bilagrid` backward**: splits backward into `bilagrid_backward_pixels` + `bilagrid_backward_grid` (1 `16×16` threadgroup per grid vertex, `simd_sum` reduction, zero global atomics), cutting `truck -r 1 1k --bilagrid` time by **`35.5%`** (`36.68s → 23.65s`, **`1.55×` faster**).
   - **Apple Accelerate AMX (`cblas_sgemm`) SOG v3 SH k-means**: packs subset vectors and computes Lloyd distances on Apple Silicon AMX, cutting `playroom` SH3 `.sog` export time from **`4.80s → 0.95s` (`5.05×` faster)**.
-  - **3DGS-MCMC densification (`--mcmc`, `--mcmc_cap`, `--mcmc_noise_lr`)**: dead-Gaussian relocation with Eq. 9 opacity conservation & exact binomial scale multiplier, budget-controlled growth hard-capped at `mcmc_cap`, and opacity-gated anisotropic PCG+Box-Muller noise injection (`step_scale` clamped at `0.5`).
+  - **3DGS-MCMC densification (`--mcmc`, `--mcmc_cap`, `--mcmc_noise_lr`)**: dead-Gaussian relocation with Eq. 9 opacity conservation & exact binomial scale multiplier, growth up to `mcmc_cap` while preserving larger starting clouds, and opacity-gated anisotropic PCG+Box-Muller noise injection (`step_scale` clamped at `0.5`).
   - **SOG v3 over-unity opacity (`A > 1`) & mass-preserving decimation (`--decimate N`)**: preserves linear opacity up to `1.5625` in `.sog` v3 and renders the SOG v3 §3.6 opaque-core profile (`c = 3.0`) directly in `preprocess.metal`/`forward.metal`; `decimate_gaussians` merges Morton-window neighborhoods with Jacobi 3×3 covariance matching (`341k → 100k` in `0.04s`, **`1.48 MB` `.sog` = `51.78×` vs PLY**).
   - **QEM mesh decimation & UV atlas texture baking (`--mesh_faces`, `--mesh_texture`, `--mesh_atlas_res`)**: Garland–Heckbert quadric decimation (boundary penalty + normal-flip rejection), unwelded right-triangle grid UV atlas with TSDF trilinear color bake + 2-pass gutter dilation + `ImageIO` JPEG (`q=0.88`), textured `.glb` (`TEXCOORD_0` + `baseColorTexture`), and 64-byte-aligned textured `.usdz` (`UsdUVTexture` sRGB, verified by `/usr/bin/usdchecker`).
   - **Interactive viewer cleanup & editing (`Edit Scene`)**: collapsible view-mode editor with lightweight `alive + similarity transform` undo/redo (`Cmd+Z` / `Cmd+Shift+Z`, max 10), AABB/sphere crop overlay (`Crop Inside` / `Crop Outside`), `Shift+LMB` brush delete with HiDPI reticle, PCA `Auto-Level`, `Recenter`, `Scale 0.5x`/`2x`, and edited `.sog`/`.spz`/`.splat`/`.ply` re-export.
@@ -118,7 +118,7 @@ The `*-test` targets below require [enabling verification suites](#running-verif
 - `instantgs-metal-wave19-test` — Wave 19 Plinth iOS HEIC auxiliary `AVDepthData` + EXIF/TIFF gravity round-trips (`1, 6, 3, 8`), sidecar `_depth.TIF`/`_gravity.TXT`, native `ARQuickScan.json` loader + training, SO(3) gravity prior FD/convergence, and `instantgs-heic-extract` CLI probe
 - `instantgs-heic-extract` — native macOS ImageIO/AVFoundation CLI tool for probing and batch-extracting oriented JPEGs, float32 `.npy` depth maps, and Plinth gravity vectors
 - `instantgs-sfm-metal` — optional built-in Metal GPU SIFT + Accelerate Sparse BA SfM CLI (powered by `ColmapSparse` from [`lanxinger/colmap-metal`](https://github.com/lanxinger/colmap-metal), zero Homebrew deps, live `SFM_PROGRESS` callbacks, cooperative cancellation, and `ARQuickScan.json` known-pose BA refinement)
-- `instantgs-metal-wave20-test` — Wave 20 real-image `truck` SfM verification for built-in `ColmapSparse-Metal`, Plinth sidecar `000001.jpg` remapping, and desktop `colmap-metal` `global_mapper`
+- `instantgs-metal-wave20-test` — Wave 20 real-image `truck` SfM verification for built-in `ColmapSparse-Metal`, Plinth sidecar `000001.jpg` remapping, and optional desktop `global_mapper` via `COLMAP_BIN`. This target requires ColmapSparse and skips when Truck images are absent.
 - `instantgs-app` — builds and ad-hoc signs `build/InstantGS.app` (`cmake --build build --target instantgs-app`)
 - `instantgs-studio` — builds and ad-hoc signs the native SwiftUI **Plinth Splat** app (`build/PlinthSplat.app`, `it.plinth.splat`, `cmake --build build --target instantgs-studio`)
 - `instantgs-studio-test` — end-to-end verification of `IGSStudioEngine` (probe, live 2DGS+distort training, RGB/Depth/GT Metal texture rendering, Train/Test eval, Live→Edit handoff, crop/undo/redo/GPU decimate, `.sog`/`.spz`/`.splat`/`.ply`/`.usdz`/`.glb` export + `usdchecker` + `.sog` reload)
@@ -149,7 +149,7 @@ Example:
 | `--compact_box_mult` | `0.25` | Compact tile-culling box multiplier |
 | `--lambda_dssim` | `0.2` | D-SSIM loss weight (`lambda_l1 = 1 - lambda_dssim`) |
 | `--lambda_opacity_reg` | `0.0` | Decoupled AdamW-style opacity regularization (try `0.01–0.03` to trim floaters) |
-| `--lambda_scale_reg` | `1e-7` | Scale regularization during densification |
+| `--lambda_scale_reg` | `1e-7` | Scale penalty during densification. In MCMC a positive value also enables the oversized-axis adjustment described below. Set to zero to disable both. |
 | `--masks DIR\|none` | auto (`masks/`) | Binary mask directory (`0` = ignore, `255` = valid); `none` disables auto-detection |
 | `--alpha_masks` | off | Extract a binary mask from RGBA alpha and unpremultiply RGB |
 | `--transparent_background` | off | Train opacity from external masks or `--alpha_masks`. Targets are 0 outside and 1 inside the subject. |
@@ -157,7 +157,7 @@ Example:
 | `--no_undistort` | off | Disable automatic lens undistortion and use pinhole approximation |
 | `--native_pp` | off | Keep off-center `(cx, cy)` principal point natively in projection instead of remapping pinhole images |
 | `--eval_every N` | `0` (off) | Evaluate held-out test PSNR & `11×11` SSIM every `N` iterations |
-| `--resume DIR\|PLY` | off | Resume training from a model folder, iteration directory, or `point_cloud.ply` (restores `optimizer.bin` if present) |
+| `--resume DIR\|PLY` | off | Resume training from a model folder, iteration directory, or `point_cloud.ply` using the original `--eval` setting. Restores matching `optimizer.bin` when present. |
 | `--save_resume` | off | Save `optimizer.bin` (FP16/FP32 moments, step, optional BilaGrid/appearance state) alongside `point_cloud.ply` |
 | `--appearance` | off | Enable per-camera 3×4 affine color compensation (`--appearance_lr`, `--appearance_reg`) |
 | `--mip_splatting` | off | Enable 3D Mip-Splatting smoothing filter (baked into exported `.ply`/`.splat`/`.spz`) |
@@ -185,7 +185,7 @@ Example:
 | `--no_mip_splatting` | off | Explicitly disable default 3D Mip-Splatting in Quality mode |
 | `--bg_noise F` | `0.05` (Quality) | Per-step uniform background jitter amplitude in `[0, 0.5]` during training (clean background at eval) |
 | `--prune_max_scale` | `0.0` | Prune Gaussians larger than `F * cameras_extent` (`0` = disabled) |
-| `--max_gaussians` | `2000000` | Hard cap on Gaussian count during densification |
+| `--max_gaussians` | `2000000` | Standard training stops adding Gaussians at this count. Larger starting and resumed clouds are preserved. |
 | `--batch_size` | auto | Fixed mini-batch size (`1..8`); overrides progressive batch schedule |
 | `--progressive` / `--no_progressive` | auto (`>= 800`) | Enable/disable `quarter -> half -> full` resolution training |
 | `--fp32_sh_moments` | off | Use FP32 instead of FP16 scaled `sh_rest` Adam moments |
@@ -195,8 +195,8 @@ Example:
 | `--export_sog PATH` | off | Export PlayCanvas **SOG v3** (`.sog` ZIP bundle, or directory / `meta.json`; static `libwebp` lossless, ImageIO PNG fallback) |
 | `--sog_palette N` | `0` (auto) | Fixed SH palette size for `--export_sog` (`0` = exact for `P <= 1024`, up to `16384` auto, max `262144`) |
 | `--decimate N` | `0` (off) | Mass-preserving Morton-window decimation before `.sog`/`.spz`/`.splat` export (keeps full-res PLY; emits over-unity `A > 1` in `.sog` v3) |
-| `--mcmc` | off | Enable 3DGS-MCMC relocation densification (defaults `--lambda_opacity_reg 5e-4`, keeps `--lambda_scale_reg 1e-7`) |
-| `--mcmc_cap N` | `500000` | Hard Gaussian cap for `--mcmc` |
+| `--mcmc` | off | Enable 3DGS-MCMC relocation and shuffled camera passes. Each pass visits each training view once, starting a fresh pass when resolution changes. Defaults to `--lambda_opacity_reg 5e-4` and `--lambda_scale_reg 1e-7`. |
+| `--mcmc_cap N` | `500000` | Growth limit in MCMC mode. Replaces `--max_gaussians` and preserves larger starting and resumed clouds. Growth may stop early if parents cannot split into copies above the opacity threshold. |
 | `--mcmc_noise_lr F` | `5000` | Opacity-gated anisotropic noise LR for `--mcmc` |
 | `--mcmc_grad_weight F` | `1.0` | Screen-space gradient weighting exponent for MCMC parent sampling (`0` = opacity-only) |
 | `--lambda_distort F` | `0.0` (`2.0` w/ `--2dgs`) | 2DGS depth-distortion regularization weight |
@@ -215,6 +215,10 @@ Example:
 Studio, the viewer, the CLI and the Python bindings write [SPZ v4](https://github.com/nianticlabs/spz#file-format). Positions use 12 fractional bits by default. The exporter converts Plinth's PLY axes (right, down, forward) to SPZ's default axes (right, up, back), including rotations and spherical harmonics.
 
 Import accepts v2, v3 and v4. Plinth keeps the original axes of its v2 exports. Plinth skips vendor extensions and does not preserve them on re-export.
+
+### MCMC scale regularization
+
+Large Gaussians centered far outside the frame can obscure nearby detail. At each MCMC relocation step, the CLI and Studio compare each active axis with a reference distance, the larger of the camera extent and the distance from the Gaussian to the mean training camera position. If three standard deviations along that axis exceed the reference distance, the log scale moves halfway toward the value that would put it at the threshold. This adjustment preserves every point and leaves smaller axes alone. The optimizer can continue to grow the axes between steps.
 
 ### Spherical harmonics through degree 4
 
