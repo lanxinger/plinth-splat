@@ -16,6 +16,8 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -28,6 +30,26 @@ void require(bool cond, const char* msg) {
         std::fprintf(stderr, "FAIL: %s\n", msg);
         std::exit(1);
     }
+}
+
+const std::filesystem::path& test_workspace() {
+    namespace fs = std::filesystem;
+    struct Workspace {
+        fs::path root;
+        Workspace() {
+            std::string pattern = (fs::temp_directory_path() / "plinth-phase4-XXXXXX").string();
+            require(mkdtemp(pattern.data()) != nullptr, "Could not create Phase 4 test directory");
+            root = pattern;
+        }
+        ~Workspace() {
+            std::error_code ec;
+            fs::remove_all(root, ec);
+            if (ec) std::fprintf(stderr, "Could not remove %s: %s\n", root.c_str(), ec.message().c_str());
+        }
+    };
+    // Static storage also runs the destructor when require() calls std::exit.
+    static const Workspace workspace;
+    return workspace.root;
 }
 
 igs_metal::CameraParams make_orbit_camera(float angle_deg, float radius = 4.5f, float height = -0.5f, float tan_fov = 0.55f) {
@@ -305,7 +327,7 @@ void test_fp16_sh_adam(igs_metal::MetalContext& ctx) {
 
 void test_colmap_txt_mixed_res(igs_metal::MetalContext& ctx) {
     namespace fs = std::filesystem;
-    const fs::path root = fs::current_path() / "build/colmap_txt_test";
+    const fs::path root = test_workspace() / "colmap_txt_test";
     const fs::path sparse = root / "sparse/0";
     const fs::path imgs = root / "images";
     fs::create_directories(sparse);
@@ -574,7 +596,7 @@ void test_spz_splat_exporters(igs_metal::MetalContext& ctx) {
     rast.upload_gaussians(gs);
     igs_metal::MetalTrainer trainer(ctx, rast);
 
-    const fs::path tmp_dir = fs::current_path() / "build/models/export_test";
+    const fs::path tmp_dir = test_workspace() / "export_test";
     fs::create_directories(tmp_dir);
     const std::string ply_p = (tmp_dir / "test.ply").string();
     const std::string splat_p = (tmp_dir / "test.splat").string();

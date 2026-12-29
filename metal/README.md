@@ -394,6 +394,25 @@ python3 metal/scripts/benchmark_scenes.py --scenes truck train playroom drjohnso
 python3 metal/scripts/benchmark_scenes.py --scenes truck train playroom drjohnson --iterations 3000 --resolution 2
 ```
 
+The runner saves `benchmark_results.json` in `build/models/bench` or the directory
+specified with `--out-dir`. It removes each temporary model after scoring, including
+optional LPIPS. Add `--keep-models` to retain the models for inspection or export.
+
+For custom benchmarks, run all stages in one workspace. For example, this saves
+the training log and discards the temporary checkpoint when training ends.
+
+```bash
+mkdir -p output
+python3 metal/scripts/benchmark_workspace.py -- bash -c '
+  build/instantgs-train -s build/datasets/truck -m "$BENCH_WORK/model" --eval > output/truck.log
+'
+```
+
+The wrapper sets `BENCH_WORK` to a new directory under `build/` and keeps the
+current working directory. Put intermediate files there and save reports outside
+it. The wrapper cleans up on success, failure, and cancellation. After a crash,
+the next run in the same parent directory reclaims abandoned workspaces.
+
 | Scene | Res | Iters | Final P | Train (s) | it/s | Peak RSS | Train PSNR / SSIM | Test PSNR / SSIM | Quant SH PSNR / SSIM (ratio) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `truck` | 978×545 | 1000 | 582,922 | 16.64 | 60.1 | 5,558 MB | 24.20 / 0.8587 | 23.63 / 0.8500 | 23.63 / 0.8500 (3.83x) |

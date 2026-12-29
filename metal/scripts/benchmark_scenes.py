@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """Multi-scene real benchmark runner for InstantGS Apple Silicon (Metal 3.1)."""
+from __future__ import annotations
+
 import argparse
 import json
 import os
 import re
 import subprocess
 import sys
+
+if __package__:
+    from .benchmark_workspace import benchmark_workspace, handle_signals
+else:
+    from benchmark_workspace import benchmark_workspace, handle_signals
 
 
 def parse_output(text: str) -> dict:
@@ -232,7 +239,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default="build/instantgs-train")
     ap.add_argument("--datasets", default="build/datasets")
-    ap.add_argument("--out-dir", default="build/models/bench")
+    ap.add_argument("--out-dir", default="build/models/bench", help="Directory for benchmark_results.json")
+    ap.add_argument("--keep-models", action="store_true",
+                    help="Keep trained models in <out-dir>/<scene>_<iterations> after scoring")
     ap.add_argument("--scenes", nargs="+", default=["truck", "train", "playroom", "drjohnson"])
     ap.add_argument("--iterations", nargs="+", type=int, default=[1000])
     ap.add_argument("--resolution", type=int, default=2)
@@ -255,29 +264,33 @@ def main():
             if not os.path.isdir(src):
                 print(f"[{scene}] missing dataset at {src}; skipping.")
                 continue
-            model_dir = os.path.join(args.out_dir, f"{scene}_{iters}")
-            cmd = [
-                args.bin, "-s", src, "-m", model_dir,
-                "-r", str(args.resolution),
-                "--iterations", str(iters),
-                "--eval",
-            ]
-            print(f"\n=== Running {scene} ({iters} iters, -r {args.resolution}) ===", flush=True)
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            print(proc.stdout, flush=True)
-            if proc.returncode != 0:
-                print(f"[{scene}] FAILED with exit code {proc.returncode}", file=sys.stderr)
-                continue
-            row = {"scene": scene, "iterations": iters, "resolution_arg": args.resolution}
-            row.update(parse_output(proc.stdout))
-            ply_path = os.path.join(model_dir, f"point_cloud/iteration_{iters}/point_cloud.ply")
-            if os.path.isfile(ply_path):
-                row["ply_mb"] = round(os.path.getsize(ply_path) / (1024 * 1024), 2)
-            if lpips_available:
-                val = compute_lpips_on_model(model_dir, src, args.resolution, iters)
-                if val is not None:
-                    row["test_lpips"] = round(val, 4)
-            results.append(row)
+            # Release each model before starting the next scene, including on failure.
+            with benchmark_workspace(args.out_dir) as (work, run):
+                model_dir = str(work / "model")
+                if args.keep_models:
+                    model_dir = os.path.join(args.out_dir, f"{scene}_{iters}")
+                cmd = [
+                    args.bin, "-s", src, "-m", model_dir,
+                    "-r", str(args.resolution),
+                    "--iterations", str(iters),
+                    "--eval",
+                ]
+                print(f"\n=== Running {scene} ({iters} iters, -r {args.resolution}) ===", flush=True)
+                proc = run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                print(proc.stdout, flush=True)
+                if proc.returncode != 0:
+                    print(f"[{scene}] FAILED with exit code {proc.returncode}", file=sys.stderr)
+                    continue
+                row = {"scene": scene, "iterations": iters, "resolution_arg": args.resolution}
+                row.update(parse_output(proc.stdout))
+                ply_path = os.path.join(model_dir, f"point_cloud/iteration_{iters}/point_cloud.ply")
+                if os.path.isfile(ply_path):
+                    row["ply_mb"] = round(os.path.getsize(ply_path) / (1024 * 1024), 2)
+                if lpips_available:
+                    val = compute_lpips_on_model(model_dir, src, args.resolution, iters)
+                    if val is not None:
+                        row["test_lpips"] = round(val, 4)
+                results.append(row)
 
     json_path = os.path.join(args.out_dir, "benchmark_results.json")
     with open(json_path, "w") as f:
@@ -285,7 +298,10 @@ def main():
     print("\n=== Summary ===")
     print(format_markdown_table(results))
     print(f"\nSaved JSON to {json_path}")
+    if results and not args.keep_models:
+        print("Temporary models removed after scoring. Use --keep-models to retain checkpoints.")
 
 
 if __name__ == "__main__":
+    handle_signals()
     main()
