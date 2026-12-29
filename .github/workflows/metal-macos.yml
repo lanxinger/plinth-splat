@@ -32,7 +32,7 @@ jobs:
 
       - name: Configure and build native Metal targets
         run: |
-          cmake -S . -B build -G Ninja
+          cmake -S . -B build -G Ninja -DINSTANTGS_BUILD_TESTS=ON
           cmake --build build
 
       - name: Build optional Python bindings (_instantgs_metal)
@@ -41,6 +41,7 @@ jobs:
           build/ci_venv/bin/pip install --quiet pybind11 numpy pillow
           PYBIND11_DIR=$(build/ci_venv/bin/python -c "import pybind11; print(pybind11.get_cmake_dir())")
           cmake -S . -B build -G Ninja \
+            -DINSTANTGS_BUILD_TESTS=ON \
             -DINSTANTGS_BUILD_PYTHON=ON \
             -DPython3_EXECUTABLE="$PWD/build/ci_venv/bin/python" \
             -Dpybind11_DIR="$PYBIND11_DIR"
@@ -49,10 +50,10 @@ jobs:
       - name: Run Metal verification tests (when GPU is available)
         run: |
           if swift -e 'import Metal; exit(MTLCreateSystemDefaultDevice() == nil ? 1 : 0)'; then
-            PATH="$PWD/build/ci_venv/bin:$PATH" ctest --test-dir build --output-on-failure
+            PATH="$PWD/build/ci_venv/bin:$PATH" ctest --test-dir build --output-on-failure --no-tests=error
             PYTHONPATH="$PWD/build/python" build/ci_venv/bin/python -c "import instantgs_metal as igm; ctx = igm.MetalContext(); print('Python MetalContext OK:', ctx.device_name())"
             build/ci_venv/bin/python -m unittest metal.tests.test_unposed_pipeline -v
           else
-            ctest --test-dir build --output-on-failure -R '^instantgs-spz-test$'
+            ctest --test-dir build --output-on-failure --no-tests=error -R '^instantgs-spz-test$'
             echo "No Metal GPU exposed on this virtualized runner; shader compilation, metallib linking, and all native + Python binaries verified."
           fi

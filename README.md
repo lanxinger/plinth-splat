@@ -225,9 +225,11 @@ All Apple Silicon / Metal 4.1 code lives under `metal/` (plus `CMakeLists.txt` a
 | `metal/homebrew/` | Homebrew formula (`instantgs-metal.rb`) for macOS arm64 |
 | `metal/tests/` | Native verification suites (Phases 1–4, Waves 5–20, Studio engine, Python bindings) |
 
-Run key verification suites with Metal GPU Shader Validation enabled:
+Native tests are off by default. CI enables them explicitly. To build them locally and run key suites with Metal GPU Shader Validation enabled, use the following commands.
 
 ```bash
+cmake -S . -B build -G Ninja -DINSTANTGS_BUILD_TESTS=ON
+cmake --build build
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave19-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave20-test
