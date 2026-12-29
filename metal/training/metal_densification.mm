@@ -751,7 +751,11 @@ DensityEventStats DensityManager::run_visual_hull_prune(
         const MetalBuffer* mask = &view.mask_chw;
         ViewImageCache::Handle handle;
         if (!mask->valid()) {
-            if (view.mask_chw_half.valid()) {
+            if (view.stored_image && cache) {
+                // Automatic storage must preserve the full-size silhouette used in memory.
+                handle = cache->acquire_full_res(ctx_, view);
+                mask = handle.mask;
+            } else if (view.mask_chw_half.valid()) {
                 mask = &view.mask_chw_half;
                 w = view.width_half; h = view.height_half;
             } else if (view.mask_chw_quarter.valid()) {

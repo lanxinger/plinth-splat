@@ -32,6 +32,11 @@ patch -s -d "$core" -p1 < "$here/../patches/gossamer-blur.patch"
 patch -s -d "$core" -p1 < "$here/../patches/gossamer-work.patch"
 patch -s -d "$core" -p1 < "$here/../patches/gossamer-features.patch"
 patch -s -d "$core" -p1 < "$here/../patches/gossamer-refinement.patch"
+patch -s -d "$core" -p1 < "$here/../patches/gossamer-loading.patch"
+if [[ -n "${2:-}" ]]; then
+    xcrun -sdk macosx swiftc -swift-version 6 -parse-as-library -O -target arm64-apple-macosx15.0 \
+        "$core/Splats.swift" "$core/VGGT/SafeTensors.swift" "$here/../tests/test_gossamer_loading.swift" -o "$2"
+fi
 xcrun -sdk macosx swiftc -swift-version 6 -parse-as-library -O -whole-module-optimization \
     -target arm64-apple-macosx15.0 -module-name GossamerCore \
     "$core"/*.swift "$core"/*/*.swift "$here/CameraReport.swift" "$here/PlinthCamera.swift" \
@@ -39,7 +44,7 @@ xcrun -sdk macosx swiftc -swift-version 6 -parse-as-library -O -whole-module-opt
     "$here/PairMatching.swift" "$here/FeatureExtraction.swift" "$here/ColorCalibration.swift" -o "$scratch/instantgs-gossamer"
 mkdir -p "$build/Gossamer"
 cp -R "$core/Shaders" "$build/Gossamer/"
-cp "$here/DescriptorMatcher.metal" "$here/FeatureBlur.metal" "$build/Gossamer/Shaders/"
+cp "$here/DescriptorMatcher.metal" "$here/FeatureBlur.metal" "$here/FeatureDescriptors.metal" "$build/Gossamer/Shaders/"
 cp "$scratch/LICENSE" "$scratch/NOTICE" "$build/Gossamer/"
 cp "$scratch/Model/DINOv3-LICENSE.md" "$build/Gossamer/"
 cp "$here/NOTICE.md" "$build/Gossamer/NOTICE.md"

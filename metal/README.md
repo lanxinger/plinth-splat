@@ -167,11 +167,11 @@ Example:
 | `--opt_pp` | off | Refine per-camera principal point `(cx, cy)` (`±1% max(W,H)` clamp, saved via `IGSQ` tag; works standalone or with `--opt_poses`) |
 | `--pp_lr F` | `0.25` | Initial principal-point learning rate in px/step (decays exponentially to `0.01`) |
 | `--ema_final` | off | Average log-scales & opacity logits via EMA (`decay=0.98`) over the final 25% of iterations (after densification) |
-| `--color_match` | off | Linear-light Cauchy-IRLS exposure & white-balance pre-pass across training views (requires resident full-res images; warn w/ `--low_vram`) |
+| `--color_match` | off | Linear-light Cauchy-IRLS exposure and white balance across training views, including streamed images |
 | `--exif_exposure` | off | Normalize handheld/turntable exposure drift using iOS EXIF EV100 (`ExposureTime`, `FNumber`, `ISOSpeedRatings`) with shoulder-preserving sRGB↔linear LUT |
 | `--visual_hull_cull` | off | Filter initial points once with `--transparent_background`, or periodically prune floaters during ordinary masked training |
 | `--visual_hull_every N` | `500` | Interval for periodic visual-hull pruning (min `50`). Unused with `--transparent_background`. |
-| `--low_vram` / `--image_cache_mb N` | off (`0`) | Stream full-res images via bounded LRU cache (`--low_vram` = `384 MB`) |
+| `--low_vram` / `--image_cache_mb N` | auto (`0`) | Set a positive cache size in MiB to re-decode full-resolution images on demand. `--low_vram` selects 384 MiB. |
 | `--densify_until_iter` | auto | Stop densification after iteration `N` (Quality mode scales to `min(iters*0.6, 15000)`) |
 | `--quality` / `--fast_preset` | auto (`>= 2500`) | Force Quality (Brush-inspired calmer Adam, `11×11` D-SSIM, scaled schedule, `cbm→1.0`) or Fast (legacy 1k) profile |
 | `--fast_ssim` | off (`11×11` ON) | Use faster `3×3` fused D-SSIM loss instead of separable `11×11` Gaussian D-SSIM (`σ=1.5`) |
@@ -203,6 +203,14 @@ Example:
 | `--mesh_texture` | off | Bake photo-projected UV atlas JPEG texture for `.glb`/`.usdz` |
 | `--no_photo_bake` | off | Use TSDF voxel color instead of multi-view photo projection for `--mesh_texture` |
 | `--mesh_atlas_res N` | `2048` | Square UV atlas resolution in pixels (`256..4096`) |
+
+### Automatic image storage
+
+Studio's **Image Cache** defaults to **Auto**, the same as `--image_cache_mb 0`. When full-resolution COLMAP training images and masks exceed one eighth of physical memory, the loader moves their prepared bytes to a temporary file. The trainer reads ahead for the next batch and reuses up to 384 MiB of recent images. Smaller mip levels, held-out photos and views with depth stay in memory. Other scene formats keep their existing behavior.
+
+Look for `Streaming … MiB of prepared training images` in the log. The loader checks for 10 GB of free space beyond each write. If space runs low or a write fails, it keeps the remaining images in memory. The file closes automatically when the scene is released. To avoid temporary storage for a large set, choose a positive cache size or use `--low_vram`. The separate `capture_to_splat.py` wrapper still selects `--low_vram` for more than 180 views.
+
+The cache applies EXIF corrections and ColorMatch lookups when it loads each view. When PPISP uses EXIF only to initialize its parameters, the pixels retain their original exposure. The Wave 5 and Wave 23 tests cover eviction, disk space, mask recovery and both uses of EXIF.
 
 ## Native Metal Viewer & Live Training (`instantgs-viewer`)
 
@@ -298,6 +306,8 @@ On Macs with at least 16 GiB of memory, Studio can generate Apple Vision masks w
 
 The [SIFT pyramid blur](gossamer/FeatureBlur.metal) processes two adjacent pixels per Metal thread. It preserves the Gaussian weights and tap order, with separate bounds checks for borders and odd widths. The log shows `GOSSAMER_BLUR paired` or `GOSSAMER_BLUR scalar` if the paired shader cannot load. The `instantgs-metal-blur-test` compares the two kernels byte for byte on both axes at every pyramid scale.
 
+The [SIFT descriptor kernel](gossamer/FeatureDescriptors.metal) skips pixels outside the rotated window and collects discarded contributions in one extra histogram cell. It keeps the original interpolation and normalization order. Look for `GOSSAMER_SIFT compact` or `GOSSAMER_SIFT scalar` if the new shader cannot load. The `instantgs-metal-sift-test` compares descriptor bytes with the original kernel at borders, near axis-aligned angles and around rounding boundaries.
+
 The [Metal descriptor matcher](gossamer/DescriptorMatcher.metal) keeps each SIFT descriptor in its original 128 bytes, halving storage per padded row. For each photo pair the GPU expands the two inputs to half precision and transposes the right input once. All 32 × 32 score tiles reuse these inputs. At 8,192 features per photo, a shared 36 MiB workspace holds 32 MiB of partial scores and 4 MiB of expanded inputs. The final column records reuse the input space.
 
 The shader unrolls all 16 matrix steps and merges the best two scores in each direction eight tiles at a time. Forward scores use half precision and reverse scores retain the exact descriptor dot product. Ties favor the earliest index. Pair selection, feature limits, mutual checks and angular thresholds are unchanged.
@@ -314,7 +324,9 @@ The [refinement patch](patches/gossamer-refinement.patch) counts each unordered 
 
 [CameraWork.swift](gossamer/CameraWork.swift) limits overlap to machines with at least four active processors and enough room for descriptors, matches, scratch and solver storage. Its budget is the smaller of one eighth of physical memory and half of estimated available memory. The worker rechecks at each batch. Unsupported configurations, a single group of pairs or insufficient resources use sequential matching. If the worker fails or memory headroom falls, the solver joins the worker and retries the remaining pairs synchronously. Cancellation skips the retry. Logs show `GOSSAMER_PAIRS sequential`, `overlap` or `retry`. For overlapping jobs, add matching, first solve, placing and last solve times to compare elapsed camera work. The matching timer includes waiting for the worker after the first solve.
 
-Bundle adjustment can reuse each point's inverse and gradient within a single step. Each damping attempt replaces the cached values, including invalidating skipped points. The extra storage is capped at 64 MiB and one eighth of the above budget. With less than 512 MiB estimated available, a failed allocation or too little headroom during a solve, the helper recomputes point blocks. Logs show `GOSSAMER_POINTS cached` or `GOSSAMER_POINTS recompute`. These choices are automatic and independent of reconstruction reuse.
+Bundle adjustment reuses each worker's observation rows and can cache each point's inverse and gradient within a single step. Each damping attempt replaces the cached values, including invalidating skipped points. The extra storage is capped at 64 MiB and one eighth of the above budget. With less than 512 MiB estimated available, a failed allocation or too little headroom during a solve, the helper recomputes point blocks. Logs show `GOSSAMER_POINTS cached` or `GOSSAMER_POINTS recompute`. These choices are automatic and independent of reconstruction reuse.
+
+The [loading patch](patches/gossamer-loading.patch) releases temporary photo objects after each batch and validates tensor offsets, shapes and byte counts before starting a GPU transfer. The `instantgs-gossamer-loading-test` checks both 16-bit and 32-bit files, including malformed headers and the aligned whole-file transfer.
 
 The first Studio build downloads and verifies the pinned source tarball in the build directory. [The build script](gossamer/build_camera.sh) accepts the same file via the `INSTANTGS_GOSSAMER_ARCHIVE` environment variable. [The source patch](patches/gossamer-camera.patch) preserves measured observations, adjusts resource lookup and simplifies one progress expression for the compiler. Studio bundles the signed helper, Metal shader sources and notices. Set `-DINSTANTGS_BUILD_GOSSAMER=OFF` to omit the helper. Camera weights are a separate download under the terms shown in Models & Add-ons.
 
@@ -570,7 +582,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`7,000` iters Quality `-r 1
 All three features are **opt-in** (also exposed in `PlinthSplat.app` `ConfigureView`) and verified under `MTL_SHADER_VALIDATION=1` (`instantgs-metal-wave17-test`):
 - **Per-camera principal point optimization (`--opt_pp`, `--pp_lr F`)**: Sums exact analytical `dL/dcx = sum(dL_dmx)`, `dL/dcy = sum(dL_dmy)` in `backward_preprocess` via `simd_sum` into `grad_cam_pose[6..7]` (with `vw/W, vh/H` mip scaling during progressive training, clamped to `±1%` of `max(W, H)` drift, standalone safe without touching locked SE(3) poses, persisted in `optimizer.bin` via `IGSQ` tag while keeping `IGSP` backward-compatible). Verified `cos = 0.999999` vs FD (`cbm = 1.0`), recovering `(+2.50, -2.00) px` → `(0.037, 0.038) px` (`32.26 → 58.55 dB`, `locked_vm_diff = 0`).
 - **Final-quarter EMA averaging (`--ema_final`)**: Tracks `float4(log_scale_xyz, opacity_logit)` EMA (`decay = 0.98`) over `iter >= 0.75 * iterations` after densification stops, encoded directly on the training command buffer (zero async stall on steady-state steps; `max_err = 1.50e-07` vs FP64 reference) and applied before final eval/export.
-- **Linear-light `ColorMatch` pre-pass (`--color_match`, `metal/cli/color_match.h`)**: Projects shared sparse 3D points into unclipped `20..225` pixels, solves 6-round Cauchy IRLS per RGB channel in log-linear space with highlight-preserving shoulder rolloff above `0.8` linear, and applies LUTs in place across `image_chw`, `image_chw_half`, and `image_chw_quarter` (prints warning when `--low_vram` / `--image_cache_mb > 0`). Synthetic test recovers `0.698..1.405×` gains (true `0.70..1.40×`), cutting inter-view log-variance **`-97.1%`** (`0.04810 → 0.00141`) while preserving clipped white (`255`).
+- **Linear-light `ColorMatch` pre-pass (`--color_match`, `metal/cli/color_match.h`)**: Projects shared sparse 3D points into unclipped `20..225` pixels, solves 6-round Cauchy IRLS per RGB channel in log-linear space with highlight-preserving shoulder rolloff above `0.8` linear, and applies LUTs in place across `image_chw`, `image_chw_half`, and `image_chw_quarter` and on demand for cache misses. Synthetic test recovers `0.698..1.405×` gains (true `0.70..1.40×`), cutting inter-view log-variance **`-97.1%`** (`0.04810 → 0.00141`) while preserving clipped white (`255`).
 
 Measured on **Apple M4 Pro (24 GB unified memory)** (`7,000` iters Quality `-r 1 --eval`, compared vs Wave 16 baseline):
 

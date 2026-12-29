@@ -2,6 +2,9 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #include <compression.h>
+#include <fcntl.h>
+#include <sys/mount.h>
+#include <unistd.h>
 
 #include "metal/cli/colmap_loader.h"
 #include "metal/cli/heic_capture.h"
@@ -10,7 +13,9 @@
 #include "metal/shaders/shader_types.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +35,47 @@
 namespace fs = std::filesystem;
 
 namespace igs_metal {
+
+// Keep the already undistorted bytes, before exposure and color correction.
+// One private temporary file lives exactly as long as its last stored view.
+struct StoredTrainingImage {
+    std::shared_ptr<FILE> file;
+    off_t offset;
+    size_t rgb_bytes, mask_bytes;
+
+    size_t bytes() const { return rgb_bytes + mask_bytes; }
+
+    bool transfer(const MetalBuffer& buffer, off_t start, bool writing) const {
+        auto* p = buffer.data_as<uint8_t>();
+        size_t left = buffer.size_bytes();
+        while (left) {
+            const auto part = std::min<size_t>(left, 64u << 20);
+            const auto n = writing ? pwrite(fileno(file.get()), p, part, start)
+                                   : pread(fileno(file.get()), p, part, start);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            p += n;
+            left -= n;
+            start += n;
+        }
+        return true;
+    }
+
+    void read(MetalContext& ctx, MetalBuffer& rgb, MetalBuffer& mask) const {
+        rgb = ctx.make_buffer(rgb_bytes);
+        if (mask_bytes) mask = ctx.make_buffer(mask_bytes);
+        if (!transfer(rgb, offset, false) || (mask_bytes && !transfer(mask, offset + rgb_bytes, false))) {
+            throw std::runtime_error("Could not read the temporary training images");
+        }
+    }
+
+    void prefetch() const {
+        radvisory hint{offset, static_cast<int>(std::min<size_t>(bytes(), INT_MAX))};
+        // Advisory only. A miss or unsupported filesystem still uses the normal read.
+        (void)fcntl(fileno(file.get()), F_RDADVISE, &hint);
+    }
+};
+
 namespace {
 
 struct RawCamera {
@@ -2353,6 +2399,76 @@ static void check_load_cancelled(const SceneLoadOptions& opts) {
     if (opts.should_cancel && opts.should_cancel()) throw std::runtime_error("Cancelled");
 }
 
+// Decide using actual decoded sizes, including downscaled sources and lens masks.
+// Keep the two smaller mip levels resident for training, mask recovery and ColorMatch.
+class TrainingImageStore {
+public:
+    explicit TrainingImageStore(const SceneLoadOptions& opts)
+        : opts_(opts), limit_(opts.training_image_budget_bytes ? opts.training_image_budget_bytes
+                                                              : NSProcessInfo.processInfo.physicalMemory / 8),
+          disabled_(opts.image_cache_mb != 0) {}
+
+    void added(std::vector<ColmapView>& views) {
+        auto& v = views.back();
+        if (disabled_ || v.has_depth) return;
+        if (file_) {
+            store(v);
+            return;
+        }
+        total_ += v.image_chw.size_bytes() + (v.has_mask ? v.mask_chw.size_bytes() : 0);
+        if (total_ <= limit_) return;
+        // tmpfile creates an anonymous file. Do not retain it across a child process.
+        FILE* file = std::tmpfile();
+        if (file) file_.reset(file, std::fclose);
+        if (!file || fcntl(fileno(file), F_SETFD, FD_CLOEXEC) < 0 || !has_space(total_)) {
+            stop();
+            return;
+        }
+        for (auto& previous : views) {
+            check_load_cancelled(opts_);
+            store(previous);
+            if (disabled_) break;
+        }
+    }
+
+    void store(ColmapView& v) {
+        if (!file_ || v.has_depth) return;
+        auto record = std::make_shared<StoredTrainingImage>(StoredTrainingImage{
+            file_, end_, v.image_chw.size_bytes(), v.has_mask ? v.mask_chw.size_bytes() : 0});
+        if (!has_space(record->bytes()) || !record->transfer(v.image_chw, end_, true) ||
+            (v.has_mask && !record->transfer(v.mask_chw, end_ + record->rgb_bytes, true))) {
+            stop();
+            return;
+        }
+        // Publish only after both writes succeed. Earlier records remain usable on failure.
+        end_ += record->bytes();
+        v.stored_image = std::move(record);
+        v.image_chw = {};
+        v.mask_chw = {};
+    }
+
+private:
+    const SceneLoadOptions& opts_;
+    const uint64_t limit_;
+    bool disabled_;
+    uint64_t total_ = 0;
+    off_t end_ = 0;
+    std::shared_ptr<FILE> file_;
+
+    bool has_space(uint64_t bytes) const {
+        struct statfs stats{};
+        if (fstatfs(fileno(file_.get()), &stats) != 0) return false;
+        const uint64_t free = stats.f_bavail * uint64_t(stats.f_bsize);
+        return free >= bytes && free - bytes >= opts_.temporary_disk_reserve_bytes;
+    }
+
+    void stop() {
+        disabled_ = true;
+        file_.reset();
+        std::fprintf(stderr, "Training image file unavailable or disk space low. Keeping remaining photos in memory.\n");
+    }
+};
+
 ColmapScene load_colmap_impl(
     MetalContext& ctx,
     const std::string& source_path,
@@ -2429,6 +2545,7 @@ ColmapScene load_colmap_impl(
     std::vector<ColmapView> train_views;
     std::vector<ColmapView> test_views;
     train_views.reserve(raw_imgs.size());
+    TrainingImageStore storage(opts);
 
     for (size_t i = 0; i < raw_imgs.size(); ++i) {
         check_load_cancelled(opts);
@@ -2553,7 +2670,10 @@ ColmapScene load_colmap_impl(
             if (is_test) {
                 v.vision_mask_missing = false;
                 test_views.push_back(std::move(v));
-            } else train_views.push_back(std::move(v));
+            } else {
+                train_views.push_back(std::move(v));
+                storage.added(train_views);
+            }
         }
     }
 
@@ -2570,6 +2690,8 @@ ColmapScene load_colmap_impl(
                                 v.name.c_str());
                 continue;
             }
+            // The original mask in any stored record no longer matches this view.
+            v.stored_image.reset();
             // A full mask retained all the original pixels. Only reload data
             // if it was evicted or a wrong mask eliminated subject pixels.
             if (v.vision_mask_missing && v.image_chw.valid()) {
@@ -2582,9 +2704,15 @@ ColmapScene load_colmap_impl(
             std::printf("  [Vision] %s: %s mask, using %u interior pixels without silhouette loss\n",
                         v.name.c_str(), v.vision_mask_missing ? "full-frame" : "inconsistent", v.valid_pixels);
             build_view_mips_and_maybe_release(ctx, v, true, opts.image_cache_mb, v.gpu_image_prep);
+            storage.store(v);
         }
     }
 
+    for (const auto& v : train_views) if (v.stored_image) scene.stored_image_bytes += v.stored_image->bytes();
+    if (scene.stored_image_bytes) {
+        std::printf("  Streaming %.1f MiB of prepared training images from temporary storage\n",
+                    double(scene.stored_image_bytes) / (1 << 20));
+    }
     finalize_scene_extent(scene, std::move(train_views), std::move(test_views));
     if (!has_gravity_json && scene.gravity_view_count > 0u) {
         estimate_or_validate_world_gravity(scene);
@@ -3860,6 +3988,16 @@ static std::string json_escape_string(const std::string& s) {
 
 }  // namespace
 
+void ViewImageCache::prefetch_next_batch(const ColmapScene& scene, const std::mt19937& rng, size_t count) const {
+    if (!scene.stored_image_bytes || scene.train_views.empty()) return;
+    auto next = rng;
+    std::uniform_int_distribution<size_t> draw(0, scene.train_views.size() - 1);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& v = scene.train_views[draw(next)];
+        if (v.stored_image && !map_.contains(&v)) v.stored_image->prefetch();
+    }
+}
+
 ViewImageCache::Handle ViewImageCache::acquire_full_res(MetalContext& ctx, const ColmapView& v) {
     Handle h{};
     if (v.image_chw.valid()) {
@@ -3883,8 +4021,14 @@ ViewImageCache::Handle ViewImageCache::acquire_full_res(MetalContext& ctx, const
     }
 
     auto e = std::make_shared<Entry>();
-    decode_view_full_res(ctx, v, e->img, e->mask, e->valid_pixels, &e->has_mask, &e->depth, &e->has_depth);
-    if (std::abs(v.exif_exposure_gain - 1.0f) >= 1e-4f) {
+    if (v.stored_image) {
+        v.stored_image->read(ctx, e->img, e->mask);
+        e->valid_pixels = v.valid_pixels;
+        e->has_mask = v.has_mask;
+    } else {
+        decode_view_full_res(ctx, v, e->img, e->mask, e->valid_pixels, &e->has_mask, &e->depth, &e->has_depth);
+    }
+    if (v.apply_exif_to_pixels && std::abs(v.exif_exposure_gain - 1.0f) >= 1e-4f) {
         uint8_t lut[256];
         build_exposure_lut(v.exif_exposure_gain, lut);
         apply_lut_to_buffer(e->img, lut);
@@ -4126,6 +4270,7 @@ ExifExposureResult apply_exif_exposure_normalization(ColmapScene& scene, bool mu
         // Higher EV100 means darker capture (shorter exposure / smaller aperture / lower ISO) -> boost by 2^(EV - EV_ref).
         const float g = std::clamp(static_cast<float>(std::exp2(ev - ev_ref)), 0.35f, 2.85f);
         v.exif_exposure_gain = g;
+        v.apply_exif_to_pixels = mutate_pixels;
         min_g = std::min(min_g, g);
         max_g = std::max(max_g, g);
         if (mutate_pixels) {

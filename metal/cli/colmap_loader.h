@@ -6,6 +6,7 @@
 #include <functional>
 #include <list>
 #include <memory>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -16,6 +17,8 @@
 #include "metal/training/ppisp_state.h"
 
 namespace igs_metal {
+
+struct StoredTrainingImage;
 
 struct SilhouetteTarget {
     const MetalBuffer* mask = nullptr;
@@ -50,6 +53,7 @@ struct ColmapView {
     double fy = 0.0;
     CameraParams camera{};
     MetalBuffer image_chw;              // uint8_t [3, height, width] in [0, 255]
+    std::shared_ptr<const StoredTrainingImage> stored_image;  // Prepared full-size RGB and mask in a temporary file.
     MetalBuffer image_chw_half;         // optional 1/2-res mip for progressive training
     MetalBuffer image_chw_quarter;      // optional 1/4-res mip for progressive training
     MetalBuffer mask_chw;               // optional uint8_t [height, width] (0=ignore, 255=valid)
@@ -72,6 +76,7 @@ struct ColmapView {
     bool has_gravity = false;
     std::array<double, 3> gravity_cam{0.0, 1.0, 0.0};  // unit gravity vector in OpenCV camera frame
     float exif_exposure_gain = 1.0f;    // Wave 23: linear exposure multiplier normalized to dataset median EV100
+    bool apply_exif_to_pixels = false;  // PPISP can use the gain as a prior without changing the targets.
     bool has_color_match_lut = false;
     std::array<std::array<uint8_t, 256>, 3> color_match_lut{};
 
@@ -106,9 +111,11 @@ struct SceneLoadOptions {
     bool invert_masks = false;
     bool exif_exposure = false;         // Wave 23: normalize exposure drift using EXIF EV100 tags
     bool gpu_image_prep = true;         // Wave 25: Metal 4.1 GPU RGBA->CHW, undistortion & 2x mip gen
-    size_t image_cache_mb = 0;          // 0 = keep full-res in RAM; >0 = release full-res after mips and stream via ViewImageCache
+    size_t image_cache_mb = 0;          // 0 = automatic; >0 = explicitly re-decode full-res via ViewImageCache
     bool recover_vision_masks = false;  // Transparent object training only
     std::function<bool()> should_cancel;  // Checked between image decodes in Studio.
+    uint64_t training_image_budget_bytes = 0;  // 0 = one eighth of physical memory for COLMAP photos.
+    uint64_t temporary_disk_reserve_bytes = 10'000'000'000;
 };
 
 struct ColmapScene {
@@ -124,6 +131,7 @@ struct ColmapScene {
     size_t gravity_view_count = 0;
     std::array<double, 3> world_gravity{0.0, 1.0, 0.0};  // unit gravity vector in scene world frame
     bool has_metric_depth = false;
+    uint64_t stored_image_bytes = 0;
 };
 
 // Re-decodes (and undistorts/masks) a view's full-resolution image, optional mask, and optional depth.
@@ -137,7 +145,7 @@ void decode_view_full_res(
     MetalBuffer* out_depth = nullptr,
     bool* out_has_depth = nullptr);
 
-// Bounded LRU cache for full-resolution training/test images when image_cache_mb > 0.
+// Bounded LRU cache for prepared images on disk and explicit low-VRAM re-decoding.
 // Callers building multi-view batches should retain the returned Handle until the batch finishes.
 class ViewImageCache {
 private:
@@ -179,6 +187,7 @@ public:
     }
 
     Handle acquire_full_res(MetalContext& ctx, const ColmapView& v);
+    void prefetch_next_batch(const ColmapScene& scene, const std::mt19937& rng, size_t count) const;
 
     void get_full_res(
         MetalContext& ctx,
