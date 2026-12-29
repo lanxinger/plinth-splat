@@ -577,7 +577,8 @@ if(INSTANTGS_BUILD_STUDIO)
             OUTPUT ${_camera_outputs}
             COMMAND bash "${_camera_dir}/build_camera.sh" "${CMAKE_CURRENT_BINARY_DIR}" ${_loading_test}
             DEPENDS ${_loading_source} "${_camera_dir}/build_camera.sh" "${_camera_dir}/PlinthCamera.swift"
-                "${_camera_dir}/CameraReport.swift" "${_camera_dir}/NOTICE.md"
+                "${_camera_dir}/CameraReport.swift" "${_camera_dir}/ForegroundMask.swift" "${_camera_dir}/NOTICE.md"
+                "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-masks.patch"
                 "${_camera_dir}/DescriptorMatcher.swift" "${_camera_dir}/DescriptorMatcher.metal"
                 "${_camera_dir}/CameraSolver.swift" "${_camera_dir}/FeatureBlur.metal"
                 "${_camera_dir}/PreparationMemory.swift" "${_camera_dir}/CameraWork.swift" "${_camera_dir}/PairMatching.swift"

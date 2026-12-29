@@ -40,7 +40,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         case .da3Depth:
             return "Zero-LiDAR monocular depth supervision for regular photos and video (504px, Apache-2.0)."
         case .gossamer:
-            return "VGGT-μ camera weights for the Fast preset on 16–256 ordinary photos. Built with DINOv3."
+            return "VGGT-μ camera weights for Fast alignment on 16–256 stills, including masked turntables. Built with DINOv3."
         case .vggtmu:
             return "Hybrid rough → exact cameras up to 256 photos (100 keyframes + Vision/SfM; MIT + Meta DINOv3 License)."
         }

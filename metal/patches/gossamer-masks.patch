@@ -1,0 +1,159 @@
+--- a/Photos/PhotoFile.swift
++++ b/Photos/PhotoFile.swift
+@@ -22,6 +22,7 @@
+
+     /// The photo, or the movie it is a frame of.
+     public let url: URL
++    var foregroundMask: PlinthForegroundMask.Source?
+     /// Where in the movie the frame is.
+     public let time: CMTime?
+     /// Which part of a panorama or fisheye photo this is, if it is one.
+--- a/Photos/ImageProcessor.swift
++++ b/Photos/ImageProcessor.swift
+@@ -6,6 +6,7 @@
+ public struct PixelImage: @unchecked Sendable { // Never written after processing.
+     let pixels: MTLBuffer
+     public let width, height: Int
++    var foregroundMask: PlinthForegroundMask?
+
+     /// A copy on the CPU.
+     public var photo: Photo { Photo(width: width, height: height, rgba: pixels.array(of: UInt8.self, count: width * height * 4)) }
+--- a/Photos/PhotoSet.swift
++++ b/Photos/PhotoSet.swift
+@@ -35,7 +35,7 @@
+     }
+
+     /// Calls `body` with a few finished images at a time, in order. `lens` tells the lens of fisheye photos, if it is known better than at first.
+-    func process(_ photos: [Int], lens: (Int) -> Fisheye? = { _ in nil }, _ request: (Int) -> (view: ImageProcessor.View, width: Int, height: Int),
++    func process(_ photos: [Int], forFeatures: Bool = false, lens: (Int) -> Fisheye? = { _ in nil }, _ request: (Int) -> (view: ImageProcessor.View, width: Int, height: Int),
+                  _ body: ([(photo: Int, image: PixelImage)]) throws -> Void) throws {
+         let atOnce = atOnce
+         for start in stride(from: 0, to: photos.count, by: atOnce) {
+@@ -43,12 +43,29 @@
+             try autoreleasepool {
+                 let batch = Array(photos[start..<min(start + atOnce, photos.count)])
+                 let decoded = try decode(batch)
+-                let images = try processor.process(zip(batch, decoded).map { i, photo in
++                var images = try processor.process(zip(batch, decoded).map { i, photo in
+                     let r = request(i)
+                     guard let cut = self.infos[i].cut, case .crop(let origin, let size) = r.view else { return (photo, r.view, r.width, r.height) }
+                     let scale = SIMD2(Float(r.width), Float(r.height)) / size
+                     return (photo, .side(cut.side, focal: cut.focal * scale, center: (cut.center - origin) * scale, lens: lens(i) ?? cut.fisheye), r.width, r.height)
+                 })
++                if batch.contains(where: { infos[$0].foregroundMask != nil }) {
++                    let sources = batch.map { infos[$0].foregroundMask }
++                    let masks = try concurrentMap(batch.count) { i in
++                        try autoreleasepool { try sources[i].map(PlinthForegroundMask.init) }
++                    }
++                    for (i, photo) in batch.enumerated() {
++                        guard let mask = masks[i] else { continue }
++                        if forFeatures {
++                            images[i].foregroundMask = mask
++                        } else if case .crop(let origin, let size) = request(photo).view {
++                            let input = images[i]
++                            mask.maskNetworkInput(input.pixels.contents().assumingMemoryBound(to: SIMD4<UInt8>.self),
++                                width: input.width, height: input.height, origin: origin, size: size,
++                                photoSize: [Float(infos[photo].width), Float(infos[photo].height)])
++                        }
++                    }
++                }
+                 try body(Array(zip(batch, images)))
+             }
+         }
+@@ -56,7 +73,7 @@
+
+     /// Whole photos, resized.
+     func resized(_ photos: [Int], longestSide limit: Int?, _ body: ([(photo: Int, image: PixelImage)]) throws -> Void) throws {
+-        try process(photos, { i in
++        try process(photos, forFeatures: true, { i in
+             let size = self.size(i, longestSide: limit)
+             return (.crop(origin: .zero, size: [Float(self.infos[i].width), Float(self.infos[i].height)]), size.width, size.height)
+         }, body)
+--- a/Refine/Features.swift
++++ b/Refine/Features.swift
+@@ -30,6 +30,9 @@
+         var level: UInt32
+
+         var size: Float { blur * Float(1 << octave) }
++        func position(zoom: Int) -> SIMD2<Float> {
++            (SIMD2(x, y) * Float(1 << octave) + 0.5) / Float(zoom)
++        }
+     }
+
+     /// Matches `Octave` in Features.metal: where the blurred versions of one image size are.
+@@ -100,7 +103,12 @@
+         }
+
+         var chosen = images.indices.map { i -> [Keypoint] in
+-            let all = found[i].array(of: Keypoint.self, count: min(Int(counts.contents().load(fromByteOffset: i * 4, as: UInt32.self)), Self.candidates))
++            var all = found[i].array(of: Keypoint.self, count: min(Int(counts.contents().load(fromByteOffset: i * 4, as: UInt32.self)), Self.candidates))
++            // Reject background extrema before they compete for the feature budget.
++            if let mask = images[i].foregroundMask {
++                let size = SIMD2(Float(images[i].width), Float(images[i].height))
++                all.removeAll { !mask.contains($0.position(zoom: zooms[i]) / size) }
++            }
+             // The GPU finds them in any order, so break ties by position to always get the same result.
+             let sorted = all.sorted { ($0.size, $0.y, $0.x) > ($1.size, $1.y, $1.x) }
+             guard sorted.count > limit else { return sorted }
+@@ -131,7 +139,7 @@
+         return images.indices.map { i in
+             var result = Features()
+             for k in chosen[i] {
+-                let unit = Float(1 << k.octave), at = SIMD2(k.x * unit + 0.5, k.y * unit + 0.5) / Float(zooms[i])
++                let at = k.position(zoom: zooms[i])
+                 result.positions.append(at)
+                 result.scales.append(k.size / Float(zooms[i]))
+                 result.colors.append(Self.color(images[i], Int(at.x), Int(at.y)))
+--- a/Photos/CameraFinder.swift
++++ b/Photos/CameraFinder.swift
+@@ -222,7 +222,8 @@
+         }
+         show(guesses, [])
+         let pairs = CameraRefiner.similar(embeddings, core: chosen, neighbors: settings.neighbors, apart: rigOf)
+-        let found = try refiner.refine(shots, prepared: prepared, pairs: pairs, bends: true, count: settings.matches, retries: settings.retries, progress: placing, watch: watch == nil ? nil : { cameras, points in
++        let found = try refiner.refine(shots, prepared: prepared, pairs: pairs, bends: true, count: settings.matches,
++            foregroundOnly: infos.allSatisfy { $0.foregroundMask != nil }, retries: settings.retries, progress: placing, watch: watch == nil ? nil : { cameras, points in
+             show(all.compactMap { i in cameras[i].map { (i, $0) } }, points)
+         }) { try photos.resized(all, longestSide: self.settings.matchingSize, $0) }
+         timings += refiner.timings
+--- a/Refine/CameraRefiner.swift
++++ b/Refine/CameraRefiner.swift
+@@ -81,7 +81,7 @@
+     /// Only `pairs` of photos are compared. `load` passes on the photos at the size of their cameras, a few at a time.
+     /// With `bends`, also finds how the lenses distort. Photos that end up apart from the rest are placed again up to `retries`
+     /// times. `watch` sees the cameras and points as they improve.
+-    func refine(_ shots: [Shot], prepared: [Features]? = nil, pairs: [(Int, Int)], bends: Bool, count: MatchCount = .fast, retries: Int = 1, progress report: @escaping (Double) throws -> Void = { _ in }, watch: (([Camera?], [ColmapScene.Point]) -> Void)? = nil,
++    func refine(_ shots: [Shot], prepared: [Features]? = nil, pairs: [(Int, Int)], bends: Bool, count: MatchCount = .fast, foregroundOnly: Bool = false, retries: Int = 1, progress report: @escaping (Double) throws -> Void = { _ in }, watch: (([Camera?], [ColmapScene.Point]) -> Void)? = nil,
+                 load: (([(photo: Int, image: PixelImage)]) throws -> Void) throws -> Void) throws -> Result {
+         let urls = shots.map(\.url), start = shots.map(\.start), lensOf = shots.map(\.lens), lensCount = lensOf.max()! + 1
+         (timings, log) = ([], [])
+@@ -398,7 +398,17 @@
+                     let camera = follow(first, v.photo, own.camera), inliers = views.count == 1 ? [own.inliers] : agreeing(camera, 4)
+                     if inliers.map(\.count).reduce(0, +) > found?.inliers.map(\.count).reduce(0, +) ?? 0 { found = (camera, inliers) }
+                 }
+-                guard let result = found, Self.turnedAway(first, result.camera, start, now) < 45 else { return nil }
++                guard let result = found else { return nil }
++                let angle = Self.turnedAway(first, result.camera, start, now)
++                guard angle.isFinite else { return nil }
++                if angle >= 45 {
++                    // A released turntable pose can contradict the network prior.
++                    // Require strong 2 px agreement with already triangulated tracks.
++                    guard foregroundOnly, now[first] == nil, views.count == 1,
++                          PlinthForegroundMask.supportsPlacement(features: views[0].details, inliers: result.inliers[0], accurate: {
++                              Self.error(result.camera, views[0].world[$0], views[0].positions[$0]) < 2
++                          }) else { return nil }
++                }
+                 // A detail matched in many photos is still only one piece of evidence.
+                 let details = zip(views, result.inliers).map { v, inliers in Set(inliers.map { v.details[$0] }).count }.reduce(0, +)
+                 let total = result.inliers.map(\.count).reduce(0, +), kept = current.map { zip($0, result.inliers).map { Set($0).intersection($1).count }.reduce(0, +) } ?? 0
+@@ -473,7 +483,9 @@
+         var dropped = try place()
+         // Two sets of photos may each be right by themselves, but not where one is in the other. Then nothing between them
+         // fits. Now that only the larger one is left, the rest can find their places in it.
+-        for _ in 0..<retries where dropped > 0 {
++        // A final solve may give an unplaced foreground view more accurate
++        // tracks, even when no further cameras were released.
++        for _ in 0..<retries where dropped > 0 || (foregroundOnly && placedCount() < shots.count) {
+             let before = (cameras, distortions, templates, isKnown, ideal, matches, tracks, glass), count = placedCount()
+             dropped = try place(beyond: count)
+             log.append("placed again: \(count) photos before, \(placedCount()) now")

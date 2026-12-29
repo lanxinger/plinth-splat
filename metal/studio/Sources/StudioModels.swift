@@ -370,10 +370,10 @@ struct PreprocessOptions {
             !sfmBlurFilter && photoMaxFrames == 0
     }
 
-    // CameraFinder expects one conventional still per image. Keep the existing
-    // rig, video and turntable pipelines, and respect explicit SfM overrides.
+    // Turntable stills supply foreground masks before solving. Videos and
+    // wide-lens rigs still need their own frame ordering and projection rules.
     func shouldTryGossamer(imageCount: Int, ordered: Bool, isWideRig: Bool) -> Bool {
-        guard !ordered, !isWideRig, !turntableMode, (3...256).contains(imageCount) else { return false }
+        guard !ordered, !isWideRig, (3...256).contains(imageCount) else { return false }
         if poseBackend == .gossamer { return true }
         return poseBackend == .auto && imageCount >= GossamerCameraReport.minimumAutomaticPhotos &&
             imagePreparationPreset == .fast &&
