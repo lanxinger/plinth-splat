@@ -93,7 +93,11 @@ cmake -S . -B build -G Ninja
 cmake --build build
 ```
 
-Built targets under `build/`:
+Native tests are off by default. CMake saves this setting for each build directory.
+To disable tests in a build that previously enabled them, run `cmake -S . -B build -DINSTANTGS_BUILD_TESTS=OFF`.
+
+The `*-test` targets below require [enabling verification suites](#running-verification-suites).
+
 - `instantgs-train` — standalone COLMAP training CLI
 - `instantgs-viewer` — native Metal viewer with zero-copy live training
 - `instantgs-spz-test` — checks SPZ v4 output against Niantic reference bytes and tests v2/v3 import without a GPU
@@ -271,7 +275,7 @@ A native macOS 27+ SwiftUI application built directly over `libinstantgs_metal.a
 
 ```bash
 cmake -S . -B build -G Ninja
-cmake --build build -j --target instantgs-studio instantgs-studio-test
+cmake --build build -j --target instantgs-studio
 open build/PlinthSplat.app
 ```
 
@@ -705,6 +709,17 @@ Turns **Plinth Splat** (`PlinthSplat.app`) into a self-contained native macOS ap
 - GitHub Actions workflow [`.github/workflows/metal-macos.yml`](../.github/workflows/metal-macos.yml) is configured for **manual `workflow_dispatch` only** due to GitHub hosted macOS arm64 runner capacity constraints.
 
 ### Running Verification Suites
+
+CI enables the native tests explicitly. To build and run them locally, use the same option.
+
+```bash
+cmake -S . -B build -G Ninja -DINSTANTGS_BUILD_TESTS=ON
+cmake --build build
+ctest --test-dir build --output-on-failure --no-tests=error
+```
+
+You can also run individual suites.
+
 ```bash
 ./build/instantgs-metal-test
 ./build/instantgs-metal-train-test
