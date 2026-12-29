@@ -113,6 +113,7 @@ CLI_STAGE="${OUT_DIR}/_cli_stage"
 rm -rf "${CLI_STAGE}"
 mkdir -p "${CLI_STAGE}/plinth-splat-v${VERSION}-macos-arm64"
 CLI_DIR="${CLI_STAGE}/plinth-splat-v${VERSION}-macos-arm64"
+cp "${ROOT_DIR}/metal/common/zstd-LICENSE.txt" "${CLI_DIR}/"
 for bin in instantgs-train instantgs-viewer instantgs-heic-extract instantgs-vision-mask instantgs-sfm-metal; do
     if [[ -f "${BUILD_DIR}/${bin}" ]]; then
         cp "${BUILD_DIR}/${bin}" "${CLI_DIR}/${bin}"

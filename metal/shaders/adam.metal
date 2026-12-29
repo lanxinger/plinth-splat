@@ -231,20 +231,21 @@ kernel void pack_sh_rest_quantized(
     device const float* sh_rest_f   [[buffer(0)]],
     device int8_t* sh_rest_q        [[buffer(1)]],
     constant uint32_t& count        [[buffer(2)]],
+    constant uint32_t& stride       [[buffer(3)]],
     uint tg_id                      [[threadgroup_position_in_grid]],
     uint lane                       [[thread_index_in_simdgroup]])
 {
     const uint32_t row0 = tg_id * uint32_t(IGS_SH_BLOCK_GAUSSIANS);
     const uint32_t p = row0 + lane;
     const bool valid = (p < count);
-    const uint64_t block_base = uint64_t(row0) * uint64_t(IGS_SH_REST_ROWS);
-    const uint64_t exp_row_base = block_base + uint64_t(IGS_SH_REST_VALUES) * uint64_t(IGS_SH_BLOCK_GAUSSIANS);
+    const uint64_t block_base = uint64_t(row0) * uint64_t(igs_sh_rows(stride));
+    const uint64_t exp_row_base = block_base + uint64_t(3u * stride) * uint64_t(IGS_SH_BLOCK_GAUSSIANS);
 
-    for (uint32_t j = 0; j < uint32_t(IGS_SH_REST_COEFFS); ++j) {
+    for (uint32_t j = 0; j < uint32_t(stride); ++j) {
         const uint64_t coeff_base = block_base + uint64_t(j * 3u) * uint64_t(IGS_SH_BLOCK_GAUSSIANS);
         for (uint32_t k = 0; k < 3u; ++k) {
             const float val = valid
-                ? sh_rest_f[uint64_t(p) * uint64_t(IGS_SH_REST_VALUES) + uint64_t(k * IGS_SH_REST_COEFFS + j)]
+                ? sh_rest_f[uint64_t(p) * uint64_t(3u * stride) + uint64_t(k * stride + j)]
                 : 0.0f;
             const float amax = simd_max(fabs(val));
             const uint32_t bits = as_type<uint32_t>(amax);

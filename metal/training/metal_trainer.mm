@@ -1,4 +1,5 @@
 #include "metal/common/exporters.h"
+#include "metal/common/sh_rest_codes.h"
 #include "metal/training/metal_trainer.h"
 #include "metal/shaders/shader_types.h"
 
@@ -629,15 +630,15 @@ void MetalTrainer::reset_optimizer() {
     const size_t p3 = static_cast<size_t>(P) * 3u * sizeof(float);
     const size_t p4 = static_cast<size_t>(P) * 4u * sizeof(float);
     const size_t p1 = static_cast<size_t>(P) * sizeof(float);
-    const size_t p45 = static_cast<size_t>(P) * IGS_SH_REST_VALUES * sizeof(float);
-    const size_t p45_m = static_cast<size_t>(P) * IGS_SH_REST_VALUES * (fp16_sh_moments_ ? sizeof(uint16_t) : sizeof(float));
+    const size_t rest_bytes = static_cast<size_t>(P) * rast_.sh_values() * sizeof(float);
+    const size_t rest_moment_bytes = static_cast<size_t>(P) * rast_.sh_values() * (fp16_sh_moments_ ? sizeof(uint16_t) : sizeof(float));
 
     zero_buffer(dev, m_means3D_, p3);   zero_buffer(dev, v_means3D_, p3);
     zero_buffer(dev, m_scales_, p3);    zero_buffer(dev, v_scales_, p3);
     zero_buffer(dev, m_rotations_, p4); zero_buffer(dev, v_rotations_, p4);
     zero_buffer(dev, m_opacities_, p1); zero_buffer(dev, v_opacities_, p1);
     zero_buffer(dev, m_sh_dc_, p3);     zero_buffer(dev, v_sh_dc_, p3);
-    zero_buffer(dev, m_sh_rest_, p45_m); zero_buffer(dev, v_sh_rest_, p45_m);
+    zero_buffer(dev, m_sh_rest_, rest_moment_bytes); zero_buffer(dev, v_sh_rest_, rest_moment_bytes);
 
     projected_grads_.resize(dev, static_cast<size_t>(P) * IGS_PROJ_GRAD_FIELDS * sizeof(float));
     grad_means3D_.resize(dev, p3);
@@ -645,7 +646,7 @@ void MetalTrainer::reset_optimizer() {
     grad_rotations_.resize(dev, p4);
     grad_opacities_.resize(dev, p1);
     grad_sh_dc_.resize(dev, p3);
-    grad_sh_rest_.resize(dev, p45);
+    grad_sh_rest_.resize(dev, rest_bytes);
 }
 
 const MetalBuffer* MetalTrainer::encode_silhouette_loss(
@@ -959,7 +960,7 @@ void MetalTrainer::apply_adam_on_encoder(void* encoder, const AdamConfig& cfg,
     }
 
     if (rast_.sh_rest_is_float() && rast_.sh_degree() > 0u && cfg.lr_sh_rest != 0.0f) {
-        const uint32_t sh_count = P * IGS_SH_REST_VALUES;
+        const uint32_t sh_count = P * rast_.sh_values();
         AdamUniforms u{};
         u.count = sh_count;
         u.step = step_;
@@ -1008,6 +1009,11 @@ TrainStepResult MetalTrainer::train_step(
     const MetalBuffer* mask_u8,
     uint32_t valid_pixels) {
     flush_async();
+    // Python can re-upload a scene with a different SH layout on the same rasterizer.
+    const size_t moment_size = fp16_sh_moments_ ? sizeof(uint16_t) : sizeof(float);
+    if (m_sh_rest_.size_bytes() != size_t(rast_.gaussian_count()) * rast_.sh_values() * moment_size) {
+        reset_optimizer();
+    }
     TrainStepResult res{};
     if (profile_stages) {
         const auto fwd_t = rast_.forward_training(cam, width, height, bg, scale_modifier, pred_chw_, true);
@@ -1129,7 +1135,7 @@ void MetalTrainer::resize_grad_buffers(uint32_t count) {
     grad_rotations_.resize(dev, P * 4u * sizeof(float));
     grad_opacities_.resize(dev, P * sizeof(float));
     grad_sh_dc_.resize(dev, P * 3u * sizeof(float));
-    grad_sh_rest_.resize(dev, P * IGS_SH_REST_VALUES * sizeof(float));
+    grad_sh_rest_.resize(dev, P * rast_.sh_values() * sizeof(float));
 }
 
 TrainStepResult MetalTrainer::train_batch_step_ex(
@@ -1527,13 +1533,13 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
 
     flush_async();
     void* dev = ctx_.mtl_device();
-    const uint32_t c3 = P * 3u, c4 = P * 4u, c1 = P, c45 = P * IGS_SH_REST_VALUES;
+    const uint32_t c3 = P * 3u, c4 = P * 4u, c1 = P, rest_count = P * rast_.sh_values();
     acc_xyz_.resize(dev, size_t(c3) * sizeof(float));
     acc_sc_.resize(dev, size_t(c3) * sizeof(float));
     acc_rot_.resize(dev, size_t(c4) * sizeof(float));
     acc_op_.resize(dev, size_t(c1) * sizeof(float));
     acc_dc_.resize(dev, size_t(c3) * sizeof(float));
-    acc_rest_.resize(dev, size_t(c45) * sizeof(float));
+    acc_rest_.resize(dev, size_t(rest_count) * sizeof(float));
 
     const float inv_B = 1.0f / float(B);
     double loss_sum = 0.0;
@@ -1646,7 +1652,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
             accum(acc_rot_, grad_rotations_, c4, false);
             accum(acc_op_, grad_opacities_, c1, false);
             accum(acc_dc_, grad_sh_dc_, c3, false);
-            accum(acc_rest_, grad_sh_rest_, c45, false);
+            accum(acc_rest_, grad_sh_rest_, rest_count, false);
         }
         if (opts.encode_step_stats) opts.encode_step_stats(enc, v, vw, vh);
         if (use_bg) encode_bilagrid_adam(enc, view_id, adam_cfg);
@@ -1683,7 +1689,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
                             n, 1, 1, 256, 1, 1, false);
     };
     scale_g(acc_xyz_, c3); scale_g(acc_sc_, c3); scale_g(acc_rot_, c4);
-    scale_g(acc_op_, c1);  scale_g(acc_dc_, c3); scale_g(acc_rest_, c45);
+    scale_g(acc_op_, c1);  scale_g(acc_dc_, c3); scale_g(acc_rest_, rest_count);
 
     std::swap(grad_means3D_, acc_xyz_);
     std::swap(grad_scales_, acc_sc_);
@@ -1762,90 +1768,40 @@ void bake_3d_filter_for_export(
     }
 }
 
-static void bake_ppisp_for_export(
-    const PpispState& ppisp,
-    MetalRasterizer& rast,
-    std::vector<float>& out_dc,
-    std::vector<float>& out_rest) {
-    out_dc.clear();
-    out_rest.clear();
-    if (!ppisp.enabled()) return;
-    const uint32_t P = rast.gaussian_count();
-    if (P == 0u) return;
-    const PpispLook look = ppisp.average_look();
-    const float* dc = rast.sh_dc_buf().data_as<float>();
-    out_dc.assign(dc, dc + size_t(P) * 3u);
-    const bool has_rest = rast.sh_rest_is_float() && rast.sh_rest_f_buf().valid() && rast.sh_degree() > 0u;
-    const uint32_t sh_dim = has_rest
-        ? (rast.sh_degree() == 1u ? 3u : (rast.sh_degree() == 2u ? 8u : 15u))
-        : 0u;
-    if (has_rest) {
-        const float* rf = rast.sh_rest_f_buf().data_as<float>();
-        out_rest.assign(rf, rf + size_t(P) * IGS_SH_REST_VALUES);
+// Keep baked geometry and colors alive for the duration of each export. A
+// training buffer can have room for SH4 before the fourth band is active.
+namespace {
+struct BakedExport {
+    ExportGaussianData data{};
+    std::vector<float> scales, opacities, dc, rest;
+
+    BakedExport(MetalRasterizer& rast, const PpispState& ppisp) {
+        bake_3d_filter_for_export(rast, scales, opacities);
+        data.count = rast.gaussian_count();
+        data.sh_degree = rast.sh_degree();
+        data.means3D = rast.means3D_buf().data_as<float>();
+        data.scales_raw = scales.empty() ? rast.scales_raw_buf().data_as<float>() : scales.data();
+        data.rotations = rast.rotations_buf().data_as<float>();
+        data.opacities = opacities.empty() ? rast.opacities_buf().data_as<float>() : opacities.data();
+        data.sh_dc = rast.sh_dc_buf().data_as<float>();
+        data.sh_rest_f = rast.export_sh_rest(rest, ppisp.enabled());
+        data.model = rast.is_2dgs() ? "2dgs" : (rast.filter_2d_var() > 0.0f ? "antialiased" : "");
+        if (!ppisp.enabled() || !data.count) return;
+        const PpispLook look = ppisp.average_look();
+        const uint32_t stride = igs_sh_stride(data.sh_degree);
+        dc.assign(data.sh_dc, data.sh_dc + size_t(data.count) * 3);
+        data.sh_dc = dc.data();
+        for (size_t i = 0; i < data.count; ++i) {
+            look.bake_gaussian_sh(dc.data() + 3 * i, rest.empty() ? nullptr : rest.data() + 3 * i * stride,
+                                  stride, igs_sh_dim(data.sh_degree));
+        }
     }
-    for (uint32_t i = 0u; i < P; ++i) {
-        look.bake_gaussian_sh(
-            out_dc.data() + size_t(i) * 3u,
-            has_rest ? (out_rest.data() + size_t(i) * IGS_SH_REST_VALUES) : nullptr,
-            IGS_SH_REST_COEFFS,
-            sh_dim);
-    }
-}
+};
+}  // namespace
 
 void MetalTrainer::export_ply(const std::string& path) const {
     flush_async();
-    const uint32_t P = rast_.gaussian_count();
-    const auto parent = std::filesystem::path(path).parent_path();
-    if (!parent.empty()) std::filesystem::create_directories(parent);
-
-    std::ofstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("Failed to open PLY for writing: " + path);
-
-    const float* xyz = rast_.means3D_buf().data_as<float>();
-    std::vector<float> dc_baked, rest_baked;
-    bake_ppisp_for_export(ppisp_, rast_, dc_baked, rest_baked);
-    const float* dc = dc_baked.empty() ? rast_.sh_dc_buf().data_as<float>() : dc_baked.data();
-    const float* rest = !rest_baked.empty()
-        ? rest_baked.data()
-        : (rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr);
-    const uint32_t eff_deg = (rest != nullptr) ? std::min(rast_.sh_degree(), 3u) : 0u;
-    const uint32_t sh_dim = (eff_deg == 0u) ? 0u : (eff_deg == 1u ? 3u : (eff_deg == 2u ? 8u : 15u));
-    const uint32_t rest_vals = 3u * sh_dim;
-
-    f << "ply\n"
-      << "format binary_little_endian 1.0\n"
-      << "element vertex " << P << "\n"
-      << "property float x\nproperty float y\nproperty float z\n"
-      << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
-    for (uint32_t i = 0; i < rest_vals; ++i) {
-        f << "property float f_rest_" << i << "\n";
-    }
-    f << "property float opacity\n"
-      << "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
-      << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
-      << "end_header\n";
-
-    std::vector<float> sc_baked, op_baked;
-    bake_3d_filter_for_export(rast_, sc_baked, op_baked);
-    const float* op = op_baked.empty() ? rast_.opacities_buf().data_as<float>() : op_baked.data();
-    const float* sc = sc_baked.empty() ? rast_.scales_raw_buf().data_as<float>() : sc_baked.data();
-    const float* rot = rast_.rotations_buf().data_as<float>();
-
-    for (uint32_t i = 0; i < P; ++i) {
-        f.write(reinterpret_cast<const char*>(xyz + 3u * i), 3u * sizeof(float));
-        f.write(reinterpret_cast<const char*>(dc + 3u * i), 3u * sizeof(float));
-        if (sh_dim > 0u) {
-            const float* g_rest = rest + size_t(IGS_SH_REST_VALUES) * i;
-            for (uint32_t ch = 0u; ch < 3u; ++ch) {
-                f.write(reinterpret_cast<const char*>(g_rest + ch * IGS_SH_REST_COEFFS),
-                        sh_dim * sizeof(float));
-            }
-        }
-        f.write(reinterpret_cast<const char*>(op + i), sizeof(float));
-        f.write(reinterpret_cast<const char*>(sc + 3u * i), 3u * sizeof(float));
-        f.write(reinterpret_cast<const char*>(rot + 4u * i), 4u * sizeof(float));
-    }
-    if (!f) throw std::runtime_error("Failed while writing PLY: " + path);
+    igs_metal::export_ply(path, BakedExport(rast_, ppisp_).data);
 }
 
 namespace {
@@ -1951,7 +1907,8 @@ void MetalTrainer::save_optimizer_state(
 
         OptimizerCheckpointHeader hdr{};
         std::memcpy(hdr.magic, "IGSO", 4);
-        hdr.version = 1u;
+        // IGSO v1 has 15 slots/channel, v2 has 24 even during the SH ramp.
+        hdr.version = rast_.sh_stride() == IGS_SH4_REST_COEFFS ? 2u : 1u;
         hdr.step = step_;
         hdr.count = P;
         hdr.fp16_sh_moments = fp16_sh_moments_ ? 1u : 0u;
@@ -1970,13 +1927,13 @@ void MetalTrainer::save_optimizer_state(
         const size_t p3 = static_cast<size_t>(P) * 3u * sizeof(float);
         const size_t p4 = static_cast<size_t>(P) * 4u * sizeof(float);
         const size_t p1 = static_cast<size_t>(P) * sizeof(float);
-        const size_t p45_m = static_cast<size_t>(P) * IGS_SH_REST_VALUES * (fp16_sh_moments_ ? sizeof(uint16_t) : sizeof(float));
+        const size_t rest_moment_bytes = static_cast<size_t>(P) * rast_.sh_values() * (fp16_sh_moments_ ? sizeof(uint16_t) : sizeof(float));
         write_buf(m_means3D_, p3);   write_buf(v_means3D_, p3);
         write_buf(m_scales_, p3);    write_buf(v_scales_, p3);
         write_buf(m_rotations_, p4); write_buf(v_rotations_, p4);
         write_buf(m_opacities_, p1); write_buf(v_opacities_, p1);
         write_buf(m_sh_dc_, p3);     write_buf(v_sh_dc_, p3);
-        write_buf(m_sh_rest_, p45_m); write_buf(v_sh_rest_, p45_m);
+        write_buf(m_sh_rest_, rest_moment_bytes); write_buf(v_sh_rest_, rest_moment_bytes);
 
         // Optional appearance or bilateral grid state tags for exact color-compensation resume.
         if (ppisp_.enabled()) {
@@ -2024,8 +1981,8 @@ void MetalTrainer::save_optimizer_state(
             f.write(reinterpret_cast<const char*>(&has_rest), sizeof(has_rest));
             write_buf(rast_.sh_dc_buf(), p3);
             if (has_rest) {
-                const size_t p45 = static_cast<size_t>(P) * IGS_SH_REST_VALUES * sizeof(float);
-                write_buf(rast_.sh_rest_f_buf(), p45);
+                const size_t rest_bytes = static_cast<size_t>(P) * rast_.sh_values() * sizeof(float);
+                write_buf(rast_.sh_rest_f_buf(), rest_bytes);
             }
         }
 
@@ -2085,17 +2042,19 @@ bool MetalTrainer::load_optimizer_state(
 
     OptimizerCheckpointHeader hdr{};
     f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!f || std::memcmp(hdr.magic, "IGSO", 4) != 0 || hdr.version != 1u) return false;
+    if (!f || std::memcmp(hdr.magic, "IGSO", 4) != 0 || (hdr.version != 1u && hdr.version != 2u)) return false;
     const uint32_t P = rast_.gaussian_count();
-    if (hdr.count != P || hdr.fp16_sh_moments > 1u || hdr.sh_degree > 3u) return false;
+    const uint32_t saved_stride = hdr.version == 2u ? IGS_SH4_REST_COEFFS : IGS_SH_REST_COEFFS;
+    if (hdr.count != P || hdr.fp16_sh_moments > 1u || hdr.sh_degree > IGS_SH_MAX_DEGREE ||
+        igs_sh_dim(hdr.sh_degree) > saved_stride) return false;
 
     const bool saved_fp16 = (hdr.fp16_sh_moments != 0u);
     const size_t p3 = static_cast<size_t>(P) * 3u * sizeof(float);
     const size_t p4 = static_cast<size_t>(P) * 4u * sizeof(float);
     const size_t p1 = static_cast<size_t>(P) * sizeof(float);
-    const size_t p45_m = static_cast<size_t>(P) * IGS_SH_REST_VALUES * (saved_fp16 ? sizeof(uint16_t) : sizeof(float));
+    const size_t rest_moment_bytes = static_cast<size_t>(P) * 3u * saved_stride * (saved_fp16 ? sizeof(uint16_t) : sizeof(float));
     const uint64_t base_payload = 2ull * (uint64_t(p3) + uint64_t(p3) + uint64_t(p4) +
-                                          uint64_t(p1) + uint64_t(p3) + uint64_t(p45_m));
+                                          uint64_t(p1) + uint64_t(p3) + uint64_t(rest_moment_bytes));
     const uint64_t expected_base = sizeof(hdr) + base_payload;
     if (total_size < expected_base) return false;
 
@@ -2233,7 +2192,7 @@ bool MetalTrainer::load_optimizer_state(
             if (!f || has_rest > 1u || count != P) return false;
             const uint64_t dc_bytes = static_cast<uint64_t>(P) * 3ull * sizeof(float);
             const uint64_t rest_bytes = has_rest
-                ? (static_cast<uint64_t>(P) * IGS_SH_REST_VALUES * sizeof(float))
+                ? (static_cast<uint64_t>(P) * 3u * saved_stride * sizeof(float))
                 : 0ull;
             const uint64_t payload = sizeof(uint32_t) + dc_bytes + rest_bytes;
             if (rem < payload) return false;
@@ -2244,7 +2203,7 @@ bool MetalTrainer::load_optimizer_state(
                 if (!f) return false;
                 if (has_rest) {
                     if (!rast_.sh_rest_is_float() || !rast_.sh_rest_f_buf().valid() ||
-                        rast_.sh_rest_f_buf().size_bytes() < rest_bytes) {
+                        rast_.sh_rest_f_buf().size_bytes() < size_t(P) * rast_.sh_values() * sizeof(float)) {
                         return false;
                     }
                     raw_rest_tmp.resize(static_cast<size_t>(rest_bytes));
@@ -2323,7 +2282,11 @@ bool MetalTrainer::load_optimizer_state(
     copy_base(m_rotations_, p4);  copy_base(v_rotations_, p4);
     copy_base(m_opacities_, p1);  copy_base(v_opacities_, p1);
     copy_base(m_sh_dc_, p3);      copy_base(v_sh_dc_, p3);
-    copy_base(m_sh_rest_, p45_m); copy_base(v_sh_rest_, p45_m);
+    for (MetalBuffer* moment : {&m_sh_rest_, &v_sh_rest_}) {
+        copy_sh_channels(moment->data(), rast_.sh_stride(), staged_base.data() + base_cursor, saved_stride,
+                         P, saved_fp16 ? sizeof(uint16_t) : sizeof(float));
+        base_cursor += rest_moment_bytes;
+    }
 
     if (has_ppisp) {
         if (!ppisp_.deserialize(ppisp_tmp.data(), ppisp_tmp.size())) return false;
@@ -2347,7 +2310,7 @@ bool MetalTrainer::load_optimizer_state(
     if (has_raw_sh) {
         std::memcpy(rast_.sh_dc_buf().data(), raw_dc_tmp.data(), raw_dc_tmp.size());
         if (has_raw_sh_rest && rast_.sh_rest_is_float() && rast_.sh_rest_f_buf().valid()) {
-            std::memcpy(rast_.sh_rest_f_buf().data(), raw_rest_tmp.data(), raw_rest_tmp.size());
+            copy_sh_channels(rast_.sh_rest_f_buf().data(), rast_.sh_stride(), raw_rest_tmp.data(), saved_stride, P);
         }
     }
     if (has_poses_v1) {
@@ -2376,63 +2339,26 @@ bool MetalTrainer::load_optimizer_state(
     if (out_compact_box_mult && std::isfinite(hdr.compact_box_mult) && hdr.compact_box_mult > 0.0f) {
         *out_compact_box_mult = hdr.compact_box_mult;
     }
-    if (out_sh_degree) *out_sh_degree = std::min(3u, hdr.sh_degree);
+    if (out_sh_degree) *out_sh_degree = std::min(rast_.sh_stride() == IGS_SH4_REST_COEFFS ? 4u : 3u, hdr.sh_degree);
     return true;
 }
 
 void MetalTrainer::export_splat(const std::string& path) const {
     flush_async();
-    std::vector<float> sc_baked, op_baked, dc_baked, rest_baked;
-    bake_3d_filter_for_export(rast_, sc_baked, op_baked);
-    bake_ppisp_for_export(ppisp_, rast_, dc_baked, rest_baked);
-    ExportGaussianData d{};
-    d.count = rast_.gaussian_count();
-    d.sh_degree = rast_.sh_degree();
-    d.means3D = rast_.means3D_buf().data_as<float>();
-    d.scales_raw = sc_baked.empty() ? rast_.scales_raw_buf().data_as<float>() : sc_baked.data();
-    d.rotations = rast_.rotations_buf().data_as<float>();
-    d.opacities = op_baked.empty() ? rast_.opacities_buf().data_as<float>() : op_baked.data();
-    d.sh_dc = dc_baked.empty() ? rast_.sh_dc_buf().data_as<float>() : dc_baked.data();
-    d.sh_rest_f = !rest_baked.empty() ? rest_baked.data() : (rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr);
-    igs_metal::export_splat(path, d);
+    igs_metal::export_splat(path, BakedExport(rast_, ppisp_).data);
 }
 
 void MetalTrainer::export_spz(const std::string& path, uint8_t fractional_bits) const {
     flush_async();
-    std::vector<float> sc_baked, op_baked, dc_baked, rest_baked;
-    bake_3d_filter_for_export(rast_, sc_baked, op_baked);
-    bake_ppisp_for_export(ppisp_, rast_, dc_baked, rest_baked);
-    ExportGaussianData d{};
-    d.count = rast_.gaussian_count();
-    d.sh_degree = rast_.sh_degree();
-    d.means3D = rast_.means3D_buf().data_as<float>();
-    d.scales_raw = sc_baked.empty() ? rast_.scales_raw_buf().data_as<float>() : sc_baked.data();
-    d.rotations = rast_.rotations_buf().data_as<float>();
-    d.opacities = op_baked.empty() ? rast_.opacities_buf().data_as<float>() : op_baked.data();
-    d.sh_dc = dc_baked.empty() ? rast_.sh_dc_buf().data_as<float>() : dc_baked.data();
-    d.sh_rest_f = !rest_baked.empty() ? rest_baked.data() : (rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr);
-    igs_metal::export_spz(path, d, fractional_bits);
+    igs_metal::export_spz(path, BakedExport(rast_, ppisp_).data, fractional_bits);
 }
 
 void MetalTrainer::export_sog(const std::string& path, uint32_t sh_palette_size) const {
     flush_async();
-    std::vector<float> sc_baked, op_baked, dc_baked, rest_baked;
-    bake_3d_filter_for_export(rast_, sc_baked, op_baked);
-    bake_ppisp_for_export(ppisp_, rast_, dc_baked, rest_baked);
-    ExportGaussianData d{};
-    d.count = rast_.gaussian_count();
-    d.sh_degree = rast_.sh_degree();
-    d.means3D = rast_.means3D_buf().data_as<float>();
-    d.scales_raw = sc_baked.empty() ? rast_.scales_raw_buf().data_as<float>() : sc_baked.data();
-    d.rotations = rast_.rotations_buf().data_as<float>();
-    d.opacities = op_baked.empty() ? rast_.opacities_buf().data_as<float>() : op_baked.data();
-    d.sh_dc = dc_baked.empty() ? rast_.sh_dc_buf().data_as<float>() : dc_baked.data();
-    d.sh_rest_f = !rest_baked.empty() ? rest_baked.data() : (rast_.sh_rest_is_float() ? rast_.sh_rest_f_buf().data_as<float>() : nullptr);
-    d.model = rast_.is_2dgs() ? "2dgs" : (rast_.filter_2d_var() > 0.0f ? "antialiased" : "");
     SogExportOptions opts{};
     opts.sh_palette_size = sh_palette_size;
     opts.gpu_ctx = &ctx_;
-    igs_metal::export_sog(path, d, opts);
+    igs_metal::export_sog(path, BakedExport(rast_, ppisp_).data, opts);
 }
 
 }  // namespace igs_metal

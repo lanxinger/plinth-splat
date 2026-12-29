@@ -27,7 +27,7 @@ For the full CLI flag reference, architecture internals, and wave-by-wave benchm
 - **2DGS Surfaces & Photo-Projected Textured Meshes**: Planar 2DGS disks (`--2dgs`), depth-normal consistency (`--lambda_normal`), order-invariant West/Welford depth-distortion regularization (`--lambda_distort`), GPU TSDF + Marching Tetrahedra extraction, Garland–Heckbert QEM decimation, and multi-view hardware-visibility photo-projected UV atlas baking to `.obj`, `.glb`, and `/usr/bin/usdchecker`-verified `.usdz`.
 - **Advanced Reconstruction Controls**: Mip-Splatting 2D/3D anti-aliasing (`--mip_splatting`), gradient-weighted 3DGS-MCMC (`--mcmc`), zero-atomic per-view 3D bilateral grid (`--bilagrid`), affine appearance compensation (`--appearance`), analytical SE(3) pose refinement (`--opt_poses`), standalone `(cx, cy)` principal-point refinement (`--opt_pp`, `--native_pp`), SO(3) gravity prior (`--gravity_reg`), final-quarter EMA averaging (`--ema_final`), linear-light Cauchy-IRLS `ColorMatch` (`--color_match`), iOS EXIF EV100 exposure compensation (`--exif_exposure`), opacity training from foreground masks (`--transparent_background`) and visual-hull filtering (`--visual_hull_cull`), checkpoint resume (`--resume` / `--save_resume`), and periodic held-out eval (`--eval_every`).
 - **Metal-Accelerated SfM, Turntable Mode & Monocular Priors**: Built-in zero-install `instantgs-sfm-metal` (wrapping `ColmapSparse.xcframework` from [`lanxinger/colmap-metal`](https://github.com/lanxinger/colmap-metal)) plus desktop `colmap-metal` `global_mapper` support, automatic SfM → neural pose fallback (**Depth Anything 3** / **VGGT-1B** on PyTorch MPS when SfM fails or registers `< 50%`, configurable via `--min-reg-frac` and `--neural-fallback-max-views`), **Turntable Mode (`--turntable`)** running foreground masking before posing (`--ImageReader.mask_path` on `colmap-metal`, feathered masked staging + original-RGB restore on `ColmapSparse` / neural pose), zero-LiDAR **Depth Anything V3** monocular depth (`pearson_disp`), and foreground auto-masking with **BiRefNet** (default) or fast **Apple Vision** (`--mask-backend vision`).
-- **Interactive MetalFX Viewer & Compact Compression**: Real-time `instantgs-viewer` with **MetalFX Spatial & Temporal** upscaling, FP16 compact inference layout (`24 B/G`, `~36–40%` less VRAM, `18%` faster real-scene frame time), split-screen Ground Truth comparison, keyframe MP4 export, interactive `Edit Scene` tools (crop, brush delete, PCA auto-level, undo/redo), and Metal GPU **PlayCanvas SOG v3** k-means & Morton decimation, **Niantic SPZ v2**, `.splat`, and `.ply` export.
+- **Interactive MetalFX Viewer & Compact Compression**: Real-time `instantgs-viewer` with **MetalFX Spatial & Temporal** upscaling, FP16 compact inference layout (`24 B/G`, `~36–40%` less VRAM, `18%` faster real-scene frame time), split-screen Ground Truth comparison, keyframe MP4 export, interactive `Edit Scene` tools (crop, brush delete, PCA auto-level, undo/redo), and Metal GPU **PlayCanvas SOG v3** k-means & Morton decimation, **SPZ v4**, `.splat`, and `.ply` export.
 
 ---
 
@@ -43,7 +43,7 @@ For the full CLI flag reference, architecture internals, and wave-by-wave benchm
 | **Record3D (`metadata` + `rgbd/`)** | Direct loader with native macOS `libcompression` LZFSE `.depth` decoding and metric point-cloud init. |
 | **COLMAP (`sparse/`)** | Binary (`.bin`) and text (`.txt`) sparse reconstructions with automatic lens undistortion (`SIMPLE_PINHOLE`, `PINHOLE`, `SIMPLE_RADIAL`, `RADIAL`, `OPENCV`, `FULL_OPENCV`, fisheye models). |
 | **Nerfstudio / ARKit `transforms.json`** | Single or paired `transforms_train.json` + `transforms_test.json` with optional `depth_file_path` and `masks/`. |
-| **Trained scenes** | Direct drag-and-drop viewing and editing of `.sog` (v2/v3), `.spz` (v2), `.splat`, `.ply`, or trained model directories. |
+| **Trained scenes** | Direct drag-and-drop viewing and editing of `.sog` (v2/v3), `.spz` (v2–v4), `.splat`, `.ply`, or trained model directories. Studio detects SH4 in SPZ, PLY and SOG files. |
 
 ---
 
@@ -64,7 +64,7 @@ Studio is a native macOS 27+ app built with SwiftUI and Metal 4.1 on top of `lib
 - **Training Quality** controls training separately with *Quick*, *Standard* and *High Quality*. Quick runs 3,000 iterations at up to half size, with a 1,600 px limit on the longer edge. The default Quick schedule stops adding splats at 500,000 and keeps larger initial point clouds intact. Choose **Image Size → Half** for the previous Quick settings. Expand **Advanced Settings** for individual camera alignment, masking, depth, color and training controls.
 - **[Hold out test photos](metal/README.md#held-out-photos)** reserves views for evaluation. Studio marks them in the grid and reports PSNR and SSIM when training finishes.
 - **Live training** shows the reconstruction in RGB or depth alongside progress, estimated time remaining, and optional **Live Charts**. Select a training photo and use **Compare Photo** (⌘G) to check the splat against the original. Drag to orbit and double-click or double-tap the viewport to reset the camera. Toggle camera positions with ⌘K, pause or resume with Space, and save a snapshot with ⇧⌘S.
-- **Ready (`Summary | Edit | Export`)**: Review test PSNR/SSIM and memory; switch seamlessly from live training into `Edit` (FP16 compact, Auto-Level, Recenter, AABB/Sphere crop, GPU Morton decimation, 10-level Undo/Redo); export **SOG v3**, **SPZ v2**, `.splat`, `.ply`, native **360° turntable MP4** (`AVAssetWriter` H.264, `720p`/`1080p`, `4s`/`6s`/`8s`), and photo-projected textured `.usdz` / `.glb` / `.obj` meshes with Quick Look preview, plus a sequential **Batch Queue** (`⇧⌘B`) for multi-folder unattended capture-to-export runs.
+- **Ready (`Summary | Edit | Export`)**: Review test PSNR/SSIM and memory; switch seamlessly from live training into `Edit` (FP16 compact, Auto-Level, Recenter, AABB/Sphere crop, GPU Morton decimation, 10-level Undo/Redo); export **SOG v3**, **SPZ v4**, `.splat`, `.ply`, native **360° turntable MP4** (`AVAssetWriter` H.264, `720p`/`1080p`, `4s`/`6s`/`8s`), and photo-projected textured `.usdz` / `.glb` / `.obj` meshes with Quick Look preview, plus a sequential **Batch Queue** (`⇧⌘B`) for multi-folder unattended capture-to-export runs.
 
 ---
 
@@ -74,7 +74,7 @@ Studio is a native macOS 27+ app built with SwiftUI and Metal 4.1 on top of `lib
 - **Toolchain**: Xcode 27+ Command Line Tools (`xcrun metal -std=metal4.1`)
 - **Dependencies**:
   ```bash
-  brew install cmake ninja glfw
+  brew install cmake ninja glfw zstd
   ```
 - **Studio camera helper** downloads and verifies a pinned Gossamer source archive on first build. Use `INSTANTGS_GOSSAMER_ARCHIVE` for an offline archive or configure with `-DINSTANTGS_BUILD_GOSSAMER=OFF` for a COLMAP-only native build. No network weights are bundled.
 - **Optional `colmap-metal`**: CMake auto-discovers `ColmapSparse.xcframework` via `-DINSTANTGS_COLMAP_SPARSE_DIR=...`, `$COLMAP_METAL_DIR`, or a local `colmap-metal` checkout and builds `instantgs-sfm-metal` (bundling `sift.metallib` and third-party notices into Studio).
@@ -105,7 +105,9 @@ open build/PlinthSplat.app
 
 ### One-command capture pipeline (`capture_to_splat.py`)
 
-Exports `.ply`, `.splat`, `.spz`, `.sog` (v3), and `.usdz` by default (pass `--no-sog` or `--no-usdz` to skip):
+For finer view-dependent color, select **SH 4** under **View-Dependent Lighting (SH)** in Studio or pass `--sh-degree 4` to the capture script. The default is SH3. See [training schedules and memory use](metal/README.md#spherical-harmonics-through-degree-4).
+
+Exports `.ply`, `.splat`, `.spz` (v4), `.sog` (v3), and `.usdz` by default (pass `--no-sog` or `--no-usdz` to skip):
 
 ```bash
 # Plinth iOS HEIC folder (auto-extracts embedded depth & gravity, runs Metal SfM, trains)
@@ -198,7 +200,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)**, macOS 27.4 / Metal 4.1. Hel
 | Training `P=100k @ 1280×720` (`train-test`) | **`3.860 ms/it`** (**`259.0 it/s`**) |
 | Metal SfM (`ColmapSparse-Metal`, 12 real `truck` images) | **12/12 views, 4,714 pts, `6.95s`** |
 | Metal SfM (`COLMAP-Metal-Global`, 12 real `truck` images) | **12/12 views, `8.27s`** |
-| Compression (`playroom`, SH3, `329,717` G) | PLY `72.78 MB` → SPZ v2 `5.55 MB` (`13.11×`) → **SOG v3 `4.92 MB` (`15.07×`, `0.92s`)** → `100k` decimated **SOG v3 `1.51 MB` (`48.74×`, `0.27s`)** |
+| Compression (`playroom`, SH3, `329,717` G) | PLY `72.78 MB` → legacy SPZ v2 `5.55 MB` (`13.11×`) → **SOG v3 `4.92 MB` (`15.07×`, `0.92s`)** → `100k` decimated **SOG v3 `1.51 MB` (`48.74×`, `0.27s`)** |
 
 See [metal/README.md](metal/README.md) for full Wave 1–20 results, ablation notes, and low-VRAM benchmarks.
 
@@ -217,7 +219,7 @@ All Apple Silicon / Metal 4.1 code lives under `metal/` (plus `CMakeLists.txt` a
 | `metal/cli/` | `instantgs-train`, `instantgs-heic-extract`, `instantgs-sfm-metal`, `sfm_refine` (in-SfM `(cx, cy)` BA & P3P retry), COLMAP/transforms/Polycam/Record3D/ARQuickScan loaders, `ColorMatch` |
 | `metal/viewer/` | Native `instantgs-viewer` with MetalFX Spatial/Temporal upscaling, live training, and `Edit Scene` |
 | `metal/studio/` | Native SwiftUI + Metal 4.1 **Plinth Splat** macOS app (`PlinthSplat.app`, `it.plinth.splat`) and Obj-C++ bridge |
-| `metal/common/` | `.sog` v3, `.spz` v2, `.splat`, quantized SH, QEM mesh decimation, photo-projected UV atlas, `.obj`/`.glb`/`.usdz` export |
+| `metal/common/` | `.sog` v3, `.spz` v4, `.splat`, quantized SH, QEM mesh decimation, photo-projected UV atlas, `.obj`/`.glb`/`.usdz` export |
 | `metal/scripts/` | `capture_to_splat.py`, `neural_pose.py`, `auto_mask.py`, `fetch_tandt_db.py`, `benchmark_scenes.py`, `train_mps.py` |
 | `metal/python/` | `instantgs_metal` package with pybind11 bindings and zero-copy PyTorch MPS autograd |
 | `metal/homebrew/` | Homebrew formula (`instantgs-metal.rb`) for macOS arm64 |
@@ -259,7 +261,7 @@ Plinth Splat started as an Apple Silicon port of [**InstantGS**](https://github.
 Additional upstream projects, papers, and inspirations integrated or referenced here:
 - [**colmap-metal**](https://github.com/lanxinger/colmap-metal) — Metal GPU SIFT + `ColmapSparse` & desktop `global_mapper` SfM
 - [**PlayCanvas SOG v3**](https://github.com/playcanvas/splat-transform) — Compressed Gaussian scene format & over-unity opacity profile
-- [**Niantic Scaniverse SPZ**](https://github.com/nianticlabs/spz) — Compact `.spz` v2 format
+- [**Niantic Labs SPZ**](https://github.com/nianticlabs/spz) — SPZ v4 export and v2–v4 import
 - [**Brush**](https://github.com/ArthurBrussee/brush) & [**Gossamer**](https://github.com/Fabric-Project/Gossamer) — Quality schedule, parallel tile slicing, UI & calibration inspirations
 - [**NVIDIA PPISP**](https://github.com/nv-tlabs/ppisp) (Apache-2.0) — Physically-based per-photo/per-lens exposure, vignetting, color homography & tone curve ISP model
 - **3D Gaussian Splatting**, **Mip-Splatting**, **2DGS**, **3DGS-MCMC**, **BilaGrid**, **Depth Anything V3**, **VGGT-1B**, **BiRefNet**, and **SAD-GS**

@@ -524,7 +524,7 @@ final class StudioViewModel: ObservableObject {
         let legacyQuick = params.preset == .quick && p.iterations == 3_000 &&
             p.qualityPreset == 0 && p.resolution == 2 && !p.useMCMC
         params.resolution = (p.usesPresetResolution ?? legacyQuick) ? params.preset.defaultResolution : p.resolution
-        params.maxSHDegree = max(0, min(3, p.maxSHDegree))
+        params.maxSHDegree = max(0, min(4, p.maxSHDegree))
         params.evalSplit = p.evalSplit
         params.progressive = p.progressive
         params.whiteBackground = p.whiteBackground
@@ -2862,7 +2862,7 @@ final class StudioViewModel: ObservableObject {
         if cfg.maxGaussians > 0 {
             log(.info, "Quick preview · up to 1,600 px on the longer edge · splat growth stops at \(cfg.maxGaussians.formatted())")
         }
-        cfg.maxSHDegree = UInt32(min(3, max(0, params.maxSHDegree)))
+        cfg.maxSHDegree = UInt32(min(4, max(0, params.maxSHDegree)))
         cfg.evalSplit = params.evalSplit
         cfg.progressive = params.progressive
         cfg.whiteBackground = params.whiteBackground
@@ -3363,7 +3363,7 @@ final class StudioViewModel: ObservableObject {
     private func resolvedExportTargets(sel: ExportJobSelection, base: String, baseDir: URL) -> [(label: String, path: String)] {
         var targets: [(String, String)] = []
         if sel.exportSOG { targets.append(("SOG v3", baseDir.appendingPathComponent("\(base).sog").path)) }
-        if sel.exportSPZ { targets.append(("SPZ v2", baseDir.appendingPathComponent("\(base).spz").path)) }
+        if sel.exportSPZ { targets.append((IGSStudioEngine.spzExportLabel, baseDir.appendingPathComponent("\(base).spz").path)) }
         if sel.exportSplat { targets.append(("SPLAT", baseDir.appendingPathComponent("\(base).splat").path)) }
         if sel.exportPLY {
             if snapshot.isLiveTraining {
@@ -3485,7 +3485,7 @@ final class StudioViewModel: ObservableObject {
             }
             if sel.exportSPZ {
                 let p = baseDir.appendingPathComponent("\(base).spz").path
-                jobs.append(("SPZ v2", {
+                jobs.append((IGSStudioEngine.spzExportLabel, {
                     try eng.exportSPZ(toPath: p, fractionalBits: UInt8(sel.spzFractionalBits), decimateCount: dec)
                 }))
             }
@@ -3537,7 +3537,7 @@ final class StudioViewModel: ObservableObject {
 
             // Formats that keep the whole splat; meshes, videos and decimated copies don't count as saved.
             let fullSplatLabels: Set<String> = dec == 0
-                ? ["SOG v3", "SPZ v2", "SPLAT", "PLY Checkpoint", "PLY"]
+                ? ["SOG v3", IGSStudioEngine.spzExportLabel, "SPLAT", "PLY Checkpoint", "PLY"]
                 : ["PLY Checkpoint", "PLY"]
             var attempted = 0
             var savedFullSplat = false

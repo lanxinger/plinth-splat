@@ -126,6 +126,7 @@ Renderer::Renderer(const ModelFolder& model, const PlyGaussians& g, int device)
     check(cudaSetDevice(device), "cudaSetDevice");
     r->device = device;
     r->P = (int)g.count;
+    if (g.sh_degree > 3) throw std::runtime_error("CUDA viewer supports SH degrees 0 through 3");
     r->degree = g.sh_degree;
     r->mult = (float)model.compact_box_mult;
     r->depth_scale = static_cast<float>(model.cameras_extent);

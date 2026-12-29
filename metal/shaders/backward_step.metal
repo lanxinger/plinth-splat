@@ -1,40 +1,4 @@
-#include "shader_types.h"
-
-constant float SH_C0 = 0.28209479177387814f;
-constant float SH_C1 = 0.4886025119029199f;
-constant float SH_C2[5] = {
-    1.0925484305920792f, -1.0925484305920792f, 0.31539156525252005f,
-    -1.0925484305920792f, 0.5462742152960396f
-};
-constant float SH_C3[7] = {
-    -0.5900435899266435f, 2.890611442640554f, -0.4570457994644658f,
-    0.3731763325901154f, -0.4570457994644658f, 1.445305721320277f,
-    -0.5900435899266435f
-};
-
-inline float3 sh_rest_coeff_quantized_bwd(device const int8_t* sh_rest, uint32_t idx, int c) {
-    const uint64_t block_first = (uint64_t(idx) / IGS_SH_BLOCK_GAUSSIANS) * IGS_SH_BLOCK_GAUSSIANS;
-    const uint64_t base = block_first * uint64_t(IGS_SH_REST_ROWS);
-    const uint64_t exp_base = base + uint64_t(IGS_SH_REST_VALUES) * IGS_SH_BLOCK_GAUSSIANS + uint64_t(c) * 4u;
-    const uint64_t coeff_base = base + uint64_t(c * 3) * IGS_SH_BLOCK_GAUSSIANS;
-    const uint32_t lane = idx & (IGS_SH_BLOCK_GAUSSIANS - 1u);
-
-    const float sr = as_type<float>((127 + int(sh_rest[exp_base + 0u])) << 23);
-    const float sg = as_type<float>((127 + int(sh_rest[exp_base + 1u])) << 23);
-    const float sb = as_type<float>((127 + int(sh_rest[exp_base + 2u])) << 23);
-    return float3(
-        float(sh_rest[coeff_base + lane * 2u]) * sr,
-        float(sh_rest[coeff_base + lane * 2u + 1u]) * sg,
-        float(sh_rest[coeff_base + uint64_t(IGS_SH_BLUE_OFFSET) + lane]) * sb);
-}
-
-inline float3 sh_rest_coeff_float_bwd(device const float* sh_rest_f, uint32_t idx, int c) {
-    const uint64_t base = uint64_t(idx) * uint64_t(IGS_SH_REST_VALUES);
-    return float3(
-        sh_rest_f[base + uint64_t(c)],
-        sh_rest_f[base + uint64_t(IGS_SH_REST_COEFFS + c)],
-        sh_rest_f[base + uint64_t(2 * IGS_SH_REST_COEFFS + c)]);
-}
+#include "spherical_harmonics.metal.h"
 
 inline float sh_basis_val(int k, float x, float y, float z, float xx, float yy, float zz, float xy, float yz, float xz) {
     switch (k) {
@@ -52,7 +16,8 @@ inline float sh_basis_val(int k, float x, float y, float z, float xx, float yy, 
         case 11: return SH_C3[3] * z * (2.0f * zz - 3.0f * xx - 3.0f * yy);
         case 12: return SH_C3[4] * x * (4.0f * zz - xx - yy);
         case 13: return SH_C3[5] * z * (xx - yy);
-        default: return SH_C3[6] * x * (xx - 3.0f * yy);
+        case 14: return SH_C3[6] * x * (xx - 3.0f * yy);
+        default: return sh4_basis(k - 15, x, y, z, xx, yy, zz);
     }
 }
 
@@ -72,7 +37,16 @@ inline float3 sh_basis_deriv(int k, float x, float y, float z, float xx, float y
         case 11: return SH_C3[3] * float3(-6.0f * xz, -6.0f * yz, 3.0f * (2.0f * zz - xx - yy));
         case 12: return SH_C3[4] * float3(4.0f * zz - 3.0f * xx - yy, -2.0f * xy, 8.0f * xz);
         case 13: return SH_C3[5] * float3(2.0f * xz, -2.0f * yz, xx - yy);
-        default: return SH_C3[6] * float3(3.0f * (xx - yy), -6.0f * xy, 0.0f);
+        case 14: return SH_C3[6] * float3(3.0f * (xx - yy), -6.0f * xy, 0.0f);
+        case 15: return SH_C4[0] * float3(y * (3.f * xx - yy), x * (xx - 3.f * yy), 0.f);
+        case 16: return SH_C4[1] * float3(6.f * x * yz, 3.f * z * (xx - yy), y * (3.f * xx - yy));
+        case 17: return SH_C4[2] * float3(y * (7.f * zz - 1.f), x * (7.f * zz - 1.f), 14.f * xy * z);
+        case 18: return SH_C4[3] * float3(0.f, z * (7.f * zz - 3.f), y * (21.f * zz - 3.f));
+        case 19: return SH_C4[4] * float3(0.f, 0.f, z * (140.f * zz - 60.f));
+        case 20: return SH_C4[5] * float3(z * (7.f * zz - 3.f), 0.f, x * (21.f * zz - 3.f));
+        case 21: return SH_C4[6] * float3(2.f * x * (7.f * zz - 1.f), -2.f * y * (7.f * zz - 1.f), 14.f * z * (xx - yy));
+        case 22: return SH_C4[7] * float3(3.f * z * (xx - yy), -6.f * xy * z, x * (xx - 3.f * yy));
+        default: return SH_C4[8] * float3(4.f * x * (xx - 3.f * yy), 4.f * y * (yy - 3.f * xx), 0.f);
     }
 }
 
@@ -107,7 +81,7 @@ kernel void backward_preprocess(
     if (idx < u.num_gaussians) {
         const uint64_t i3 = uint64_t(idx) * 3u;
         const uint64_t i4 = uint64_t(idx) * 4u;
-        const uint64_t i45 = uint64_t(idx) * uint64_t(IGS_SH_REST_VALUES);
+        const uint64_t rest_base = uint64_t(idx) * uint64_t(3u * u.sh_stride);
 
         // Zero all output gradients first.
         grad_means3D[i3] = 0.0f; grad_means3D[i3 + 1u] = 0.0f; grad_means3D[i3 + 2u] = 0.0f;
@@ -115,8 +89,8 @@ kernel void backward_preprocess(
         grad_rotations[i4] = 0.0f; grad_rotations[i4 + 1u] = 0.0f; grad_rotations[i4 + 2u] = 0.0f; grad_rotations[i4 + 3u] = 0.0f;
         grad_opacities[idx] = 0.0f;
         grad_sh_dc[i3] = 0.0f; grad_sh_dc[i3 + 1u] = 0.0f; grad_sh_dc[i3 + 2u] = 0.0f;
-        for (uint64_t k = 0; k < uint64_t(IGS_SH_REST_VALUES); ++k) {
-            grad_sh_rest[i45 + k] = 0.0f;
+        for (uint64_t k = 0; k < uint64_t(3u * u.sh_stride); ++k) {
+            grad_sh_rest[rest_base + k] = 0.0f;
         }
 
         if (visible_mask[idx] != 0u) {
@@ -155,17 +129,16 @@ kernel void backward_preprocess(
         const float xx = x * x, yy = y * y, zz = z * z;
         const float xy = x * y, yz = y * z, xz = x * z;
 
-        const int active_coeffs = (u.sh_degree == 1u) ? 3 : (u.sh_degree == 2u) ? 8 : 15;
+        const int active_coeffs = int(igs_sh_dim(u.sh_degree));
         const bool is_float = (u.sh_rest_is_float != 0u);
         float3 dL_ddir = float3(0.0f);
         for (int k = 0; k < active_coeffs; ++k) {
             const float basis = sh_basis_val(k, x, y, z, xx, yy, zz, xy, yz, xz);
-            grad_sh_rest[i45 + uint64_t(k)] = basis * dL_dRGB.x;
-            grad_sh_rest[i45 + uint64_t(IGS_SH_REST_COEFFS + k)] = basis * dL_dRGB.y;
-            grad_sh_rest[i45 + uint64_t(2 * IGS_SH_REST_COEFFS + k)] = basis * dL_dRGB.z;
+            grad_sh_rest[rest_base + uint64_t(k)] = basis * dL_dRGB.x;
+            grad_sh_rest[rest_base + uint64_t(u.sh_stride + k)] = basis * dL_dRGB.y;
+            grad_sh_rest[rest_base + uint64_t(2 * u.sh_stride + k)] = basis * dL_dRGB.z;
 
-            const float3 coeff = is_float ? sh_rest_coeff_float_bwd(sh_rest_f, idx, k)
-                                          : sh_rest_coeff_quantized_bwd(sh_rest_q, idx, k);
+            const float3 coeff = load_sh_rest(sh_rest_q, sh_rest_f, is_float, idx, k, u.sh_stride);
             dL_ddir += sh_basis_deriv(k, x, y, z, xx, yy, zz, xy, yz, xz) * dot(coeff, dL_dRGB);
         }
         dL_dmean_sh = inv_len * (dL_ddir - dot(dir, dL_ddir) * dir);

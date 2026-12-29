@@ -130,6 +130,7 @@ class CMakeBuild(build_ext):
         for so in so_files:
             shutil.copy2(so, build_pkg / so.name)
         shutil.copy2(metallib, build_pkg / metallib.name)
+        shutil.copy2(source_root / "metal/common/zstd-LICENSE.txt", build_pkg)
 
         # Ensure setuptools' expected ext_fullpath also holds the module when non-inplace.
         ext_fullpath = Path(self.get_ext_fullpath(ext.name))

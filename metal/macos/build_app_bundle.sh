@@ -24,6 +24,7 @@ mkdir -p "${MACOS}" "${RESOURCES}" "${ICONSET}"
 cp "${BUILD_DIR}/instantgs-viewer" "${MACOS}/instantgs-viewer"
 chmod +x "${MACOS}/instantgs-viewer"
 cp "${BUILD_DIR}/instantgs_metal.metallib" "${MACOS}/instantgs_metal.metallib"
+cp "${SRC_DIR}/metal/common/zstd-LICENSE.txt" "${RESOURCES}/"
 if [[ -d "${BUILD_DIR}/fonts" ]]; then
     cp -R "${BUILD_DIR}/fonts" "${RESOURCES}/fonts"
 elif [[ -d "${SRC_DIR}/viewer/third_party/inter" ]]; then

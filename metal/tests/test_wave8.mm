@@ -1020,12 +1020,14 @@ void test_7_sog_v3_roundtrip_and_v2_read(MetalContext& ctx) {
         OwnedGaussianData o3;
         load_sog(d3, o3);
         const float sig3 = 1.0f / (1.0f + std::exp(-o3.opacities[0]));
-        check(o3.count == 1u && o3.sh_degree == 3u && sig3 > 0.9999f,
+        check(o3.count == 1u && o3.sh_degree == 4u && o3.sh_rest_f.size() == 72u && sig3 > 0.9999f,
               "SOG v3 over-unity / 4-band decode failed");
-        check(std::fabs(o3.sh_rest_f[0] - 0.10f) < 1e-4f &&
-              std::fabs(o3.sh_rest_f[15] - 0.11f) < 1e-4f &&
-              std::fabs(o3.sh_rest_f[30] - 0.12f) < 1e-4f,
-              "SOG v3 4-band SH coefficient mapping failed");
+        for (size_t c = 0; c < 3; ++c) {
+            for (size_t j = 0; j < 24; ++j) {
+                check(std::fabs(o3.sh_rest_f[c * 24 + j] - (0.10f + 0.01f * c)) < 1e-4f,
+                      "SOG v3 4-band SH coefficient mapping failed");
+            }
+        }
         std::filesystem::remove_all(d3);
 
         // SOG v2 smallest-three quaternion (identity: max_comp=0 -> tag=252, rgb=128) + linear opacity.

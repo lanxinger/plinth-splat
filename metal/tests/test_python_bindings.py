@@ -490,7 +490,10 @@ def test_cpu_staging_gradient_shapes():
     cam = make_orbit_camera(0.0)
     for staging in (True, False):
         rast = igs.MetalGaussianRasterizer(force_cpu_staging=staging)
-        for op_shape, sr_shape in (((n,), (n, 3, 15)), ((n, 1), (n, 45))):
+        for op_shape, sr_shape, degree in (
+            ((n,), (n, 3, 15), 3), ((n, 1), (n, 45), 3),
+            ((n,), (n, 3, 24), 4), ((n, 1), (n, 72), 4), ((n,), (n, 3, 24), 3),
+        ):
             xyz = torch.zeros(n, 3, device="mps", requires_grad=True)
             sc = torch.full_like(xyz, -1.7, requires_grad=True)
             rot = torch.zeros(n, 4, device="mps")
@@ -499,10 +502,14 @@ def test_cpu_staging_gradient_shapes():
             op = torch.full(op_shape, 0.2, device="mps", requires_grad=True)
             dc = torch.zeros_like(xyz, requires_grad=True)
             sr = torch.zeros(sr_shape, device="mps", requires_grad=True)
-            out = rast(xyz, sc, rot, op, dc, sr, cam, 96, 64)
+            out = rast(xyz, sc, rot, op, dc, sr, cam, 96, 64, sh_degree=degree)
             out.mean().backward()
             assert op.grad.shape == op_shape
             assert sr.grad.shape == sr_shape
+            if sr.numel() == n * 72:
+                band4 = sr.grad.reshape(n, 3, 24)[:, :, 15:]
+                assert torch.isfinite(band4).all()
+                assert (band4.abs().max().item() > 0) == (degree == 4)
     print("  [PASS] Test 12 (M7 gradient shapes)         all shapes preserved")
 
 

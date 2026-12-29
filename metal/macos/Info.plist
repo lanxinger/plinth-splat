@@ -40,7 +40,7 @@
         </dict>
         <dict>
             <key>CFBundleTypeName</key>
-            <string>Scaniverse SPZ Scene</string>
+            <string>SPZ Scene</string>
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
             <key>CFBundleTypeExtensions</key>

@@ -23,6 +23,7 @@
 #include "metal/common/exporters.h"
 #include "metal/common/mesh_export.h"
 #include "metal/common/sh_rest_codes.h"
+#include "metal/common/sh_rotation.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
 #include "metal/shaders/shader_types.h"
@@ -85,7 +86,7 @@ constexpr const char* kUsage =
     "  FILE may be a model directory, .sog (v2/v3), SOG meta.json, .spz, .splat, or standalone .ply\n"
     "  Export: [--export-frames DIR] [--export-video PATH.mp4] [--num-frames N] [--video-fps F] [--keyframes PATH.json]\n"
     "Live training: instantgs-viewer --train -s SOURCE_PATH [-m OUT_MODEL] [-i images] [-r RES] "
-    "[--iterations N] [--steps-per-frame K] [--split-gt RATIO] [--eval] [--white_background] "
+    "[--iterations N] [--sh_degree D] [--steps-per-frame K] [--split-gt RATIO] [--eval] [--white_background] "
     "[--progressive|--no_progressive] [--fp32_sh_moments] "
     "[--masks DIR|none] [--alpha_masks] [--transparent_background] [--visual_hull_cull] [--invert_masks] [--no_undistort] "
     "[--appearance] [--bilagrid] [--bilagrid_lr F] [--bilagrid_tv F] "
@@ -582,122 +583,6 @@ std::array<float, 4> quat_mul_wxyz(const std::array<float, 4>& a, const float b[
     };
 }
 
-void write_binary_ply(const std::string& path, const igs_metal::OwnedGaussianData& d) {
-    const uint32_t P = d.count;
-    const bool has_rest = (d.sh_degree > 0u && !d.sh_rest_f.empty());
-    const float zeros[45] = {};
-    const auto parent = std::filesystem::path(path).parent_path();
-    if (!parent.empty()) std::filesystem::create_directories(parent);
-    std::ofstream out(path, std::ios::binary);
-    if (!out) throw std::runtime_error("Cannot open PLY for writing: " + path);
-    out << "ply\nformat binary_little_endian 1.0\nelement vertex " << P << "\n"
-        << "property float x\nproperty float y\nproperty float z\n"
-        << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
-    // Always emit 45 f_rest_* properties so viewer/model.cpp (load_ply) can reopen degree-0 exports.
-    for (uint32_t k = 0; k < 45u; ++k) out << "property float f_rest_" << k << "\n";
-    out << "property float opacity\n"
-        << "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
-        << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
-        << "end_header\n";
-    for (uint32_t i = 0; i < P; ++i) {
-        out.write(reinterpret_cast<const char*>(d.means3D.data() + 3u * i), 12);
-        out.write(reinterpret_cast<const char*>(d.sh_dc.data() + 3u * i), 12);
-        out.write(reinterpret_cast<const char*>(has_rest ? (d.sh_rest_f.data() + 45u * i) : zeros), 45 * 4);
-        out.write(reinterpret_cast<const char*>(d.opacities.data() + i), 4);
-        out.write(reinterpret_cast<const char*>(d.scales_raw.data() + 3u * i), 12);
-        out.write(reinterpret_cast<const char*>(d.rotations.data() + 4u * i), 16);
-    }
-}
-
-// Builds exact real SH band-rotation matrices M_l (D x D, row-major) matching preprocess.metal's basis:
-// rotated_c_l = M_l * orig_c_l such that dot(rotated_c_l, B_l(d')) == dot(orig_c_l, B_l(R^T * d')).
-void compute_sh_band_rotations(const double R[9], double M1[3][3], double M2[5][5], double M3[7][7]) {
-    constexpr int kSamples = 48;
-    constexpr double kGolden = 2.39996322972865332;
-    auto eval_basis = [](int deg, double x, double y, double z, double* out) {
-        static constexpr double kC2[5] = {
-            1.0925484305920792, -1.0925484305920792, 0.31539156525252005,
-            -1.0925484305920792, 0.5462742152960396
-        };
-        static constexpr double kC3[7] = {
-            -0.5900435899266435, 2.890611442640554, -0.4570457994644658,
-            0.3731763325901154, -0.4570457994644658, 1.445305721320277,
-            -0.5900435899266435
-        };
-        const double xx = x * x, yy = y * y, zz = z * z;
-        const double xy = x * y, yz = y * z, xz = x * z;
-        if (deg == 1) {
-            out[0] = -y; out[1] = z; out[2] = -x;
-        } else if (deg == 2) {
-            out[0] = kC2[0] * xy;
-            out[1] = kC2[1] * yz;
-            out[2] = kC2[2] * (2.0 * zz - xx - yy);
-            out[3] = kC2[3] * xz;
-            out[4] = kC2[4] * (xx - yy);
-        } else {
-            out[0] = kC3[0] * y * (3.0 * xx - yy);
-            out[1] = kC3[1] * xy * z;
-            out[2] = kC3[2] * y * (4.0 * zz - xx - yy);
-            out[3] = kC3[3] * z * (2.0 * zz - 3.0 * xx - 3.0 * yy);
-            out[4] = kC3[4] * x * (4.0 * zz - xx - yy);
-            out[5] = kC3[5] * z * (xx - yy);
-            out[6] = kC3[6] * x * (xx - 3.0 * yy);
-        }
-    };
-    auto solve_band = [&](int deg, int D, double* M_out) {
-        double A[kSamples][7] = {};
-        double C[kSamples][7] = {};
-        for (int s = 0; s < kSamples; ++s) {
-            const double z = 1.0 - 2.0 * (double(s) + 0.5) / double(kSamples);
-            const double r = std::sqrt(std::max(0.0, 1.0 - z * z));
-            const double th = kGolden * double(s);
-            const double x = r * std::cos(th), y = r * std::sin(th);
-            // d = R^T * d'
-            const double ox = R[0]*x + R[3]*y + R[6]*z;
-            const double oy = R[1]*x + R[4]*y + R[7]*z;
-            const double oz = R[2]*x + R[5]*y + R[8]*z;
-            eval_basis(deg, x, y, z, A[s]);
-            eval_basis(deg, ox, oy, oz, C[s]);
-        }
-        // Normal equations (A^T A) M = A^T C, solved via Gauss-Jordan elimination.
-        double aug[7][14] = {};
-        for (int i = 0; i < D; ++i) {
-            for (int j = 0; j < D; ++j) {
-                double s1 = 0.0, s2 = 0.0;
-                for (int k = 0; k < kSamples; ++k) {
-                    s1 += A[k][i] * A[k][j];
-                    s2 += A[k][i] * C[k][j];
-                }
-                aug[i][j] = s1;
-                aug[i][D + j] = s2;
-            }
-        }
-        for (int col = 0; col < D; ++col) {
-            int piv = col;
-            for (int row = col + 1; row < D; ++row) {
-                if (std::fabs(aug[row][col]) > std::fabs(aug[piv][col])) piv = row;
-            }
-            if (piv != col) {
-                for (int c = 0; c < 2 * D; ++c) std::swap(aug[col][c], aug[piv][c]);
-            }
-            const double div = aug[col][col];
-            if (std::fabs(div) < 1.0e-15) continue;
-            for (int c = 0; c < 2 * D; ++c) aug[col][c] /= div;
-            for (int row = 0; row < D; ++row) {
-                if (row == col) continue;
-                const double f = aug[row][col];
-                for (int c = 0; c < 2 * D; ++c) aug[row][c] -= f * aug[col][c];
-            }
-        }
-        for (int i = 0; i < D; ++i)
-            for (int j = 0; j < D; ++j)
-                M_out[i * D + j] = aug[i][D + j];
-    };
-    solve_band(1, 3, &M1[0][0]);
-    solve_band(2, 5, &M2[0][0]);
-    solve_band(3, 7, &M3[0][0]);
-}
-
 struct EditSnapshot {
     std::vector<uint8_t> alive;
     std::array<float, 9> rot = {1,0,0, 0,1,0, 0,0,1};
@@ -825,7 +710,8 @@ struct EditState {
         igs_metal::OwnedGaussianData out;
         const size_t n_alive = alive_count();
         out.count = static_cast<uint32_t>(n_alive);
-        const bool has_rest = (sh_degree > 0u && base_rest_f.size() >= size_t(base_count) * 45u);
+        const size_t sh_values = 3u * igs_sh_stride(sh_degree);
+        const bool has_rest = (sh_degree > 0u && base_rest_f.size() >= size_t(base_count) * sh_values);
         out.sh_degree = has_rest ? sh_degree : 0u;
         out.model = model_tag;
         out.means3D.resize(n_alive * 3u);
@@ -833,7 +719,7 @@ struct EditState {
         out.rotations.resize(n_alive * 4u);
         out.opacities.resize(n_alive);
         out.sh_dc.resize(n_alive * 3u);
-        if (has_rest) out.sh_rest_f.resize(n_alive * 45u);
+        if (has_rest) out.sh_rest_f.resize(n_alive * sh_values);
         const bool has_lin = (base_op_lin.size() == base_count);
         if (has_lin) out.opacity_linear.resize(n_alive);
 
@@ -846,10 +732,8 @@ struct EditState {
         // requires R_std(q') = R_world * R_std(q) -> q' = mat3_to_quat_std(R_world) * q.
         const auto qR = mat3_to_quat_std(Rd);
         const bool is_rot = (std::fabs(R[0] - 1.0f) > 1e-5f || std::fabs(R[4] - 1.0f) > 1e-5f || std::fabs(R[8] - 1.0f) > 1e-5f);
-        double M1[3][3] = {}, M2[5][5] = {}, M3[7][7] = {};
-        if (is_rot && has_rest) {
-            compute_sh_band_rotations(Rd, M1, M2, M3);
-        }
+        const igs_metal::ShRotation sh_rotation(is_rot && has_rest ? sh_degree : 0,
+            {R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8]});
 
         size_t dst = 0;
         for (uint32_t i = 0; i < base_count; ++i) {
@@ -873,39 +757,10 @@ struct EditState {
             if (has_lin) out.opacity_linear[dst] = base_op_lin[i];
             std::memcpy(out.sh_dc.data() + 3u * dst, base_dc.data() + 3u * i, 12);
             if (has_rest) {
-                const float* src_r = base_rest_f.data() + 45u * i;
-                float* dst_r = out.sh_rest_f.data() + 45u * dst;
-                if (!is_rot) {
-                    std::memcpy(dst_r, src_r, 45 * 4);
-                } else {
-                    for (int ch = 0; ch < 3; ++ch) {
-                        const float* sc = src_r + ch * 15;
-                        float* dc = dst_r + ch * 15;
-                        for (int r = 0; r < 3; ++r) {
-                            double sum = 0.0;
-                            for (int c = 0; c < 3; ++c) sum += M1[r][c] * double(sc[c]);
-                            dc[r] = static_cast<float>(sum);
-                        }
-                        if (out.sh_degree >= 2u) {
-                            for (int r = 0; r < 5; ++r) {
-                                double sum = 0.0;
-                                for (int c = 0; c < 5; ++c) sum += M2[r][c] * double(sc[3 + c]);
-                                dc[3 + r] = static_cast<float>(sum);
-                            }
-                        } else {
-                            std::memset(dc + 3, 0, 5 * 4);
-                        }
-                        if (out.sh_degree >= 3u) {
-                            for (int r = 0; r < 7; ++r) {
-                                double sum = 0.0;
-                                for (int c = 0; c < 7; ++c) sum += M3[r][c] * double(sc[8 + c]);
-                                dc[8 + r] = static_cast<float>(sum);
-                            }
-                        } else {
-                            std::memset(dc + 8, 0, 7 * 4);
-                        }
-                    }
-                }
+                const float* src_r = base_rest_f.data() + sh_values * i;
+                float* dst_r = out.sh_rest_f.data() + sh_values * dst;
+                if (is_rot) sh_rotation.apply(src_r, dst_r);
+                else std::copy_n(src_r, sh_values, dst_r);
             }
             ++dst;
         }
@@ -1080,7 +935,7 @@ StagedViewerScene stage_viewer_scene(
         build_orbit_cameras_from_points(st.ply.xyz.data(), static_cast<uint32_t>(st.ply.count), win_w, win_h, st.model);
 
         const size_t P = static_cast<size_t>(st.ply.count);
-        st.sh_q = igs_metal::quantize_sh_rest(st.ply.f_rest.data(), P);
+        st.sh_q = igs_metal::quantize_sh_rest(st.ply.f_rest.data(), P, st.ply.sh_degree);
         st.sh_degree = static_cast<uint32_t>(st.ply.sh_degree);
         st.compact_box_mult = static_cast<float>(st.model.compact_box_mult);
         st.log_msg = "InstantGS Metal Viewer loaded " + std::to_string(P) +
@@ -1094,7 +949,7 @@ StagedViewerScene stage_viewer_scene(
         }
 
         const size_t P = static_cast<size_t>(st.ply.count);
-        st.sh_q = igs_metal::quantize_sh_rest(st.ply.f_rest.data(), P);
+        st.sh_q = igs_metal::quantize_sh_rest(st.ply.f_rest.data(), P, st.ply.sh_degree);
         st.sh_degree = static_cast<uint32_t>(st.ply.sh_degree);
         st.compact_box_mult = static_cast<float>(st.model.compact_box_mult);
         st.log_msg = "InstantGS Metal Viewer loaded " + std::to_string(P) +
@@ -2191,6 +2046,8 @@ int main(int argc, char** argv) {
                 tcfg.async_pipeline = false;
             } else if (arg == "--iterations") {
                 tcfg.iterations = static_cast<uint32_t>(std::max(1, std::stoi(next())));
+            } else if (arg == "--sh_degree") {
+                tcfg.max_sh_degree = std::clamp(std::stoi(next()), 0, int(IGS_SH_MAX_DEGREE));
             } else if (arg == "--steps-per-frame") {
                 steps_per_frame = static_cast<uint32_t>(std::clamp(std::stoi(next()), 1, 16));
             } else if (arg == "--split-gt") {
@@ -3333,10 +3190,7 @@ int main(int argc, char** argv) {
                                     }
                                 }
                                 std::vector<float> init_rest;
-                                if (deg > 0u && rasterizer.sh_rest_is_float() && rasterizer.sh_rest_f_buf().valid()) {
-                                    const float* rf = rasterizer.sh_rest_f_buf().data_as<float>();
-                                    init_rest.assign(rf, rf + size_t(P) * IGS_SH_REST_VALUES);
-                                }
+                                rasterizer.export_sh_rest(init_rest, true);
                                 const std::string mtag = is_2d ? "2dgs" : (rasterizer.filter_2d_var() > 0.0f ? "antialiased" : "");
                                 const std::string src_p = model.model_path;
                                 live_session.reset();
@@ -3658,7 +3512,7 @@ int main(int argc, char** argv) {
                                     }
                                     else if (a == UiAction::EditExportSpz) igs_metal::export_spz(out_p, ed);
                                     else if (a == UiAction::EditExportSplat) igs_metal::export_splat(out_p, ed);
-                                    else write_binary_ply(out_p, comp);
+                                    else igs_metal::export_ply(out_p, ed);
                                     const double mb = double(std::filesystem::file_size(out_p)) / (1024.0 * 1024.0);
                                     char msg[96];
                                     std::snprintf(msg, sizeof(msg), "Saved %s (%.1f MB)",

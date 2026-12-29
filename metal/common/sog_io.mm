@@ -78,16 +78,6 @@ inline std::string lower_ext(const std::string& path) {
     return lower_str(std::filesystem::path(path).extension().string());
 }
 
-inline int sh_coeffs_for_bands(uint32_t bands) {
-    switch (bands) {
-        case 1: return 3;
-        case 2: return 8;
-        case 3: return 15;
-        case 4: return 24;
-        default: return 0;
-    }
-}
-
 void ensure_parent_dir(const std::string& path) {
     const auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent);
@@ -935,7 +925,7 @@ void cluster_sh_palette_gpu(MetalContext& ctx,
                             std::vector<uint32_t>& out_labels) {
     K = std::max(1u, std::min(K, P));
     out_labels.assign(P, 0u);
-    if (K == P || dim > 45 || P < 4096u) {
+    if (K == P || dim > int(IGS_SH4_REST_VALUES) || P < 4096u) {
         cluster_sh_palette(sh_interleaved, weights, P, dim, K, out_centroids, out_labels);
         return;
     }
@@ -1373,8 +1363,9 @@ void export_sog(const std::string& path, const ExportGaussianData& data, const S
     const double opacity_max = std::pow(double(max_op_byte) / 204.0, 2.0);
 
     // 6. Optional higher-order SH palette.
+    if (data.sh_degree > IGS_SH_MAX_DEGREE) throw std::invalid_argument("Unsupported SH degree");
     const uint32_t bands = (P > 0u && data.sh_degree > 0u && data.sh_rest_f != nullptr)
-        ? std::min(data.sh_degree, 3u)
+        ? data.sh_degree
         : 0u;
     uint32_t sh_k = 0u;
     std::vector<float> shn_codebook;
@@ -1382,17 +1373,18 @@ void export_sog(const std::string& path, const ExportGaussianData& data, const S
     uint32_t cent_w = 0u, cent_h = 0u;
 
     if (bands > 0u) {
-        const int sh_coeffs = sh_coeffs_for_bands(bands);
+        const int sh_coeffs = igs_sh_dim(bands);
+        const uint32_t stride = igs_sh_stride(bands);
         const int dim = 3 * sh_coeffs;
         // Build interleaved [P, 3 * sh_coeffs] matching SOG order (R coeffs, G coeffs, B coeffs).
         std::vector<float> sh_inter(size_t(P) * size_t(dim), 0.0f);
         for (uint32_t i = 0; i < P; ++i) {
-            const float* src = data.sh_rest_f + size_t(i) * IGS_SH_REST_VALUES;
+            const float* src = data.sh_rest_f + size_t(i) * 3u * stride;
             float* dst = sh_inter.data() + size_t(i) * size_t(dim);
             for (int c = 0; c < sh_coeffs; ++c) {
-                dst[0 * sh_coeffs + c] = src[0 * IGS_SH_REST_COEFFS + c];
-                dst[1 * sh_coeffs + c] = src[1 * IGS_SH_REST_COEFFS + c];
-                dst[2 * sh_coeffs + c] = src[2 * IGS_SH_REST_COEFFS + c];
+                dst[0 * sh_coeffs + c] = src[0 * stride + c];
+                dst[1 * sh_coeffs + c] = src[1 * stride + c];
+                dst[2 * sh_coeffs + c] = src[2 * stride + c];
             }
         }
 
@@ -1780,7 +1772,7 @@ void load_sog(const std::string& path, OwnedGaussianData& out) {
             std::memcpy(out.rotations.data() + p4, q4, sizeof(q4));
         }
 
-        // Optional shN (bands 1..4; InstantGS stores up to 3 bands / 15 coeffs per channel).
+        // Optional shN (bands 1..4).
         id shn_obj = meta[@"shN"];
         if ([shn_obj isKindOfClass:[NSDictionary class]]) {
             NSDictionary* shn_d = (NSDictionary*)shn_obj;
@@ -1810,8 +1802,8 @@ void load_sog(const std::string& path, OwnedGaussianData& out) {
             const RgbaImage img_c = decode_sog_image(fn_c, read_asset(fn_c));
             const RgbaImage img_l = decode_sog_image(fn_l, read_asset(fn_l));
 
-            const uint32_t file_coeffs = static_cast<uint32_t>(sh_coeffs_for_bands(bands));
-            const uint32_t load_coeffs = std::min<uint32_t>(file_coeffs, IGS_SH_REST_COEFFS);
+            const uint32_t file_coeffs = igs_sh_dim(bands);
+            const uint32_t stride = igs_sh_stride(bands);
             const uint64_t req_rows = (uint64_t(sh_count) + 63ull) / 64ull;
             const uint64_t req_w = 64ull * uint64_t(file_coeffs);
             if (uint64_t(img_l.width) * uint64_t(img_l.height) < uint64_t(P) ||
@@ -1819,8 +1811,8 @@ void load_sog(const std::string& path, OwnedGaussianData& out) {
                 throw std::runtime_error("SOG shN centroids/labels texture smaller than declared count/bands");
             }
 
-            out.sh_degree = std::min<uint32_t>(bands, 3u);
-            out.sh_rest_f.assign(size_t(P) * IGS_SH_REST_VALUES, 0.0f);
+            out.sh_degree = bands;
+            out.sh_rest_f.assign(size_t(P) * 3u * stride, 0.0f);
             for (uint32_t i = 0; i < P; ++i) {
                 const size_t p4 = size_t(i) * 4u;
                 const uint32_t lbl = uint32_t(img_l.rgba[p4 + 0])
@@ -1831,12 +1823,12 @@ void load_sog(const std::string& path, OwnedGaussianData& out) {
                 }
                 const uint32_t u0 = (lbl % 64u) * file_coeffs;
                 const uint32_t v0 = lbl / 64u;
-                float* dst = out.sh_rest_f.data() + size_t(i) * IGS_SH_REST_VALUES;
-                for (uint32_t c = 0; c < load_coeffs; ++c) {
+                float* dst = out.sh_rest_f.data() + size_t(i) * 3u * stride;
+                for (uint32_t c = 0; c < file_coeffs; ++c) {
                     const size_t cpix = (size_t(v0) * img_c.width + u0 + c) * 4u;
-                    dst[0 * IGS_SH_REST_COEFFS + c] = shn_cb[img_c.rgba[cpix + 0]];
-                    dst[1 * IGS_SH_REST_COEFFS + c] = shn_cb[img_c.rgba[cpix + 1]];
-                    dst[2 * IGS_SH_REST_COEFFS + c] = shn_cb[img_c.rgba[cpix + 2]];
+                    dst[0 * stride + c] = shn_cb[img_c.rgba[cpix + 0]];
+                    dst[1 * stride + c] = shn_cb[img_c.rgba[cpix + 1]];
+                    dst[2 * stride + c] = shn_cb[img_c.rgba[cpix + 2]];
                 }
             }
         }
@@ -1953,14 +1945,16 @@ void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, Own
     const bool has_rest = (in.sh_degree > 0u && in.sh_rest_f != nullptr);
     const bool is_2dgs = (in.model == "2dgs");
     out.count = T;
-    out.sh_degree = has_rest ? std::min(in.sh_degree, 3u) : 0u;
+    if (in.sh_degree > IGS_SH_MAX_DEGREE) throw std::invalid_argument("Unsupported SH degree");
+    out.sh_degree = has_rest ? in.sh_degree : 0u;
+    const uint32_t sh_values = 3u * igs_sh_stride(out.sh_degree);
     out.model = in.model;
     out.means3D.resize(size_t(T) * 3u);
     out.scales_raw.resize(size_t(T) * 3u);
     out.rotations.resize(size_t(T) * 4u);
     out.opacities.resize(T);
     out.sh_dc.resize(size_t(T) * 3u);
-    if (has_rest) out.sh_rest_f.assign(size_t(T) * IGS_SH_REST_VALUES, 0.0f);
+    if (has_rest) out.sh_rest_f.assign(size_t(T) * sh_values, 0.0f);
 
     if (T == P) {
         std::memcpy(out.means3D.data(), in.means3D, size_t(P) * 3u * sizeof(float));
@@ -1968,7 +1962,7 @@ void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, Own
         std::memcpy(out.rotations.data(), in.rotations, size_t(P) * 4u * sizeof(float));
         std::memcpy(out.opacities.data(), in.opacities, size_t(P) * sizeof(float));
         std::memcpy(out.sh_dc.data(), in.sh_dc, size_t(P) * 3u * sizeof(float));
-        if (has_rest) std::memcpy(out.sh_rest_f.data(), in.sh_rest_f, size_t(P) * IGS_SH_REST_VALUES * sizeof(float));
+        if (has_rest) std::memcpy(out.sh_rest_f.data(), in.sh_rest_f, size_t(P) * sh_values * sizeof(float));
         if (in.opacity_linear) out.opacity_linear.assign(in.opacity_linear, in.opacity_linear + P);
         return;
     }
@@ -1982,7 +1976,7 @@ void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, Own
         MetalBuffer in_op = ctx.make_buffer(size_t(P) * sizeof(float));
         MetalBuffer in_opl = ctx.make_buffer(in.opacity_linear ? size_t(P) * sizeof(float) : 16u);
         MetalBuffer in_dc = ctx.make_buffer(size_t(P) * 3u * sizeof(float));
-        MetalBuffer in_rst = ctx.make_buffer(has_rest ? size_t(P) * IGS_SH_REST_VALUES * sizeof(float) : 16u);
+        MetalBuffer in_rst = ctx.make_buffer(has_rest ? size_t(P) * sh_values * sizeof(float) : 16u);
 
         std::memcpy(in_means.data(), in.means3D, size_t(P) * 3u * sizeof(float));
         std::memcpy(in_sc.data(), in.scales_raw, size_t(P) * 3u * sizeof(float));
@@ -1990,7 +1984,7 @@ void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, Own
         std::memcpy(in_op.data(), in.opacities, size_t(P) * sizeof(float));
         if (in.opacity_linear) std::memcpy(in_opl.data(), in.opacity_linear, size_t(P) * sizeof(float));
         std::memcpy(in_dc.data(), in.sh_dc, size_t(P) * 3u * sizeof(float));
-        if (has_rest) std::memcpy(in_rst.data(), in.sh_rest_f, size_t(P) * IGS_SH_REST_VALUES * sizeof(float));
+        if (has_rest) std::memcpy(in_rst.data(), in.sh_rest_f, size_t(P) * sh_values * sizeof(float));
 
         const std::vector<uint32_t> order = morton_order_gpu(ctx, in.means3D, P, &in_means);
         MetalBuffer order_buf = ctx.make_buffer(size_t(P) * sizeof(uint32_t));
@@ -2002,7 +1996,7 @@ void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, Own
         MetalBuffer o_op = ctx.make_buffer(size_t(T) * sizeof(float));
         MetalBuffer o_opl = ctx.make_buffer(size_t(T) * sizeof(float));
         MetalBuffer o_dc = ctx.make_buffer(size_t(T) * 3u * sizeof(float));
-        MetalBuffer o_rst = ctx.make_buffer(has_rest ? size_t(T) * IGS_SH_REST_VALUES * sizeof(float) : 16u);
+        MetalBuffer o_rst = ctx.make_buffer(has_rest ? size_t(T) * sh_values * sizeof(float) : 16u);
         MetalBuffer any_ov = ctx.make_buffer(sizeof(uint32_t));
         any_ov.data_as<uint32_t>()[0] = 0u;
         (void)dev;
@@ -2011,6 +2005,7 @@ void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, Own
         du.num_in = P;
         du.num_out = T;
         du.has_rest = has_rest ? 1u : 0u;
+        du.sh_values = sh_values;
         du.is_2dgs = is_2dgs ? 1u : 0u;
         du.has_op_lin = in.opacity_linear ? 1u : 0u;
 
@@ -2030,7 +2025,7 @@ void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, Own
         std::memcpy(out.rotations.data(), o_rot.data(), size_t(T) * 4u * sizeof(float));
         std::memcpy(out.opacities.data(), o_op.data(), size_t(T) * sizeof(float));
         std::memcpy(out.sh_dc.data(), o_dc.data(), size_t(T) * 3u * sizeof(float));
-        if (has_rest) std::memcpy(out.sh_rest_f.data(), o_rst.data(), size_t(T) * IGS_SH_REST_VALUES * sizeof(float));
+        if (has_rest) std::memcpy(out.sh_rest_f.data(), o_rst.data(), size_t(T) * sh_values * sizeof(float));
         if (any_ov.data_as<uint32_t>()[0] != 0u) {
             out.opacity_linear.assign(o_opl.data_as<float>(), o_opl.data_as<float>() + T);
         }
@@ -2114,9 +2109,9 @@ void decimate_gaussians(const ExportGaussianData& in, uint32_t target_count, Own
             }
 
             if (has_rest) {
-                const float* src = in.sh_rest_f + size_t(g) * IGS_SH_REST_VALUES;
-                float* dst = out.sh_rest_f.data() + size_t(t) * IGS_SH_REST_VALUES;
-                for (int k = 0; k < IGS_SH_REST_VALUES; ++k) dst[k] += static_cast<float>(w * inv_w * double(src[k]));
+                const float* src = in.sh_rest_f + size_t(g) * sh_values;
+                float* dst = out.sh_rest_f.data() + size_t(t) * sh_values;
+                for (uint32_t k = 0; k < sh_values; ++k) dst[k] += static_cast<float>(w * inv_w * double(src[k]));
             }
         }
         for (int r = 0; r < 3; ++r)

@@ -21,8 +21,6 @@ namespace fs = std::filesystem;
 namespace igs {
 namespace {
 
-// GaussianModel.max_sh_degree: load_ply reads trimmed SH degrees 0..3.
-constexpr int kShDegree = 3;
 // readColmapSceneInfo's llffhold with --eval.
 constexpr int kLlffHold = 8;
 
@@ -175,8 +173,8 @@ struct PlyFile {
         }
         if (!file || file.eof()) fail_value(path, "header", "closed by end_header", "the end of the file");
         if (!stride) fail_value(path, "vertex property count", "at least 1", "0");
-        if (exponent_count >= 0 && exponent_props != 9 && exponent_props != 24 && exponent_props != 45)
-            fail_value(path, "f_rest_exponent property count", "9, 24, or 45", std::to_string(exponent_props));
+        if (exponent_count >= 0 && exponent_props != 9 && exponent_props != 24 && exponent_props != 45 && exponent_props != 72)
+            fail_value(path, "f_rest_exponent property count", "9, 24, 45, or 72", std::to_string(exponent_props));
     }
 
     Column need(const std::string& name) const {
@@ -193,14 +191,14 @@ struct PlyFile {
 
     int sh_degree() const {
         const int rest = rest_count();
-        if (rest != 0 && rest != 9 && rest != 24 && rest != 45)
-            fail_value(path, "f_rest property count", "0, 9, 24, or 45", std::to_string(rest));
+        if (rest != 0 && rest != 9 && rest != 24 && rest != 45 && rest != 72)
+            fail_value(path, "f_rest property count", "0, 9, 24, 45, or 72", std::to_string(rest));
         if (exponent_count >= 0 && exponent_props != rest)
             fail_value(path, "f_rest_exponent property count", std::to_string(rest), std::to_string(exponent_props));
         if (rest == 0) return 0;
         if (rest == 9) return 1;
         if (rest == 24) return 2;
-        return kShDegree;
+        return rest == 45 ? 3 : 4;
     }
 
     std::vector<unsigned char> read() {
@@ -284,10 +282,10 @@ PlyGaussians load_ply(const std::string& path) {
     const int rest_n = h.rest_count();
     if (rest_n == 0) {
         g.f_rest.assign(size_t(h.count) * 45, 0.f);
-    } else if (rest_n == 45) {
+    } else if (rest_n == 45 || rest_n == 72) {
         std::vector<std::string> rest;
-        rest.reserve(45);
-        for (int i = 0; i < 45; ++i) rest.push_back("f_rest_" + std::to_string(i));
+        rest.reserve(rest_n);
+        for (int i = 0; i < rest_n; ++i) rest.push_back("f_rest_" + std::to_string(i));
         gather(rest, g.f_rest, true);
     } else {
         std::vector<std::string> rest;

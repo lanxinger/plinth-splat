@@ -20,7 +20,7 @@ All Metal port code lives under `metal/` (plus `CMakeLists.txt` and ImGui's Meta
 | `metal/tests/` | Fourteen native verification & benchmark suites (Phases 1–4 + Waves 5–14) and Python/PyTorch MPS tests |
 | `metal/macos/` | Native macOS `InstantGS.app` bundle (`Info.plist`, `build_app_bundle.sh` icon generator + ad-hoc signing) |
 | `metal/studio/` | Native **SwiftUI + Metal 4.1** macOS Studio app (`PlinthSplat.app`, `it.plinth.splat`) covering the full pipeline from input ingest & DA3/video preprocessing to live training, charts, editing, and multi-format exports |
-| `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder, `.splat` / Niantic `.spz` v2 exporters & loaders, and GPU TSDF + Marching Tetrahedra `.obj` / `.glb` / `.usdz` mesh exporter |
+| `metal/common/` | Pure-C++ InstantGS block-quantized `sh_rest` encoder/decoder, `.splat` and `.spz` v4 exporters and loaders, and GPU TSDF + Marching Tetrahedra `.obj` / `.glb` / `.usdz` mesh exporter |
 | `metal/python/` | Installable package (`pyproject.toml` + `setup.py` + `README.md`) with pybind11 bindings (`_instantgs_metal`) and zero-copy PyTorch MPS `MetalGaussianRasterizer` autograd wrapper |
 | `metal/scripts/` | One-command Apple capture pipeline (`capture_to_splat.py`), selective HTTP Range dataset downloader (`fetch_tandt_db.py`), multi-scene benchmark runner (`benchmark_scenes.py`), and PyTorch MPS trainer (`train_mps.py`) |
 
@@ -72,7 +72,7 @@ Key optimizations for Apple Silicon:
   - **Zero-LiDAR monocular depth in `capture_to_splat.py`**: runs **Depth Anything V3** (`depth-anything/DA3MONO-LARGE` via CoreML `.mlpackage` or PyTorch MPS, `--mono-depth auto|on|off`, `--depth-model`, `--depth-coreml`, `--depth-batch`) when captures lack sensor depth, converts positive depth → float32 disparity `.npy`, and automatically feeds `--depths <dir> --depth_mode pearson_disp --lambda_depth <F>` into `instantgs-train`.
 - **BiRefNet foreground auto-masking (`metal/scripts/auto_mask.py`, `capture_to_splat.py`, `PlinthSplat.app`)**: generates content-hashed binary `0/255` (or `--soft`) foreground masks via `ZhengPeng7/BiRefNet`, `BiRefNet_lite`, or `BiRefNet_HR` on Apple Silicon MPS (optional CoreML `.mlpackage` via `--mask-coreml`; install MPS deps with `pip install transformers timm einops kornia`), emits canonical `.birefnet_cache_manifest.json` (`mask_map`) resolved collision-safely across COLMAP, `transforms.json`, Polycam, and Record3D loaders in `colmap_loader.mm`, and supports `--auto-mask off|on|auto`, `--mask-model`, `--mask-res`, `--mask-batch`, `--mask-threshold`, `--mask-dilate`, `--mask-erode`, `--mask-soft`, and `--invert-masks` (applied solely at train time with zero double-inversion).
 - **4× smaller training image footprint**: `ColmapView` targets and progressive mips are stored as `uint8_t` CHW and decoded on the fly in `loss_fused_l1_ssim_u8`, `eval_ssim_11x11_u8`, and `st_u8_to_f32`, unlocking full-resolution (`-r 1`, `1957×1091`) training on 24 GB unified memory.
-- **Compressed export formats**: `.splat` (32 B/Gaussian web-viewer format, importance-sorted) and Niantic Scaniverse `.spz` v2 (gzip-compressed fixed-point + bucket-quantized SH via system `libz`), both directly viewable in `instantgs-viewer`.
+- **Compressed export formats** include `.splat` (32 bytes per Gaussian, sorted by importance) and [SPZ v4](https://github.com/nianticlabs/spz#file-format) (Zstandard streams and 32-bit rotations). Studio and `instantgs-viewer` also open legacy gzip SPZ v2 and v3 files.
 
 ## Prerequisites & Build
 
@@ -80,7 +80,7 @@ Key optimizations for Apple Silicon:
 - **Toolchain**: Xcode 27+ Command Line Tools + Metal 4.1 compiler (`xcrun metal -std=metal4.1`)
 - **Dependencies** (or install directly from the included Homebrew formula):
   ```bash
-  brew install cmake ninja glfw
+  brew install cmake ninja glfw zstd
   # Or install via a local Homebrew tap using metal/homebrew/instantgs-metal.rb:
   brew tap-new --no-git local/instantgs
   cp metal/homebrew/instantgs-metal.rb "$(brew --repository local/instantgs)/Formula/"
@@ -96,9 +96,11 @@ cmake --build build
 Built targets under `build/`:
 - `instantgs-train` — standalone COLMAP training CLI
 - `instantgs-viewer` — native Metal viewer with zero-copy live training
+- `instantgs-spz-test` — checks SPZ v4 output against Niantic reference bytes and tests v2/v3 import without a GPU
 - `instantgs-metal-test` — Phase 1 scan, radix sort, SH decode, forward parity & inference benchmarks
 - `instantgs-metal-train-test` — Phase 2 loss parity, end-to-end backward FD, multi-view convergence & training benchmarks
 - `instantgs-metal-phase3-test` — Phase 3 GPU 3-NN KNN, structure tensor, prune/Morton/split invariants & dynamic training
+- `instantgs-metal-sh4-test` — SH4 color, gradients, rotation, quantization, decimation and checkpoint tests
 - `instantgs-metal-phase4-test` — Phase 4 GPU SH packer, fused loss, FP16 SH3 Adam, hardened COLMAP `.txt` mixed-res test & benchmarks
 - `instantgs-metal-wave5-test` — Wave 5 masked loss/SSIM/training, `OPENCV` undistortion + border mask, `transforms.json` + mask mips, affine appearance FD, decoupled opacity reg & low-VRAM LRU parity
 - `instantgs-metal-wave6-test` — Wave 6 Mip-Splatting 3D+2D FD & baked PLY reload, expected depth forward + 4-mode FD + mask zero-leakage, depth-supervised convergence, PNG16/NPY/PFM loader + LRU + OOB checks, and async `B=1` parity & throughput
@@ -183,9 +185,9 @@ Example:
 | `--batch_size` | auto | Fixed mini-batch size (`1..8`); overrides progressive batch schedule |
 | `--progressive` / `--no_progressive` | auto (`>= 800`) | Enable/disable `quarter -> half -> full` resolution training |
 | `--fp32_sh_moments` | off | Use FP32 instead of FP16 scaled `sh_rest` Adam moments |
-| `--sh_degree` | `3` | Maximum spherical harmonics degree (`0..3`) |
+| `--sh_degree` | `3` | Maximum spherical harmonics degree (`0..4`) |
 | `--export_splat PATH` | off | Export antimatter15 / web-viewer `.splat` (32 B/Gaussian) |
-| `--export_spz PATH` | off | Export Niantic Scaniverse `.spz` v2 (gzip via `libz`) |
+| `--export_spz PATH` | off | Export SPZ v4 (`.spz`) with Zstandard compression |
 | `--export_sog PATH` | off | Export PlayCanvas **SOG v3** (`.sog` ZIP bundle, or directory / `meta.json`; static `libwebp` lossless, ImageIO PNG fallback) |
 | `--sog_palette N` | `0` (auto) | Fixed SH palette size for `--export_sog` (`0` = exact for `P <= 1024`, up to `16384` auto, max `262144`) |
 | `--decimate N` | `0` (off) | Mass-preserving Morton-window decimation before `.sog`/`.spz`/`.splat` export (keeps full-res PLY; emits over-unity `A > 1` in `.sog` v3) |
@@ -203,6 +205,20 @@ Example:
 | `--mesh_texture` | off | Bake photo-projected UV atlas JPEG texture for `.glb`/`.usdz` |
 | `--no_photo_bake` | off | Use TSDF voxel color instead of multi-view photo projection for `--mesh_texture` |
 | `--mesh_atlas_res N` | `2048` | Square UV atlas resolution in pixels (`256..4096`) |
+
+### SPZ compatibility
+
+Studio, the viewer, the CLI and the Python bindings write [SPZ v4](https://github.com/nianticlabs/spz#file-format). Positions use 12 fractional bits by default. The exporter converts Plinth's PLY axes (right, down, forward) to SPZ's default axes (right, up, back), including rotations and spherical harmonics.
+
+Import accepts v2, v3 and v4. Plinth keeps the original axes of its v2 exports. Plinth skips vendor extensions and does not preserve them on re-export.
+
+### Spherical harmonics through degree 4
+
+Studio and the Metal viewer open SH4 automatically. SPZ v4, [SOG v3](https://developer.playcanvas.com/user-manual/gaussian-splatting/formats/sog/) and binary PLY retain all four view-dependent bands through editing and export. The classic `.splat` format stores only the base color.
+
+For new training, choose **SH 4** under **View-Dependent Lighting (SH)** or pass `--sh_degree 4` to `instantgs-train` or `instantgs-viewer --train`. SH3 remains the default. The standard 1,000-step schedule activates bands 1 through 4 at steps 150, 350, 550 and 750. The quality schedule activates the fourth band at four times the first band's step. Exports include only the active bands. Existing SH3 files have no fourth-band information to recover.
+
+SH4 stores 24 view-dependent coefficients per channel, up from 15 for SH3. The FP32 arrays use 288 bytes per splat for SH4 and 180 for SH3. The quantized Metal layout uses 75 and 47 bytes respectively, padded to groups of 32 splats. Training also allocates wider gradients and Adam moments. The legacy CUDA viewer supports SH0–3.
 
 ### Automatic image storage
 
@@ -263,7 +279,7 @@ open build/PlinthSplat.app
 - **Photo Browser** accepts unposed photos, videos (`.mov`/`.mp4`), COLMAP, Polycam, Record3D, ARKit / Nerfstudio `transforms.json`, and trained splat scenes (`.sog`/`.spz`/`.splat`/`.ply` or model folder). Click a training photo to jump to its camera. Use ⌘← and ⌘→ to step through the grid and ⌘0 for an overview.
 - **Configure** has separate controls for Image Preparation and Training Quality (*Quick*, *Standard*, *High Quality*). Advanced Settings includes camera calibration, video extraction, pose estimation, masking, depth, training, geometry and expert tuning.
 - **Working (Live Train sidebar)**: zero-copy Metal 4.1 `MTKView` viewport with clean top-right `.regularMaterial` controls (`RGB` / `Depth`, `Split GT` `⌘G`, `FP16`, `Turntable`, `Show Everything` `⌘0`, `Snapshot` `⇧⌘S`), `Shift`/right-drag pan, trackpad scroll pan & pinch zoom, WASD fly, live step checklist + ETA + metrics grid, optional SwiftUI `Charts` strip, Pause/Resume (`Space`), on-demand GPU Train/Test evaluation, and Cancel.
-- **Ready (`Summary | Edit | Export` sidebar)**: `Summary` displays Photo match / Test PSNR & SSIM / SH degree / time / memory with one-click Export, Edit Scene (seamless Live → Edit handoff baking 3D Mip & 2DGS flattening while keeping the photo browser active), and Change Settings; `Edit` exposes Splat Scale/FOV, FP16 compact (`24 B/G`), Auto-Level, Recenter, Scale/Rotate, collapsible AABB & Sphere crops, GPU Morton decimation, and 10-level Undo/Redo (`⌘Z` / `⇧⌘Z`); `Export` handles PlayCanvas **SOG v3**, Scaniverse **SPZ v2**, `.splat`, PLY/checkpoint, and photo-projected TSDF textured `.usdz` / `.glb` / `.obj` meshes with Quick Look, Reveal in Finder, and Copy Path.
+- **Ready (`Summary | Edit | Export` sidebar)**: `Summary` displays Photo match / Test PSNR & SSIM / SH degree / time / memory with one-click Export, Edit Scene (seamless Live → Edit handoff baking 3D Mip & 2DGS flattening while keeping the photo browser active), and Change Settings; `Edit` exposes Splat Scale/FOV, FP16 compact (`24 B/G`), Auto-Level, Recenter, Scale/Rotate, collapsible AABB & Sphere crops, GPU Morton decimation, and 10-level Undo/Redo (`⌘Z` / `⇧⌘Z`); `Export` handles PlayCanvas **SOG v3**, **SPZ v4**, `.splat`, PLY/checkpoint, and photo-projected TSDF textured `.usdz` / `.glb` / `.obj` meshes with Quick Look, Reveal in Finder, and Copy Path.
 
 ### Image preparation
 
@@ -368,7 +384,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)**, macOS arm64:
 | FP16 `sh_rest` Adam (SH deg 3) | `43.69 dB` (`16 KB`) vs FP32 `43.64 dB` (`33 KB`) — **50% memory savings** |
 | Zero-copy PyTorch MPS fwd+bwd (`P=100k @ 800×600`) | **`4.17 ms`** vs **`8.65 ms`** CPU-staged (**`2.07x`** speedup, `0.00e+00` img diff) |
 | GPU 11×11 SSIM evaluator (`137×99`) | `0.99284` (`9.34e-08` err vs FP64 CPU reference) |
-| `.spz` v2 round-trip (`P=4,096` SH3) | `945 KB` PLY → `117 KB` SPZ (**`8.08x`**), `34.49 dB` round-trip PSNR |
+| `.spz` v4 round-trip (`P=4,096` SH3) | `945 KB` PLY → `114 KB` SPZ (**`8.24x`**), `35.13 dB` round-trip PSNR |
 
 ### Multi-Scene Real-World Benchmarks (Tanks & Temples + Deep Blending, `-r 2 --eval`)
 Download scenes selectively via HTTP Range:
@@ -392,7 +408,7 @@ python3 metal/scripts/benchmark_scenes.py --scenes truck train playroom drjohnso
 Real-scene compressed export sizes on `truck` (`1,000` iters, `584,025` Gaussians, SH degree `3`):
 - **PLY (`point_cloud.ply`)**: **`131.45 MB`**
 - **`.splat` (web viewer, 32 B/Gaussian)**: **`17.82 MB`** (**`7.38x`** vs PLY)
-- **`.spz` (Niantic Scaniverse v2 gzip)**: **`10.09 MB`** (**`13.03x`** vs PLY)
+- **`.spz` (legacy v2 gzip)**: **`10.09 MB`** (**`13.03x`** vs PLY)
 
 ### Full-Resolution (`-r 1`, `uint8_t` Targets) Benchmarks on Apple M4 Pro (24 GB)
 Storing training images as `uint8_t` CHW (`4×` smaller) with persistent batch accumulators and automatic release of stale mips / structure-tensor maps cuts `truck -r 2` peak RSS to `5,311 MB` (`64.3 it/s`) and unlocks full-resolution `-r 1` training up to `30,000` iterations.
@@ -471,7 +487,7 @@ Measured on **Apple M4 Pro (24 GB unified memory)** (`1,000` iterations, `--eval
 
 *TSDF mesh on `playroom` (`--mesh_res 128 --mesh_views 48`): **`277,377` verts / `541,314` tris** extracted in **`0.09s`**, exported to `37.19 MB` `.usdz` (validated with Apple `/usr/bin/usdchecker`: `Success!`).*
 
-*PlayCanvas SOG v3 compression on `playroom` (`-r 2 --iterations 1000 --mip_splatting`, `323,342` Gaussians, SH deg 3): `.ply` **`72.78 MB`** → `.spz` **`5.55 MB` (`13.11×`)** → **`.sog` v3 `4.86 MB` (`14.98×` vs PLY)** in **`4.80s`** (`shN.count = 16,384`, lossless WebP via statically linked `libwebp`, zero runtime dylib deps).*
+*PlayCanvas SOG v3 compression on `playroom` (`-r 2 --iterations 1000 --mip_splatting`, `323,342` Gaussians, SH deg 3): `.ply` **`72.78 MB`** → `.spz` (legacy v2) **`5.55 MB` (`13.11×`)** → **`.sog` v3 `4.86 MB` (`14.98×` vs PLY)** in **`4.80s`** (`shN.count = 16,384`, lossless WebP via statically linked `libwebp`, zero runtime dylib deps).*
 
 ### Wave 9 Benchmarks (Zero-Atomic BilaGrid, AMX SOG v3, MCMC, Decimation & Textured USDZ)
 Measured on **Apple M4 Pro (24 GB unified memory)** (`1,000` iterations, macOS 27.4 / Metal 4.1):

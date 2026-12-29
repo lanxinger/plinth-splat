@@ -49,7 +49,7 @@ def psnr(a: torch.Tensor, b: torch.Tensor) -> float:
     return -10.0 * math.log10(mse) if mse > 0 else 99.0
 
 
-def run_synthetic(iterations: int, lambda_dssim: float):
+def run_synthetic(iterations: int, lambda_dssim: float, sh_degree: int = 3):
     assert torch.backends.mps.is_available(), "PyTorch MPS is required"
     device = torch.device("mps")
     rast = igs.MetalGaussianRasterizer()
@@ -64,11 +64,11 @@ def run_synthetic(iterations: int, lambda_dssim: float):
     rot_gt[:, 0] = 1.0
     op_gt = torch.full((P, 1), 2.5, device=device)
     dc_gt = torch.empty((P, 3), device=device).uniform_(-1.1, 1.1)
-    rest_gt = torch.empty((P, 3, 15), device=device).normal_(0.0, 0.08)
+    rest_gt = torch.empty((P, 3, 24 if sh_degree == 4 else 15), device=device).normal_(0.0, 0.08)
 
     with torch.no_grad():
         targets = [
-            rast(xyz_gt, sc_gt, rot_gt, op_gt, dc_gt, rest_gt, cam, W, H, sh_degree=3, compact_box_mult=0.5).detach()
+            rast(xyz_gt, sc_gt, rot_gt, op_gt, dc_gt, rest_gt, cam, W, H, sh_degree=sh_degree, compact_box_mult=0.5).detach()
             for cam in cams
         ]
     assert rast.last_zero_copy, "Expected zero-copy MPS path"
@@ -96,7 +96,7 @@ def run_synthetic(iterations: int, lambda_dssim: float):
         opt.param_groups[0]["lr"] = lr_xyz_init * (lr_xyz_final / lr_xyz_init) ** frac
         v = it % n_views
         opt.zero_grad()
-        pred = rast(xyz, sc, rot, op, dc, rest, cams[v], W, H, sh_degree=3, compact_box_mult=0.5)
+        pred = rast(xyz, sc, rot, op, dc, rest, cams[v], W, H, sh_degree=sh_degree, compact_box_mult=0.5)
         loss = (1.0 - lambda_dssim) * F.l1_loss(pred, targets[v]) + lambda_dssim * ssim_3x3_loss(pred, targets[v])
         loss.backward()
         opt.step()
@@ -107,7 +107,7 @@ def run_synthetic(iterations: int, lambda_dssim: float):
     elapsed = time.perf_counter() - t0
     with torch.no_grad():
         mean_psnr = sum(
-            psnr(rast(xyz, sc, rot, op, dc, rest, c, W, H, sh_degree=3, compact_box_mult=0.5), t)
+            psnr(rast(xyz, sc, rot, op, dc, rest, c, W, H, sh_degree=sh_degree, compact_box_mult=0.5), t)
             for c, t in zip(cams, targets)
         ) / n_views
     print(f"Done in {elapsed:.2f}s ({iterations / elapsed:.1f} it/s)  mean_PSNR={mean_psnr:.2f} dB  zero_copy={rast.last_zero_copy}")
@@ -115,11 +115,12 @@ def run_synthetic(iterations: int, lambda_dssim: float):
         raise SystemExit(f"Expected mean PSNR >= 32 dB, got {mean_psnr:.2f} dB")
 
 
-def run_colmap(source_path: str, model_path: str, resolution: int, iterations: int, eval_split: bool, export_spz: str | None):
+def run_colmap(source_path: str, model_path: str, resolution: int, iterations: int, eval_split: bool, export_spz: str | None, sh_degree: int = 3):
     ctx = igs.MetalContext(igs.default_metallib_path())
     rast = igs.MetalRasterizer(ctx)
     session = igs.create_live_session(
-        ctx, rast, source_path, resolution=resolution, iterations=iterations, eval_split=eval_split, progressive=True
+        ctx, rast, source_path, resolution=resolution, iterations=iterations, eval_split=eval_split, progressive=True,
+        sh_degree=sh_degree
     )
     t0 = time.perf_counter()
     while session.step(20):
@@ -143,12 +144,13 @@ def main():
     ap.add_argument("--lambda_dssim", type=float, default=0.2)
     ap.add_argument("--eval", action="store_true")
     ap.add_argument("--export_spz", default=None)
+    ap.add_argument("--sh_degree", type=int, choices=range(5), default=3)
     args = ap.parse_args()
 
     if args.synthetic or not args.source_path:
-        run_synthetic(args.iterations, args.lambda_dssim)
+        run_synthetic(args.iterations, args.lambda_dssim, args.sh_degree)
     else:
-        run_colmap(args.source_path, args.model_path, args.resolution, args.iterations, args.eval, args.export_spz)
+        run_colmap(args.source_path, args.model_path, args.resolution, args.iterations, args.eval, args.export_spz, args.sh_degree)
 
 
 if __name__ == "__main__":

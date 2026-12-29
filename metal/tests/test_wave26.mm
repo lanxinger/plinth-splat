@@ -147,25 +147,23 @@ std::array<double, 9> rot_y_t(double rad) {
 
 // ---------- Test 1: SH-trimmed PLY round-trip ----------
 void test_sh_trimmed_ply(MetalContext& ctx, const fs::path& tmp) {
-    std::printf("[Test 1] SH-trimmed PLY round-trip (deg 0..3)...\n");
+    std::printf("[Test 1] SH-trimmed PLY round-trip (deg 0..4)...\n");
     constexpr uint32_t P = 64u;
     std::vector<float> xyz(P * 3u), sc(P * 3u, -2.0f), rot(P * 4u, 0.0f), op(P, 1.0f),
-                       dc(P * 3u, 0.1f), rest(P * 45u, 0.0f);
+                       dc(P * 3u, 0.1f);
     for (uint32_t i = 0; i < P; ++i) {
         xyz[3 * i] = float(i) * 0.1f;
         rot[4 * i] = 1.0f;
-        for (uint32_t ch = 0; ch < 3u; ++ch) {
-            for (uint32_t c = 0; c < 15u; ++c) {
-                rest[size_t(i) * 45u + ch * 15u + c] = 0.001f * float(i * 100u + ch * 20u + c + 1u);
-            }
-        }
     }
 
-    const uint32_t expected_rest_props[4] = {0u, 9u, 24u, 45u};
-    const uint32_t expected_dims[4] = {0u, 3u, 8u, 15u};
+    const uint32_t expected_rest_props[5] = {0u, 9u, 24u, 45u, 72u};
+    const uint32_t expected_dims[5] = {0u, 3u, 8u, 15u, 24u};
     uint64_t prev_sz = 0u;
 
-    for (uint32_t deg = 0u; deg <= 3u; ++deg) {
+    for (uint32_t deg = 0u; deg <= 4u; ++deg) {
+        const uint32_t stride = deg == 4u ? 24u : 15u;
+        std::vector<float> rest(size_t(P) * 3 * stride);
+        for (size_t i = 0; i < rest.size(); ++i) rest[i] = 0.001f * float(i + 1);
         MetalRasterizer rast(ctx);
         GaussianScene gs{};
         gs.count = P;
@@ -208,27 +206,27 @@ void test_sh_trimmed_ply(MetalContext& ctx, const fs::path& tmp) {
         double max_err = 0.0;
         for (uint32_t i = 0; i < P; ++i) {
             for (uint32_t ch = 0; ch < 3u; ++ch) {
-                for (uint32_t c = 0; c < 15u; ++c) {
-                    const float got = loaded.sh_rest_f[size_t(i) * 45u + ch * 15u + c];
-                    const float exp_v = (c < dim) ? rest[size_t(i) * 45u + ch * 15u + c] : 0.0f;
+                for (uint32_t c = 0; c < stride; ++c) {
+                    const float got = loaded.sh_rest_f[(size_t(i) * 3 + ch) * stride + c];
+                    const float exp_v = (c < dim) ? rest[(size_t(i) * 3 + ch) * stride + c] : 0.0f;
                     max_err = std::max(max_err, std::fabs(double(got - exp_v)));
                 }
             }
         }
         check(max_err < 1.0e-6, "PLY channel-major SH round-trip error too large: " + std::to_string(max_err));
 
-        // Regression: viewer/model.cpp (igs::load_ply) must reopen SH-trimmed PLYs and expand to [P, 3, 15].
+        // Regression: viewer/model.cpp (igs::load_ply) must reopen SH-trimmed PLYs and expand to [P, 3, stride].
         const igs::PlyGaussians vply = igs::load_ply(ply_path.string());
         check(vply.count == int64_t(P), "viewer load_ply count mismatch for deg=" + std::to_string(deg));
         check(vply.sh_degree == int(deg), "viewer load_ply sh_degree mismatch for deg=" + std::to_string(deg));
-        check(vply.f_rest.size() == size_t(P) * 45u,
+        check(vply.f_rest.size() == size_t(P) * 3 * stride,
               "viewer load_ply f_rest size mismatch for deg=" + std::to_string(deg));
         double v_max_err = 0.0;
         for (uint32_t i = 0; i < P; ++i) {
             for (uint32_t ch = 0; ch < 3u; ++ch) {
-                for (uint32_t c = 0; c < 15u; ++c) {
-                    const float got = vply.f_rest[size_t(i) * 45u + ch * 15u + c];
-                    const float exp_v = (c < dim) ? rest[size_t(i) * 45u + ch * 15u + c] : 0.0f;
+                for (uint32_t c = 0; c < stride; ++c) {
+                    const float got = vply.f_rest[(size_t(i) * 3 + ch) * stride + c];
+                    const float exp_v = (c < dim) ? rest[(size_t(i) * 3 + ch) * stride + c] : 0.0f;
                     v_max_err = std::max(v_max_err, std::fabs(double(got - exp_v)));
                 }
             }

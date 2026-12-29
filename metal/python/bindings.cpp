@@ -93,22 +93,25 @@ struct PyRasterizer {
         if (sh_dc.size() != ssize_t(P) * 3)
             throw std::invalid_argument("sh_dc must have P*3 elements");
 
+        uint32_t stride = igs_sh_stride(sh_degree);
         std::vector<float> zero_rest;
         std::optional<FArray> sr_holder;
         const float* rest_ptr = nullptr;
         if (!sh_rest_obj.is_none()) {
             sr_holder.emplace(sh_rest_obj.cast<FArray>());
-            if (sr_holder->size() != ssize_t(P) * IGS_SH_REST_VALUES)
-                throw std::invalid_argument("sh_rest must have P*45 elements ([P, 3, 15] or [P, 45])");
+            if (sr_holder->size() == ssize_t(P) * IGS_SH4_REST_VALUES) stride = IGS_SH4_REST_COEFFS;
+            if (sr_holder->size() != ssize_t(P) * 3 * stride)
+                throw std::invalid_argument("sh_rest must contain 15 coefficients per channel, or 24 for SH4");
             rest_ptr = sr_holder->data();
         } else {
-            zero_rest.assign(static_cast<size_t>(P) * IGS_SH_REST_VALUES, 0.0f);
+            zero_rest.assign(static_cast<size_t>(P) * 3u * stride, 0.0f);
             rest_ptr = zero_rest.data();
         }
 
         igs_metal::GaussianScene gs{};
         gs.count = P;
         gs.sh_degree = sh_degree;
+        gs.sh_stride = stride;
         gs.compact_box_mult = compact_box_mult;
         gs.means3D = means3D.data();
         gs.scales_raw = scales.data();
@@ -166,7 +169,7 @@ struct PyRasterizer {
         grads["rotations"] = copy_arr(g_rot, {ssize_t(P), 4});
         grads["opacities"] = copy_arr(g_op, {ssize_t(P), 1});
         grads["sh_dc"] = copy_arr(g_dc, {ssize_t(P), 3});
-        grads["sh_rest"] = copy_arr(g_rest, {ssize_t(P), 3, IGS_SH_REST_COEFFS});
+        grads["sh_rest"] = copy_arr(g_rest, {ssize_t(P), 3, ssize_t(rast.sh_stride())});
         return grads;
     }
 
@@ -593,7 +596,9 @@ PYBIND11_MODULE(_instantgs_metal, m) {
              const std::string& depth_mode,
              std::optional<float> lambda_depth,
              float depth_scale,
-             bool async_pipeline) {
+             bool async_pipeline,
+             uint32_t sh_degree) {
+              if (sh_degree > IGS_SH_MAX_DEGREE) throw std::invalid_argument("sh_degree must be in 0..4");
               const float resolved_ld = lambda_depth.has_value()
                   ? std::max(0.0f, *lambda_depth)
                   : ((!depths_dir.empty() && depths_dir != "none") ? 0.1f : 0.0f);
@@ -611,6 +616,7 @@ PYBIND11_MODULE(_instantgs_metal, m) {
               auto scene = igs_metal::load_scene(ctx, source_path, opts);
               igs_metal::TrainConfig cfg{};
               cfg.iterations = iterations;
+              cfg.max_sh_degree = sh_degree;
               cfg.white_background = white_background;
               cfg.use_appearance = appearance;
               cfg.lambda_opacity_reg = lambda_opacity_reg;
@@ -645,5 +651,6 @@ PYBIND11_MODULE(_instantgs_metal, m) {
           py::arg("lambda_depth") = py::none(),
           py::arg("depth_scale") = 0.0f,
           py::arg("async_pipeline") = true,
+          py::arg("sh_degree") = 3u,
           py::keep_alive<0, 1>(), py::keep_alive<0, 2>());
 }

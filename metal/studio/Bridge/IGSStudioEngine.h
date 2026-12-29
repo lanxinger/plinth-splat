@@ -161,6 +161,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface IGSStudioEngine : NSObject
+@property (class, nonatomic, readonly) NSString *spzExportLabel;
 
 @property (nonatomic, readonly) id<MTLDevice> device;
 @property (nonatomic, readonly) id<MTLCommandQueue> commandQueue;

@@ -819,10 +819,11 @@ struct ConfigureInspectorView: View {
                 .foregroundStyle(PlinthDesign.secondaryText)
             PlinthSegmentedPicker(
                 selection: $vm.params.maxSHDegree,
-                items: [0, 1, 2, 3],
+                items: [0, 1, 2, 3, 4],
                 label: { "SH \($0)" },
                 compact: true
             )
+            .help("Choose the maximum degree for view-dependent color. SH 4 captures finer changes with viewing angle and uses 60% more memory for these coefficients than SH 3.")
 
             Toggle("Hold out test photos (every 8th)", isOn: $vm.params.evalSplit)
                 .font(PlinthDesign.bodyFont(11))

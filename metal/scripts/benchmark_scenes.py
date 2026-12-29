@@ -113,13 +113,14 @@ def _load_ply_gaussians(ply_path: str):
     rots = np.stack([data["rot_0"], data["rot_1"], data["rot_2"], data["rot_3"]], axis=1).astype(np.float32)
     ops = data["opacity"].reshape(-1, 1).astype(np.float32)
     sh_dc = np.stack([data["f_dc_0"], data["f_dc_1"], data["f_dc_2"]], axis=1).astype(np.float32)
-    rest_names = [f"f_rest_{i}" for i in range(45)]
-    if all(n in data.dtype.names for n in rest_names):
-        sh_rest = np.stack([data[n] for n in rest_names], axis=1).reshape(vertex_count, 3, 15).astype(np.float32)
-        sh_degree = 3
-    else:
-        sh_rest = None
-        sh_degree = 0
+    count = sum(name.startswith("f_rest_") for name in data.dtype.names)
+    sh_degree = {0: 0, 9: 1, 24: 2, 45: 3, 72: 4}[count]
+    sh_rest = None
+    if count:
+        stride = 24 if sh_degree == 4 else 15
+        sh_rest = np.zeros((vertex_count, 3, stride), dtype=np.float32)
+        values = np.stack([data[f"f_rest_{i}"] for i in range(count)], axis=1)
+        sh_rest[:, :, :count // 3] = values.reshape(vertex_count, 3, count // 3)
     return xyz, scales, rots, ops, sh_dc, sh_rest, sh_degree
 
 
