@@ -1281,7 +1281,8 @@ enum NativeCapturePipeline {
                             cancelToken: NativePipelineCancelToken,
                             onStatus: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
                             onProgress: ((String, Int, Int) -> Void)?,
-                            vision: (options: PreprocessOptions, output: URL)? = nil) throws -> GossamerCameraReport {
+                            vision: (options: PreprocessOptions, output: URL)? = nil,
+                            foregroundMasks: URL? = nil, invertMasks: Bool = false) throws -> GossamerCameraReport {
         let fm = FileManager.default
         let images = workDir.appendingPathComponent("images", isDirectory: true)
         let trial = workDir.appendingPathComponent("_gossamer_\(UUID().uuidString)", isDirectory: true)
@@ -1304,9 +1305,14 @@ enum NativeCapturePipeline {
             }
         }
         defer { masks?.cancelAndWait() }
+        var arguments = [images.path, model.path, trial.path, String(imageCount), "fast"]
+        if let foregroundMasks {
+            arguments += ["--masks", foregroundMasks.path]
+            if invertMasks { arguments.append("--invert-masks") }
+            onLog("[native] Using foreground masks for turntable alignment")
+        }
         onStatus("Estimating cameras with \(name)…")
-        try runAlignmentHelper(executable: executable,
-            arguments: [images.path, model.path, trial.path, String(imageCount), "fast"],
+        try runAlignmentHelper(executable: executable, arguments: arguments,
             cancelToken: cancelToken, onLog: onLog) { n in
                 onStatus("\(name) \(n)%…")
                 onProgress?(name, n, 100)
@@ -2105,10 +2111,14 @@ enum NativeCapturePipeline {
                     let overlap = preprocess.maskBackend == .appleVision && preprocess.autoMaskMode != .off
                         && (maskPath.isEmpty || maskPath == "none") && prePoseMasks == nil
                         && ProcessInfo.processInfo.physicalMemory >= 16 << 30 && !fm.fileExists(atPath: maskDir.path)
+                    guard !preprocess.turntableMode || prePoseMasks != nil else {
+                        throw NativePipelineError.message("Turntable alignment requires foreground masks")
+                    }
                     let report = try runGossamer(workDir: workDir, imageCount: nImgs, minimum: minRequired,
                                                   executable: executable, model: model, weightCheck: weightCheck, cancelToken: cancelToken,
                                                   onStatus: onStatus, onLog: onLog, onProgress: onProgress,
-                                                  vision: overlap ? (preprocess, maskDir) : nil)
+                                                  vision: overlap ? (preprocess, maskDir) : nil,
+                                                  foregroundMasks: prePoseMasks, invertMasks: invertMasks)
                     regViews = report.registered
                     usedTag = PoseBackend.alignmentName
                     onSparseSnapshot?(workDir.appendingPathComponent("sparse/0"), workDir.appendingPathComponent("images"), false)

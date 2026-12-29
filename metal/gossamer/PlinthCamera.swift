@@ -31,14 +31,23 @@ enum PlinthCamera {
     static func main() {
         do {
             let args = CommandLine.arguments
-            guard args.count == 6, let count = Int(args[4]), (3...256).contains(count),
+            guard args.count == 6 || (args.count == 8 && args[6] == "--masks") ||
+                  (args.count == 9 && args[6] == "--masks" && args[8] == "--invert-masks"),
+                  let count = Int(args[4]), (3...256).contains(count),
                   let device = MTLCreateSystemDefaultDevice() else {
                 throw GossamerError.scene("Expected images, weights, output, photo count and match mode on Apple Silicon")
             }
             let mode = MatchCount(rawValue: args[5])
-            let (infos, unreadable) = PhotoInfo.collect([URL(fileURLWithPath: args[1])], lens: .normal)
+            let (collected, unreadable) = PhotoInfo.collect([URL(fileURLWithPath: args[1])], lens: .normal)
+            var infos = collected
             guard let mode, infos.count == count, unreadable.isEmpty, Set(infos.map { $0.url.lastPathComponent }).count == count else {
                 throw GossamerError.scene("Unsupported photo set or match mode")
+            }
+            if args.count > 6 {
+                let sources = try PlinthForegroundMask.sources(for: infos.map(\.url),
+                    directory: URL(fileURLWithPath: args[7]), invert: args.count == 9)
+                for i in infos.indices { infos[i].foregroundMask = sources[i] }
+                log("GOSSAMER_MASKS foreground=\(sources.count) inverted=\(args.count == 9)")
             }
             let photos = try PhotoSet(infos, device: device)
             var settings = CameraFinder.Settings()

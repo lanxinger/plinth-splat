@@ -84,7 +84,7 @@ struct ConfigureInspectorView: View {
                                     !supportsTurntable
                                         ? "Already posed — foreground masks applied during training."
                                         : (vm.preprocess.turntableMode
-                                            ? "Masks background before estimating poses."
+                                            ? "Aligns the foreground using masks. Fast tries Metal Alignment first."
                                             : "Uses full background to align photos, then masks during training.")
                                 )
 
@@ -535,7 +535,7 @@ struct ConfigureInspectorView: View {
                     Toggle("Reuse existing cameras", isOn: $vm.preprocess.reuseReconstruction)
                     gossamerNote("Use a matching reconstruction or a previous solve from this output folder. Turn off to estimate the cameras again.")
                 }
-                gossamerNote("Fast tries \(PoseBackend.alignmentName) on 16–256 ordinary photos when its weights are installed. Otherwise it uses COLMAP. Video, turntables and wide-lens rigs keep their dedicated workflows.")
+                gossamerNote("Fast tries \(PoseBackend.alignmentName) on 16–256 stills when its weights are installed. Turntable captures use foreground masks. Video and wide-lens rigs keep their dedicated workflows.")
             }
 
             if vm.preprocess.poseBackend == .gossamer ||

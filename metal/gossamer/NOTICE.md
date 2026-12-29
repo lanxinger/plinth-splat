@@ -1,5 +1,7 @@
 # Gossamer camera helper
 
+Plinth modifies PhotoFile.swift, PhotoSet.swift, ImageProcessor.swift and Refine/Features.swift to apply foreground masks to network crops and restrict SIFT keypoint selection to the turntable subject. CameraFinder.swift and CameraRefiner.swift allow recovery of unplaced views when triangulated foreground observations strongly support a pose.
+
 Based on [Fabric-Project/Gossamer](https://github.com/Fabric-Project/Gossamer/tree/b38dd6edd212cdb245537df8596fe1f7a6bd3be8) under the included Apache License 2.0. The upstream authors retain their respective copyrights.
 
 Plinth builds a camera-only command-line entry point. Plinth changes the shader lookup in GPU.swift and PreviewScene.swift, splits a progress calculation in VGGTMu.swift for Swift type checking and retains measured feature observations in CameraRefiner.swift and ColmapScene.swift for export. Plinth adds a tiled Metal implementation in DescriptorMatcher.swift and DescriptorMatcher.metal to compute forward and reverse scores together. FeatureMatcher.swift selects this implementation when available. The MPS fallback scans each descriptor row across a SIMD group in Matching.metal. This preserves the candidate pairs, descriptor values, tie order and matching thresholds. The helper uses the original VGGT-μ inference, feature detection, placement and bundle adjustment algorithms.

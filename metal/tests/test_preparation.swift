@@ -419,8 +419,16 @@ struct PreparationTests {
         precondition(!uses(2) && uses(3) && uses(16) && uses(256) && !uses(257))
         precondition(!uses(84, ordered: true) && !uses(84, wide: true))
         p.turntableMode = true
-        precondition(!uses(84))
+        precondition(uses(3) && uses(248) && !uses(257))
+        precondition(!uses(248, ordered: true) && !uses(248, wide: true))
+        p.apply(.fast)
+        precondition(!uses(15) && uses(16) && uses(248) && uses(256) && !uses(257))
+        precondition(!p.canLimitVisionMatching(imageCount: 248, ordered: false, isWideRig: false))
         precondition(!p.canReuseReconstruction)
+        p.apply(.balanced)
+        precondition(!uses(248))
+        p.poseBackend = .colmapMetal
+        precondition(!uses(248))
 
         func accepts(_ n: Int = 95, of count: Int = 100, minimum: Int = 2, points: Int = 5000,
                      error: Double = 0.4, low: Int = 80, median: Int = 150) -> Bool {
