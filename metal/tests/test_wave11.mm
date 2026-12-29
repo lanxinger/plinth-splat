@@ -473,16 +473,24 @@ void test_2_depth_distortion_loss(MetalContext& ctx) {
     }
 }
 
-void test_mcmc_camera_passes() {
+void test_camera_passes() {
     constexpr size_t n = 7;
-    std::mt19937 rng(101), reference(101);
-    TrainingViewSampler standard;
+    TrainConfig cfg{};
+    check(cfg.view_seed(0) == 42 && cfg.view_seed(17) == 42u + 17u * 2654435761u,
+          "Default and resumed camera seeds changed");
+    cfg.training_seed = 101;
+    std::mt19937 rng(cfg.view_seed(0)), reference(101);
+    TrainingViewSampler standard(cfg.shuffle_camera_passes());
     std::uniform_int_distribution<size_t> draw(0, n - 1);
     for (int i = 0; i < 50; ++i) {
         check(standard.next(rng, n, 0) == draw(reference), "Standard camera sampling changed");
     }
 
-    TrainingViewSampler sampler(true);
+    cfg.use_mcmc = true;
+    check(cfg.shuffle_camera_passes(), "MCMC always shuffles views");
+    cfg.use_mcmc = false;
+    cfg.shuffle_views = true;
+    TrainingViewSampler sampler(cfg.shuffle_camera_passes());
     for (int level : {2, 1, 0}) {
         // Change resolution mid-pass. Even the first pass at the next level
         // must cover all cameras exactly once.
@@ -490,7 +498,7 @@ void test_mcmc_camera_passes() {
             std::array<bool, n> seen{};
             for (size_t i = 0; i < n; ++i) {
                 const auto id = sampler.next(rng, n, level);
-                check(id < n && !seen[id], "Missing or repeated camera in MCMC pass");
+                check(id < n && !seen[id], "Missing or repeated camera in shuffled pass");
                 seen[id] = true;
             }
         }
@@ -505,7 +513,7 @@ void test_mcmc_camera_passes() {
         check(rng == before && ids.size() == 3, "Read-ahead consumed the training RNG");
         for (size_t id : ids) check(id == sampler.next(rng, n, 0), "Read-ahead picked a different camera");
     }
-    check(sampler.next(rng, 1, 0) == 0 && sampler.next(rng, 1, 0) == 0, "Single-view MCMC pass failed");
+    check(sampler.next(rng, 1, 0) == 0 && sampler.next(rng, 1, 0) == 0, "Single-view shuffled pass failed");
 }
 
 // --- Test 3: Gradient-weighted 3DGS-MCMC sampling ---
@@ -780,7 +788,7 @@ int main() {
             std::printf("Running Wave 11 tests on %s\n", ctx.device_name().c_str());
             test_1_photo_projected_uv_baking(ctx);
             test_2_depth_distortion_loss(ctx);
-            test_mcmc_camera_passes();
+            test_camera_passes();
             test_3_grad_weighted_mcmc(ctx);
             test_4_da3_disparity_loader(ctx);
             std::printf("ALL WAVE 11 TESTS PASSED\n");

@@ -134,6 +134,12 @@ struct ColmapScene {
     std::array<double, 3> world_gravity{0.0, 1.0, 0.0};  // unit gravity vector in scene world frame
     bool has_metric_depth = false;
     uint64_t stored_image_bytes = 0;
+
+    // Overlapping faces rectified from one rig frame are a single observation.
+    uint32_t training_frame_id(size_t view) const {
+        const int frame = train_views[view].source_frame_id;
+        return static_cast<uint32_t>(frame < 0 ? view : train_views.size() + frame);
+    }
 };
 
 // Re-decodes (and undistorts/masks) a view's full-resolution image, optional mask, and optional depth.

@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Compare Quick strategies on the four Tanks & Temples / Deep Blending scenes."""
+import argparse
+import hashlib
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import subprocess
+import tempfile
+import time
+
+SCENES = {"Playroom": ("db", 225), "Train": ("tandt", 301),
+          "DrJohnson": ("db", 263), "Truck": ("tandt", 251)}
+# Order the switches as in quick_trial.mm.
+MODES = {"Quick": (0, 0, 0), "Shuffle": (1, 0, 0), "Prune": (0, 0.02, 0),
+         "Error": (0, 0, 1), "Combined": (1, 0.02, 1)}
+PAIRS = {"Quick": MODES["Quick"], "Shuffle + Error": (1, 0, 1),
+         "Shuffle + Prune": (1, MODES["Prune"][1], 0), "Prune + Error": (0, MODES["Prune"][1], 1)}
+
+
+def run_trial(binary, root, seed, mode, switches, total):
+    with tempfile.TemporaryDirectory(dir=root.parent) as dest:
+        cmd = [binary, root, dest, str(seed), *map(str, switches)]
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    score = re.search(r"^SCORE (.+)$", p.stdout, re.M)
+    if p.returncode or not score:
+        raise RuntimeError(f"Trial failed ({p.returncode})\n{p.stdout[-2000:]}")
+    cols = score[1].split()
+    initial, final, n, t = map(int, cols[:4])
+    psnr, ssim, secs = map(float, cols[4:])
+    train = re.findall("^TRAIN (.+)$", p.stdout, re.M)
+    test = re.findall("^TEST (.+)$", p.stdout, re.M)
+    if not (n == len(train) and t == len(test) and t > 0 and n + t == total == len(set(train + test))
+            and 0 < initial and 0 < final <= max(initial, 500000) and 0 < ssim <= 1
+            and 0 < psnr < 100 and 0 < secs < float("inf")):
+        raise ValueError(f"Bad score or data split: {cols}")
+    sig = hashlib.sha256(json.dumps([train, test]).encode()).hexdigest()
+    return dict(scene=root.name, seed=seed, mode=mode, initial=initial, final=final,
+                train_views=n, test_views=t, split=sig, psnr=psnr, ssim=ssim, seconds=secs)
+
+
+def report(rows, seeds, modes=MODES):
+    lookup = {(r["scene"], r["seed"], r["mode"]): r for r in rows}
+    if len(lookup) != len(rows) or set(lookup) != set(itertools.product(SCENES, seeds, modes)):
+        raise ValueError("Incomplete or duplicate trials")
+    for scene in SCENES:
+        if len({(r["initial"], r["split"]) for r in rows if r["scene"] == scene}) != 1:
+            raise ValueError(f"{scene} changed starting count or train/test split")
+    lines = ["# Studio Quick training comparison", "",
+             f"Training seeds {', '.join(map(str, seeds))}. Each run uses 3,000 steps, preview resolution, "
+             "a 500,000 growth limit, SH3, progressive batching, EXIF normalization and no masks or depth. "
+             "Each fresh Studio process trains four steps per call, with one final held-out evaluation. "
+             "Times include that evaluation and exclude loading, the viewport and export.", "",
+             "Shuffle visits cameras without replacement. Prune uses the lowest Adam opacity scores "
+             f"(up to {MODES['Prune'][1]:.1%} per eligible event). Error prioritizes splats with repeated "
+             "image residuals. Combined uses all three.", "",
+             "Quality values are arithmetic means across seeds and scenes. Time changes compare the "
+             "sums of matched runs. Pass requires higher mean PSNR and SSIM and at most 5% extra time "
+             "on every scene. Paired wins count runs improving both quality measures.", "",
+             "| Scene | Mode | PSNR | Δ dB | SSIM | Δ SSIM | Mean s | Δ time | Mean splats | Paired wins |",
+             "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    passing = set(modes) - {"Quick"}
+    for scene in ["All", *SCENES]:
+        pairs = list(itertools.product(SCENES if scene == "All" else [scene], seeds))
+        base = [lookup[s, seed, "Quick"] for s, seed in pairs]
+        for mode in modes:
+            group = [lookup[s, seed, mode] for s, seed in pairs]
+            def mean(key):
+                return statistics.mean(r[key] for r in group)
+            def delta(key):
+                return mean(key) - statistics.mean(r[key] for r in base)
+            elapsed = sum(r["seconds"] for r in group)
+            control = sum(r["seconds"] for r in base)
+            dt = elapsed / control - 1
+            wins = sum(r["psnr"] > b["psnr"] and r["ssim"] > b["ssim"] for r, b in zip(group, base))
+            if elapsed > 1.05 * control or delta("psnr") <= 0 or delta("ssim") <= 0:
+                passing.discard(mode)
+            lines.append(f"| {scene} | {mode} | {mean('psnr'):.3f} | {delta('psnr'):+.3f} | "
+                         f"{mean('ssim'):.5f} | {delta('ssim'):+.5f} | {mean('seconds'):.2f} | "
+                         f"{dt:+.2%} | {mean('final'):,.0f} | {wins}/{len(group)} |")
+    lines.extend(["", "Passed on all scenes — " + (", ".join(sorted(passing)) or "none"),
+                  "", "[Individual trials](runs.json)", ""])
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("datasets", type=Path, help="directory containing db/ and tandt/")
+    parser.add_argument("--binary", type=Path, default=Path("build/instantgs-quick-trial"))
+    parser.add_argument("--baseline", type=Path, help="optional separate Quick control binary")
+    parser.add_argument("--pairs", action="store_true", help="compare two-strategy combinations against Quick")
+    parser.add_argument("--seeds", type=int, nargs="+", default=[42, 137, 2026])
+    parser.add_argument("--out", type=Path, default=Path("output/quick-strategies"))
+    args = parser.parse_args()
+    modes = PAIRS if args.pairs else MODES
+    if "BENCH_WORK" not in os.environ:
+        parser.error("Run through metal/scripts/benchmark_workspace.py")
+    if len(set(args.seeds)) != len(args.seeds) or not all(0 <= v < 2**32 for v in args.seeds):
+        parser.error("Use distinct unsigned 32-bit seeds")
+    work = Path(os.environ["BENCH_WORK"])
+    args.out.mkdir(parents=True, exist_ok=True)
+    metrics = args.out / "runs.json"
+    if metrics.exists():
+        parser.error("Output already contains runs.json. Choose a new --out directory.")
+    rows = []
+    for i, (scene, (kind, total)) in enumerate(SCENES.items()):
+        origin, root = args.datasets / kind / scene.lower(), work / scene
+        shutil.copytree(origin / "images", root / "images", ignore=shutil.ignore_patterns(".*"))
+        (root / "sparse/0").mkdir(parents=True)
+        for name in ("cameras.bin", "images.bin", "points3D.bin"):
+            shutil.copyfile(origin / "sparse/0" / name, root / "sparse/0" / name)
+        reference = None
+        for j, seed in enumerate(args.seeds):
+            # Rotate and reverse order across scene/seed blocks to distribute warm-up and drift.
+            block = i * len(args.seeds) + j
+            order = list(modes)
+            start = block % len(order)
+            order = order[start:] + order[:start]
+            if block % 2:
+                order.reverse()
+            for mode in order:
+                binary = args.baseline if mode == "Quick" and args.baseline else args.binary
+                row = run_trial(binary.resolve(), root, seed, mode, modes[mode], total)
+                inputs = row["initial"], row["split"]
+                if reference is not None and inputs != reference:
+                    raise ValueError(f"{scene} changed starting count or train/test split")
+                reference = inputs
+                rows.append(row)
+                metrics.write_text(json.dumps(rows, indent=2, allow_nan=False) + "\n")
+                print(time.strftime("%H:%M:%S"), len(rows), scene, seed, mode,
+                      f"{row['psnr']:.4f} {row['ssim']:.6f} {row['seconds']:.3f}s {row['final']}", flush=True)
+        shutil.rmtree(root)
+    saved = json.loads(metrics.read_text())
+    summary = report(saved, args.seeds, modes)
+    path = args.out / "README.md"
+    path.write_text(summary)
+    if saved != rows or path.read_text() != summary:
+        raise RuntimeError("Report did not round-trip")
+    print(summary)
+
+
+if __name__ == "__main__":
+    main()

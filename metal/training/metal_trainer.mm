@@ -1165,6 +1165,13 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
     const bool use_ppisp = ppisp_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
     const bool use_bg = !use_ppisp && bilagrid_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
     const bool use_app = !use_ppisp && !use_bg && appearance_enabled() && opts.view_ids != nullptr && opts.view_ids->size() == B;
+    auto post_view_stats = [&](uint32_t v, uint32_t w, uint32_t h) {
+        if (opts.post_view_loss_stats) {
+            const auto& prediction = (use_ppisp || use_bg || use_app) ? pred_app_chw_ : pred_chw_;
+            opts.post_view_loss_stats(v, w, h, {prediction, *targets[v], loss_accum_.data_as<float>()[1]});
+        }
+        if (opts.post_view_stats) opts.post_view_stats(v, w, h);
+    };
     const bool use_pose = opts.compute_pose_grads && (opts.out_pose_grads != nullptr || opts.out_pp_grads != nullptr);
     if (use_pose) {
         grad_cam_pose_.resize(ctx_.mtl_device(), 8u * sizeof(float));
@@ -1186,7 +1193,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         const uint32_t denom_px = (mask_ptr && vp > 0u) ? vp : (vw * vh);
         const float distort_w = use_distort ? (opts.lambda_distort / float(std::max(1u, denom_px))) : 0.0f;
         const uint32_t view_id = (use_ppisp || use_bg || use_app) ? (*opts.view_ids)[0] : 0u;
-        const bool can_fuse_all = opts.fuse_single_view && !opts.post_view_stats;
+        const bool can_fuse_all = opts.fuse_single_view && !opts.post_view_stats && !opts.post_view_loss_stats;
         const bool ema_needs_sync_init = opts.update_ema && (!ema_initialized_ || ema_count_ != P);
         const bool use_async = opts.async_pipeline && can_fuse_all && !use_pose && !ema_needs_sync_init;
 
@@ -1527,7 +1534,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         res.forward_ms = ft.preprocess_ms + fused_ms;
 
         if (!can_fuse_all) {
-            if (opts.post_view_stats) opts.post_view_stats(0u, vw, vh);
+            post_view_stats(0u, vw, vh);
             void* cb_a = ctx_.begin_command_buffer();
             void* enc_a = ctx_.begin_compute_encoder(cb_a);
             apply_adam_on_encoder(enc_a, adam_cfg);
@@ -1688,7 +1695,7 @@ TrainStepResult MetalTrainer::train_batch_step_ex(
         if (use_ppisp && ppisp_gcnt > 0u) {
             ppisp_.accumulate_gpu_sums(ppisp_grad_sums_.data_as<float>(), ppisp_gcnt, view_id);
         }
-        if (opts.post_view_stats) opts.post_view_stats(v, vw, vh);
+        post_view_stats(v, vw, vh);
     }
     if (use_ppisp) {
         ppisp_.step_adam(adam_cfg.ppisp_lr);

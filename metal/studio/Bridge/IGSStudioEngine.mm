@@ -68,6 +68,7 @@ namespace fs = std::filesystem;
         _sourcePath = @"";
         _outputDir = @"";
         _iterations = 3000;
+        _trainingSeed = 42;
         _resolution = 2;
         _evalSplit = YES;
         _progressive = YES;
@@ -2092,6 +2093,8 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
 - (BOOL)startTrainingWithConfig:(IGSTrainConfig *)config error:(NSError * _Nullable * _Nullable)error {
     std::lock_guard<std::recursive_mutex> lk(_mu);
     try {
+        if (!config.useMCMC && !(config.optimizerPruneFraction >= 0.0f && config.optimizerPruneFraction < 1.0f))
+            throw std::invalid_argument("Optimizer pruning fraction must be in [0, 1)");
         igs_metal::SceneLoadOptions lo{};
         if (auto stop = config.shouldCancel) lo.should_cancel = [stop] { return stop() == YES; };
         if (auto progress = config.loadProgress) {
@@ -2128,6 +2131,12 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
 
         igs_metal::TrainConfig tc{};
         tc.iterations = std::max(1u, config.iterations);
+        tc.training_seed = config.trainingSeed;
+        tc.shuffle_views = config.shuffleViews;
+        if (!config.useMCMC) {
+            tc.optimizer_prune_fraction = config.optimizerPruneFraction;
+            tc.multiview_error = config.multiviewError;
+        }
         tc.max_sh_degree = std::min(IGS_SH_MAX_DEGREE, config.maxSHDegree);
         tc.white_background = config.whiteBackground;
         tc.use_mip_splatting = config.useMipSplatting;

@@ -390,6 +390,14 @@ struct PreprocessOptions {
     }
 }
 
+struct TrainingStrategies: Codable, Equatable {
+    var shuffleViews = false
+    var optimizerPruning = false
+    var multiviewError = false
+
+    static let quick = TrainingStrategies(shuffleViews: true, optimizerPruning: true, multiviewError: true)
+}
+
 struct TrainingParams {
     static let previewResolution = -2
     var preset: TrainingPreset = .standard
@@ -408,6 +416,7 @@ struct TrainingParams {
     var lambdaNormal: Double = 0.0
     var lambdaDistort: Double = 0.0
     var useMCMC: Bool = false
+    var strategyOverride: TrainingStrategies?
     var mcmcCap: Int = 150_000
     var mcmcGradWeight: Double = 1.0
     var useDepthSupervision: Bool = false
@@ -441,17 +450,29 @@ struct TrainingParams {
     var saveResume: Bool = false
     var outputDir: String = ""
 
-    // Auto at 3K uses the quality schedule. Bound its growth for previews,
-    // preserving the input points and any explicit training overrides.
-    var maxGaussians: UInt32 {
-        guard preset == .quick, resolution == Self.previewResolution,
-              iterations <= preset.defaultIterations, qualityPreset == 0,
-              !useMCMC, resumePath.isEmpty else { return 0 }
-        return 500_000
+    private var isQuickPreview: Bool {
+        preset == .quick && resolution == Self.previewResolution &&
+            iterations <= preset.defaultIterations && qualityPreset == 0 &&
+            !useMCMC && resumePath.isEmpty
+    }
+
+    // Auto at 3K uses the quality schedule. Limit growth without truncating input points.
+    var maxGaussians: UInt32 { isQuickPreview ? 500_000 : 0 }
+
+    var strategies: TrainingStrategies {
+        get {
+            if let strategyOverride { return strategyOverride }
+            // Only the default progressive Quick schedule was benchmarked.
+            guard isQuickPreview, iterations == preset.defaultIterations, progressive,
+                  batchSize == 0, !use2DGS else { return TrainingStrategies() }
+            return .quick
+        }
+        set { strategyOverride = newValue }
     }
 
     mutating func apply(_ preset: TrainingPreset) {
         self.preset = preset
+        strategyOverride = nil
         iterations = preset.defaultIterations
         resolution = preset.defaultResolution
         switch preset {
@@ -717,6 +738,7 @@ struct SavedStudioPreferences: Codable {
     var lambdaNormal: Double
     var lambdaDistort: Double
     var useMCMC: Bool
+    var strategyOverride: TrainingStrategies?
     var mcmcCap: Int
     var mcmcGradWeight: Double
     var depthMode: Int

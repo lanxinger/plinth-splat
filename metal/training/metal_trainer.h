@@ -57,6 +57,14 @@ struct AdamConfig {
     float ppisp_lr = 1.0e-2f;
 };
 
+// Available during the synchronous post-view callback, before the next
+// render reuses the prediction buffer. Includes any appearance correction.
+struct ViewLossInputs {
+    const MetalBuffer& prediction_chw;
+    const MetalBuffer& target_chw;
+    float mse;
+};
+
 struct BatchOptions {
     // Optional per-view silhouettes. A validity mask from lens correction alone is not a silhouette.
     std::vector<SilhouetteTarget> alpha_targets;
@@ -78,6 +86,7 @@ struct BatchOptions {
     bool update_ema = false;
     float ema_decay = 0.98f;
     std::vector<ViewImageCache::Handle> pinned_handles;
+    std::function<void(uint32_t v_idx, uint32_t vw, uint32_t vh, const ViewLossInputs&)> post_view_loss_stats;
 };
 
 struct TrainStepResult {

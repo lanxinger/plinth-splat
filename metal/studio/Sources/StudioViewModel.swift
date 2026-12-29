@@ -15,6 +15,14 @@ extension IGSSceneBounds: @unchecked Sendable {}
 extension IGSMeshExportConfig: @unchecked Sendable {}
 extension IGSExportResult: @unchecked Sendable {}
 
+private extension IGSTrainConfig {
+    func applyStrategies(_ strategies: TrainingStrategies) {
+        shuffleViews = strategies.shuffleViews
+        optimizerPruneFraction = strategies.optimizerPruning ? 0.02 : 0
+        multiviewError = strategies.multiviewError
+    }
+}
+
 private final class SessionEpochBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value: UInt64 = 0
@@ -537,6 +545,7 @@ final class StudioViewModel: ObservableObject {
         params.lambdaNormal = p.lambdaNormal
         params.lambdaDistort = p.lambdaDistort
         params.useMCMC = p.useMCMC
+        params.strategyOverride = p.strategyOverride
         params.mcmcCap = max(1000, p.mcmcCap)
         params.mcmcGradWeight = p.mcmcGradWeight
         params.depthMode = p.depthMode
@@ -656,6 +665,7 @@ final class StudioViewModel: ObservableObject {
             lambdaNormal: params.lambdaNormal,
             lambdaDistort: params.lambdaDistort,
             useMCMC: params.useMCMC,
+            strategyOverride: params.strategyOverride,
             mcmcCap: params.mcmcCap,
             mcmcGradWeight: params.mcmcGradWeight,
             depthMode: params.depthMode,
@@ -2875,6 +2885,7 @@ final class StudioViewModel: ObservableObject {
         cfg.usePPISP = params.usePPISP
         cfg.useAppearance = params.useAppearance
         cfg.useMCMC = params.useMCMC
+        cfg.applyStrategies(params.strategies)
         cfg.mcmcCap = UInt32(max(1000, params.mcmcCap))
         cfg.mcmcGradWeight = Float(params.mcmcGradWeight)
         cfg.depthsDir = params.useDepthSupervision ? params.depthsDir : "none"
@@ -3866,6 +3877,7 @@ final class StudioViewModel: ObservableObject {
                     cfg.lambdaNormal = Float(tp.lambdaNormal)
                     cfg.lambdaDistort = Float(tp.lambdaDistort)
                     cfg.useMCMC = tp.useMCMC
+                    cfg.applyStrategies(tp.strategies)
                     cfg.mcmcCap = UInt32(tp.mcmcCap)
                     cfg.mcmcGradWeight = Float(tp.mcmcGradWeight)
                     cfg.depthsDir = depthsDir

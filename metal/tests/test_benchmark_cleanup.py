@@ -11,7 +11,38 @@ import time
 import unittest
 from unittest import mock
 
-from metal.scripts import benchmark_scenes, benchmark_workspace
+from metal.scripts import benchmark_quick, benchmark_scenes, benchmark_workspace
+
+
+class QuickBenchmarkTests(unittest.TestCase):
+    def test_quality_and_time_must_pass_on_each_scene(self):
+        rows = []
+        for scene in benchmark_quick.SCENES:
+            for seed in (42, 137):
+                for mode in benchmark_quick.MODES:
+                    improved = mode != "Quick"
+                    rows.append(dict(scene=scene, seed=seed, mode=mode, initial=10, split=scene, final=100,
+                                     psnr=26 if improved else 25, ssim=0.82 if improved else 0.8,
+                                     seconds=105 if improved else 100))
+        # A weak scene can hide behind a good global average in any metric.
+        for row in rows:
+            if row["scene"] == "Train":
+                if row["mode"] == "Prune":
+                    row["psnr"] = 24.9
+                if row["mode"] == "Error":
+                    row["ssim"] = 0.8
+                if row["mode"] == "Combined":
+                    row["seconds"] = 106
+            elif row["mode"] == "Combined":
+                row["seconds"] = 99
+        summary = benchmark_quick.report(rows, [42, 137])
+        self.assertIn("Passed on all scenes — Shuffle\n", summary)
+        for invalid in [rows[:-1], rows + [rows[-1]]]:
+            with self.assertRaises(ValueError):
+                benchmark_quick.report(invalid, [42, 137])
+        rows[-1]["split"] = "different"
+        with self.assertRaisesRegex(ValueError, "split"):
+            benchmark_quick.report(rows, [42, 137])
 
 
 class BenchmarkCleanupTests(unittest.TestCase):

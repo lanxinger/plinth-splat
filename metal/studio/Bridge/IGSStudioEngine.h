@@ -27,6 +27,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *sourcePath;
 @property (nonatomic, copy) NSString *outputDir;
 @property (nonatomic, assign) uint32_t iterations;
+@property (nonatomic, assign) uint32_t trainingSeed;
+@property (nonatomic, assign) BOOL shuffleViews;
+@property (nonatomic, assign) float optimizerPruneFraction;
+@property (nonatomic, assign) BOOL multiviewError;
 @property (nonatomic, assign) int32_t resolution;        // -2=preview, -1=auto, 1/2/4/8=downsample
 @property (nonatomic, assign) BOOL evalSplit;
 @property (nonatomic, assign) BOOL progressive;

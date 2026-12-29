@@ -301,9 +301,16 @@ struct FreqStats {
     uint32_t accum_view_count;
     uint32_t eta_high_count;
     uint32_t eta_low_count;
-    uint32_t split_k_packed;  // byte 0=kx, byte 1=ky, byte 2=kz (each 1..4)
+    uint16_t error_view;      // 0 = none, first camera tag, or IGS_MULTIVIEW_ERROR
+    uint16_t split_k_packed;  // low three nibbles = kx, ky, kz (each 1..4)
 };
 IGS_STATIC_ASSERT(sizeof(FreqStats) == 16, "FreqStats size");
+
+// Keep the same bounded bias in GPU candidate selection and CPU cap ranking.
+IGS_CONST uint16_t IGS_MULTIVIEW_ERROR = 0xffffu;
+inline float multiview_error_gain(uint16_t error_view) {
+    return error_view == IGS_MULTIVIEW_ERROR ? 1.2f : 1.0f;
+}
 
 struct DensityStatsUniforms {
     uint32_t count;
@@ -330,9 +337,11 @@ struct FreqStatsUniforms {
     float eta_high_threshold;
     float eta_low_threshold;
     float scale_modifier;
-    uint32_t flags;  // bit 0 = has_mask, bit 1 = is_2dgs
+    uint32_t flags;  // bit 0 = has_mask, bit 1 = is_2dgs, bit 2 = uint8 target
+    uint32_t error_view;  // 0 disables residual sampling
+    float error_threshold;
 };
-IGS_STATIC_ASSERT(sizeof(FreqStatsUniforms) == 128, "FreqStatsUniforms size");
+IGS_STATIC_ASSERT(sizeof(FreqStatsUniforms) == 136, "FreqStatsUniforms size");
 
 struct LongAxisSelectUniforms {
     uint32_t count;
@@ -345,7 +354,7 @@ struct LongAxisSelectUniforms {
     float ratio_eps;
     float screen_extent_threshold;
     uint32_t mass_conserving;
-    uint32_t pad0;
+    uint32_t multiview_error;
     uint32_t pad1;
 };
 IGS_STATIC_ASSERT(sizeof(LongAxisSelectUniforms) == 48, "LongAxisSelectUniforms size");
@@ -376,8 +385,12 @@ struct StructureSelectUniforms {
     float prune_max_scale;
     uint32_t max_scale_gate;
     uint32_t is_2dgs;
+    uint32_t optimizer_prune;
+    float adam_beta2;
+    uint32_t moment_step;
+    uint32_t multiview_error;
 };
-IGS_STATIC_ASSERT(sizeof(StructureSelectUniforms) == 48, "StructureSelectUniforms size");
+IGS_STATIC_ASSERT(sizeof(StructureSelectUniforms) == 64, "StructureSelectUniforms size");
 
 struct StructureApplyUniforms {
     uint32_t old_count;
