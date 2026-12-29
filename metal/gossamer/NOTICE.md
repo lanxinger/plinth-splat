@@ -12,4 +12,6 @@ Plinth changes CameraRefiner.swift and FeatureMatcher.swift to allow matching th
 
 Plinth changes PhotoSet.swift, CameraFinder.swift and CameraRefiner.swift to support concurrent SIFT extraction and VGGT-μ inference. FeatureExtraction.swift reads a snapshot of cached photos when memory permits. BundleAdjuster.swift uses CameraSolver.swift to process groups of four adjacent camera and lens columns together.
 
+Plinth changes CameraFinder.swift, CameraRefiner.swift and BundleAdjuster.swift to skip unused previews, pack measured observations directly, reuse identical triangulation fits and skip identity rig rotations. ColorMatch.swift uses ColorCalibration.swift to reuse scratch buffers for the exposure equations and solve RGB channels independently when memory permits. CameraWork.swift limits this concurrency.
+
 The optional [VGGT-μ](https://github.com/davnords/VGGT-Mu) weights are distributed separately. They are subject to the [DINOv3 license](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md).

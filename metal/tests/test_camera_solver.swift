@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import simd
 
 @main
@@ -154,6 +155,14 @@ struct CameraSolverTests {
             m.canOverlap(photos: 168, lenses: 1, maxFeatures: 8192, remaining: remaining)
         }
         let large = memory(8 << 30)
+        func colors(_ m: PlinthCameraMemory) -> Bool {
+            m.canCalibrateInParallel(photos: 168, tracks: 86615, observations: 342213)
+        }
+        precondition(colors(large) && !colors(memory(0)) && !colors(memory(8 << 30, 2)))
+        precondition(!colors(memory(256 << 20)))
+        precondition(!large.canCalibrateInParallel(photos: 257, tracks: 1, observations: 2))
+        precondition(!large.canCalibrateInParallel(photos: 168, tracks: 0, observations: 0))
+        precondition(!large.canCalibrateInParallel(photos: 168, tracks: .max, observations: .max))
         func features(_ m: PlinthCameraMemory, _ pixels: Int = 1600 * 1200, _ limit: Int = 8192) -> Bool {
             m.canOverlapFeatures(photos: 168, pixels: pixels, limit: limit, frames: 100)
         }
@@ -219,7 +228,78 @@ struct CameraSolverTests {
         } catch is CancellationError {}
     }
 
+    static func checkColorEquations() {
+        var scratch = PlinthColorCalibration.Scratch()
+        let gains = [0.2, -0.1, 0.7, -0.025]
+        var matrix = [Double](repeating: 0, count: 16), rhs = [Double](repeating: 0, count: 4)
+        var expected = matrix, target = rhs
+        // Use the original allocation-heavy equations as a reference. Vary
+        // track length, include ties and repeat a camera within one group.
+        let samples: [(photo: Int, value: Double)] = [
+            (2, -1.237), (3, -0.02), (0, -0.5), (1, -0.2), (3, -2.812), (2, -1.237)
+        ]
+        for scale in [1.0, 0.15] {
+            for n in [2, 6, 3, 5, 4, 2] {
+                let list = Array(samples.prefix(n))
+                let values = list.map { $0.value + gains[$0.photo] }
+                let middle = values.sorted()[n / 2]
+                let weights = values.map { 1 / (1 + pow(($0 - middle) / scale, 2)) }
+                let total = weights.reduce(0, +)
+                let mean = zip(weights, list).map { $0 * $1.value }.reduce(0, +) / total
+                for (i, w) in zip(list, weights) {
+                    target[i.photo] += w * (mean - i.value)
+                    expected[i.photo * 4 + i.photo] += w
+                    for (j, v) in zip(list, weights) { expected[i.photo * 4 + j.photo] -= w * v / total }
+                }
+                scratch.add(list, gains: gains, scale: scale, matrix: &matrix, rhs: &rhs)
+                checkMatrix(matrix, expected, "Color matrix")
+                checkMatrix(rhs, target, "Color RHS")
+            }
+        }
+    }
+
+    static func checkColorScheduling() throws {
+        let high = PlinthCameraMemory(physical: 16 << 30, available: 8 << 30, processors: 8)
+        let low = PlinthCameraMemory(physical: 16 << 30, available: 0, processors: 8)
+        let expected = (0..<3).map { [Double($0), 0, 1] }
+        enum Mode: CaseIterable { case parallel, sequential, pressure, incomplete, invalid, cancel }
+        for mode in Mode.allCases {
+            let calls = Mutex([0, 0, 0])
+            let probes = Mutex(0)
+            do {
+                let actual = try PlinthColorCalibration.solve(photos: 3, tracks: 2, observations: 6, memory: {
+                    let probe = probes.withLock { $0 += 1; return $0 }
+                    return mode == .sequential || (mode == .pressure && probe > 1) ? low : high
+                }, check: {}) { channel, check in
+                    let attempt = calls.withLock { $0[channel] += 1; return $0[channel] }
+                    try check()
+                    if channel == 1 && attempt == 1 {
+                        if mode == .incomplete { return [1, 0] }
+                        if mode == .invalid { return [1, .nan, 2] }
+                        if mode == .cancel { throw CancellationError() }
+                    }
+                    return expected[channel]
+                }
+                precondition(mode != .cancel && actual == expected)
+            } catch is CancellationError {
+                precondition(mode == .cancel)
+            }
+            let retried = mode == .pressure || mode == .invalid || mode == .incomplete
+            precondition(calls.withLock { $0 } == [Int](repeating: retried ? 2 : 1, count: 3))
+            precondition((probes.withLock { $0 } == 1) == (mode == .sequential))
+        }
+        do {
+            _ = try PlinthColorCalibration.solve(photos: 3, tracks: 2, observations: 6,
+                                                 check: { throw CancellationError() }) { _, _ in
+                fatalError("Started calibration after cancellation")
+            }
+            fatalError("Cancellation ignored")
+        } catch is CancellationError {}
+    }
+
     static func main() throws {
+        checkColorEquations()
+        try checkColorScheduling()
         checkPairEquations()
         checkMemory()
         try checkScheduling()
