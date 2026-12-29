@@ -737,6 +737,7 @@ enum NativeCapturePipeline {
         maxFrames: Int,
         blurFilter: Bool,
         cancelToken: NativePipelineCancelToken,
+        onStaging: (Int) -> Void,
         onStatus: @escaping (String) -> Void,
         onLog: @escaping (String) -> Void
     ) throws -> (workDir: URL, imageCount: Int, sharpnessByName: [String: Double]) {
@@ -797,6 +798,7 @@ enum NativeCapturePipeline {
                 discovered = sampled
             }
 
+            onStaging(discovered.count)
             if let heicTool = findBundledBinary("instantgs-heic-extract") {
                 onStatus("Staging \(discovered.count) photos & extracting HEIC depth/gravity…")
                 try fm.createDirectory(at: depDir, withIntermediateDirectories: true)
@@ -1198,11 +1200,68 @@ enum NativeCapturePipeline {
         }
     }
 
+    // This result is private to one preparation. Re-stat the path after the
+    // digest and immediately before use, including replacement at the same URL.
+    final class GossamerWeightCheck: @unchecked Sendable {
+        struct Identity: Equatable {
+            let url: URL
+            let device: dev_t
+            let inode: ino_t
+            let size: off_t
+            let modifiedSeconds, modifiedNanos: Int
+            let changedSeconds, changedNanos: Int
+
+            init?(_ url: URL) {
+                var info = stat()
+                guard stat(url.path, &info) == 0 else { return nil }
+                self.url = url
+                device = info.st_dev
+                inode = info.st_ino
+                size = info.st_size
+                modifiedSeconds = info.st_mtimespec.tv_sec
+                modifiedNanos = info.st_mtimespec.tv_nsec
+                changedSeconds = info.st_ctimespec.tv_sec
+                changedNanos = info.st_ctimespec.tv_nsec
+            }
+        }
+
+        private let queue = DispatchQueue(label: "PlinthSplat.verifyCameraModel", qos: .userInitiated)
+        private let stop = NativePipelineCancelToken()
+        private var verified: Identity? // Only accessed on queue.
+
+        init(model: URL, cancelToken: NativePipelineCancelToken) {
+            queue.async { [self] in
+                guard let original = Identity(model) else { return }
+                do {
+                    try NativeCoreMLRunner.verifyChecksum(of: model, for: .gossamer) {
+                        stop.isCancelled || cancelToken.isCancelled || !PlinthCameraMemory.current.canVerifyDuringStaging
+                    }
+                    if Identity(model) == original { verified = original }
+                } catch {
+                    // The foreground always verifies again if this speculative read failed.
+                }
+            }
+        }
+
+        func matches(_ model: URL) -> Bool {
+            queue.sync {
+                guard !stop.isCancelled, let verified else { return false }
+                return Identity(model) == verified
+            }
+        }
+
+        func cancelAndWait() {
+            stop.cancel()
+            queue.sync {}
+        }
+    }
+
     // Work in a private directory until coverage, tracks and the exported
     // COLMAP model have all passed validation. A failed helper must leave every
     // staged image and all sensor metadata available to the fallback solver.
     static func runGossamer(workDir: URL, imageCount: Int, minimum: Int,
                             executable: URL, model: URL,
+                            weightCheck: GossamerWeightCheck? = nil,
                             cancelToken: NativePipelineCancelToken,
                             onStatus: @escaping (String) -> Void, onLog: @escaping (String) -> Void,
                             onProgress: ((String, Int, Int) -> Void)?,
@@ -1213,12 +1272,17 @@ enum NativeCapturePipeline {
         try fm.createDirectory(at: trial, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: trial) }
         onStatus("Checking Gossamer camera weights…")
-        try NativeCoreMLRunner.verifyChecksum(of: model, for: .gossamer, cancelled: { cancelToken.isCancelled })
+        if weightCheck?.matches(model) == true {
+            onLog("[native] Verified Gossamer camera weights during staging")
+        } else {
+            try NativeCoreMLRunner.verifyChecksum(of: model, for: .gossamer, cancelled: { cancelToken.isCancelled })
+        }
+        guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
         let masks = vision.map { settings in
             onLog("[native] Starting Apple Vision masks alongside Gossamer")
             return VisionMaskPrefetch { stopped in
                 try NativeCoreMLRunner.generateCaptureMasks(
-                    dataset: workDir, output: trial, options: settings.options,
+                    dataset: workDir, output: trial, options: settings.options, prefetch: true,
                     shouldCancel: { stopped() || cancelToken.isCancelled }, onStatus: { _ in })
             }
         }
@@ -1862,6 +1926,8 @@ enum NativeCapturePipeline {
             ? (willUseColmapSparseLimit ? max(2, 256 / viewsPerFrame) : (isEquirect ? 80 : 120))
             : preprocess.maxFrames
 
+        var weightCheck: GossamerWeightCheck?
+        defer { weightCheck?.cancelAndWait() }
         if isVideo {
             let capFrames = isWideRig ? min(preprocess.maxFrames, maxSourceFramesForBackend) : preprocess.maxFrames
             if isWideRig && capFrames < preprocess.maxFrames {
@@ -1888,6 +1954,13 @@ enum NativeCapturePipeline {
             let res = try prepareUnposedImages(
                 srcDir: src, outDir: outDir, maxFrames: effectivePhotoMax,
                 blurFilter: preprocess.sfmBlurFilter, cancelToken: cancelToken,
+                onStaging: { count in
+                    guard preprocess.shouldTryGossamer(imageCount: count, ordered: false, isWideRig: isWideRig),
+                          PlinthCameraMemory.current.canVerifyDuringStaging,
+                          findBundledBinary("instantgs-gossamer") != nil,
+                          let model = NativeCoreMLRunner.installedModelURL(for: .gossamer) else { return }
+                    weightCheck = GossamerWeightCheck(model: model, cancelToken: cancelToken)
+                },
                 onStatus: onStatus, onLog: onLog
             )
             workDir = res.workDir; nImgs = res.imageCount; ordered = false
@@ -2021,7 +2094,7 @@ enum NativeCapturePipeline {
                         && (maskPath.isEmpty || maskPath == "none") && prePoseMasks == nil
                         && ProcessInfo.processInfo.physicalMemory >= 16 << 30 && !fm.fileExists(atPath: maskDir.path)
                     let report = try runGossamer(workDir: workDir, imageCount: nImgs, minimum: minRequired,
-                                                  executable: executable, model: model, cancelToken: cancelToken,
+                                                  executable: executable, model: model, weightCheck: weightCheck, cancelToken: cancelToken,
                                                   onStatus: onStatus, onLog: onLog, onProgress: onProgress,
                                                   vision: overlap ? (preprocess, maskDir) : nil)
                     regViews = report.registered

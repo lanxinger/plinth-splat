@@ -2,35 +2,18 @@ import Foundation
 import Synchronization
 import simd
 
-/// Extra work must fit alongside the photo cache, Vision and other unified-memory users.
-struct PlinthCameraMemory {
-    let physical: UInt64
-    let available: UInt64
-    let processors: Int
-
-    static var current: Self {
-        let host = mach_host_self()
-        defer { mach_port_deallocate(mach_task_self_, host) }
-        var stats = vm_statistics64_data_t()
-        var count = mach_msg_type_number_t(MemoryLayout.size(ofValue: stats) / MemoryLayout<integer_t>.stride)
-        let status = withUnsafeMutablePointer(to: &stats) { ptr in
-            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(host, HOST_VM_INFO64, $0, &count)
-            }
-        }
-        // Same conservative estimate as the photo staging helper. Free includes speculative pages.
-        let pages = UInt64(stats.free_count) + UInt64(min(stats.inactive_count, stats.external_page_count))
-        let info = ProcessInfo.processInfo
-        return Self(physical: info.physicalMemory, available: status == KERN_SUCCESS ? pages * UInt64(getpagesize()) : 0,
-                    processors: info.activeProcessorCount)
-    }
-
+extension PlinthCameraMemory {
     private var budget: UInt64 { min(physical / 8, available / 2) }
 
-    func canOverlapFeatures(photos: Int, pixels: Int, limit: Int, frames: Int, allocated: UInt64 = 0) -> Bool {
+    func canOverlapFeatures(photos: Int, pixels: Int, limit: Int, frames: Int,
+                            allocated: UInt64 = 0, pendingPhotos: UInt64 = 0) -> Bool {
         guard processors >= 4, (3...256).contains(photos), (1...min(100, photos)).contains(frames),
               (1...1600 * 1600).contains(pixels), (1...16384).contains(limit) else { return false }
-        // Decoded images are already resident. Budget four doubled SIFT pyramids
+        // Reserve room for photos that are still being decoded. Never credit
+        // those allocations toward the SIFT worker's own scratch.
+        guard pendingPhotos < available else { return false }
+        let headroom = available - pendingPhotos
+        // Budget four doubled SIFT pyramids
         // (six float planes, geometric series of octaves), two temporary planes
         // and 16 resized RGBA photos. Scratch grows by up to 50% on replacement.
         let planes = pixels * 4 * (4 * 6 * 4 / 3 + 2) * 4
@@ -44,7 +27,7 @@ struct PlinthCameraMemory {
         // since admission, capped at one set of planes. Keep the network reserve
         // even if the device reports more allocations than are actually resident.
         let remaining = worker - min(allocated, UInt64(planes))
-        return worker <= physical / 8 && remaining <= available / 2 && remaining + network <= available
+        return worker <= physical / 8 && remaining <= headroom / 2 && remaining + network <= headroom
     }
 
     func canOverlap(photos: Int, lenses: Int, maxFeatures: Int, remaining: Int) -> Bool {
@@ -76,6 +59,40 @@ struct PlinthCameraMemory {
               (1...observations).contains(tracks) else { return false }
         let channel = tracks * 96 + observations * 48 + photos * photos * 16
         return UInt64(3 * channel + (64 << 20)) <= budget
+    }
+}
+
+/// One producer, one consumer. Entries reference the photo cache, so the
+/// producer never waits for GPU work or allocates another set of pixels.
+final class PlinthBatchFeed<Batch: Sendable>: Sendable {
+    private struct State {
+        var batches: [Batch] = []
+        var pendingPhotos: UInt64
+    }
+    private let state: Mutex<State>
+    private let ready = DispatchSemaphore(value: 0)
+
+    init(pendingPhotos: UInt64) {
+        state = Mutex(State(pendingPhotos: pendingPhotos))
+    }
+
+    var pendingPhotos: UInt64 { state.withLock { $0.pendingPhotos } }
+
+    func submit(_ batch: Batch, pendingPhotos: UInt64) {
+        state.withLock {
+            $0.batches.append(batch)
+            $0.pendingPhotos = pendingPhotos
+        }
+        ready.signal()
+    }
+
+    func close() {
+        ready.signal()
+    }
+
+    func next() -> Batch? {
+        ready.wait()
+        return state.withLock { $0.batches.isEmpty ? nil : $0.batches.removeFirst() }
     }
 }
 

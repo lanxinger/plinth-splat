@@ -558,7 +558,7 @@ if(INSTANTGS_BUILD_STUDIO)
                 "${_camera_dir}/CameraReport.swift" "${_camera_dir}/NOTICE.md"
                 "${_camera_dir}/DescriptorMatcher.swift" "${_camera_dir}/DescriptorMatcher.metal"
                 "${_camera_dir}/CameraSolver.swift" "${_camera_dir}/FeatureBlur.metal"
-                "${_camera_dir}/CameraWork.swift" "${_camera_dir}/PairMatching.swift"
+                "${_camera_dir}/PreparationMemory.swift" "${_camera_dir}/CameraWork.swift" "${_camera_dir}/PairMatching.swift"
                 "${_camera_dir}/FeatureExtraction.swift" "${_camera_dir}/ColorCalibration.swift"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-refinement.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-features.patch"
@@ -594,11 +594,11 @@ if(INSTANTGS_BUILD_STUDIO)
             add_custom_command(OUTPUT "${_solver_test}"
                 COMMAND xcrun -sdk macosx swiftc -swift-version 6 -parse-as-library -O -whole-module-optimization
                     -target arm64-apple-macosx15.0
-                    "${_camera_dir}/CameraSolver.swift" "${_camera_dir}/CameraWork.swift"
+                    "${_camera_dir}/CameraSolver.swift" "${_camera_dir}/PreparationMemory.swift" "${_camera_dir}/CameraWork.swift"
                     "${_camera_dir}/ColorCalibration.swift"
                     "${CMAKE_CURRENT_SOURCE_DIR}/metal/tests/test_camera_solver.swift"
                     -o "${_solver_test}"
-                DEPENDS "${_camera_dir}/CameraSolver.swift" "${_camera_dir}/CameraWork.swift"
+                DEPENDS "${_camera_dir}/CameraSolver.swift" "${_camera_dir}/PreparationMemory.swift" "${_camera_dir}/CameraWork.swift"
                     "${_camera_dir}/ColorCalibration.swift"
                     "${CMAKE_CURRENT_SOURCE_DIR}/metal/tests/test_camera_solver.swift"
                 VERBATIM)
