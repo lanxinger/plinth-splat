@@ -5,6 +5,7 @@ BUILD_DIR="${1:-build}"
 SRC_DIR="${2:-$(cd "$(dirname "$0")/../.." && pwd)}"
 WEBP_LIB="${3:-}"
 SHARPYUV_LIB="${4:-}"
+ZSTD_LIB="${5:-}"
 
 STUDIO_DIR="${SRC_DIR}/metal/studio"
 APP="${BUILD_DIR}/PlinthSplat.app"
@@ -15,7 +16,7 @@ BRIDGE_LIB="${BUILD_DIR}/libinstantgs_studio_bridge.a"
 CORE_LIB="${BUILD_DIR}/libinstantgs_metal.a"
 METALLIB="${BUILD_DIR}/instantgs_metal.metallib"
 
-for req in "${BRIDGE_LIB}" "${CORE_LIB}" "${METALLIB}"; do
+for req in "${BRIDGE_LIB}" "${CORE_LIB}" "${METALLIB}" "${ZSTD_LIB}"; do
     if [[ ! -f "${req}" ]]; then
         echo "error: required build artifact missing: ${req}" >&2
         exit 1
@@ -25,6 +26,7 @@ done
 LINK_ARGS=(
     "${BRIDGE_LIB}"
     "${CORE_LIB}"
+    "${ZSTD_LIB}"
     -Xlinker -force_load -Xlinker "${BRIDGE_LIB}"
     -lc++
     -lz
@@ -81,7 +83,7 @@ SWIFT_FILES=(
 )
 
 # Exercise the same Swift code and bridge as Studio, without touching the app bundle.
-if [[ "${5:-}" == "--test-preparation" ]]; then
+if [[ "${6:-}" == "--test-preparation" ]]; then
     SWIFT_FILES=(
         "${STUDIO_DIR}/Sources/PlinthDesign.swift"
         "${STUDIO_DIR}/Sources/StudioModels.swift"
@@ -114,12 +116,13 @@ xcrun -sdk macosx swiftc \
     -o "${OUTPUT}" \
     "${LINK_ARGS[@]}"
 
-if [[ "${5:-}" == "--test-preparation" ]]; then
+if [[ "${6:-}" == "--test-preparation" ]]; then
     exec "${OUTPUT}"
 fi
 
 chmod +x "${MACOS}/PlinthSplat"
 cp "${METALLIB}" "${MACOS}/instantgs_metal.metallib"
+cp "${SRC_DIR}/metal/common/zstd-LICENSE.txt" "${RESOURCES}/"
 if [[ -f "${BUILD_DIR}/instantgs-heic-extract" ]]; then
     cp "${BUILD_DIR}/instantgs-heic-extract" "${MACOS}/instantgs-heic-extract"
     chmod +x "${MACOS}/instantgs-heic-extract"

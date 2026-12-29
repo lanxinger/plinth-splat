@@ -1,6 +1,7 @@
 #import <Metal/Metal.h>
 
 #include "metal/rasterizer/metal_rasterizer.h"
+#include "metal/common/sh_rest_codes.h"
 #include "metal/shaders/shader_types.h"
 
 #include <algorithm>
@@ -86,7 +87,7 @@ void pack_compact_half(const float* sc, const float* rot, const float* op_logit,
 inline PreprocessUniforms make_preprocess_uniforms(
     const CameraParams& cam,
     uint32_t width, uint32_t height,
-    uint32_t count, uint32_t sh_degree,
+    uint32_t count, uint32_t sh_degree, uint32_t sh_stride,
     float compact_box_mult, float scale_modifier,
     bool sh_rest_is_float,
     uint32_t grid_x, uint32_t grid_y,
@@ -110,6 +111,7 @@ inline PreprocessUniforms make_preprocess_uniforms(
     u.scale_modifier = scale_modifier;
     u.num_gaussians = count;
     u.sh_degree = sh_degree;
+    u.sh_stride = sh_stride;
     u.grid_x = grid_x;
     u.grid_y = grid_y;
     u.width = width;
@@ -220,11 +222,28 @@ void MetalRasterizer::clear() {
     upload_gaussians(GaussianScene{});
 }
 
+void MetalRasterizer::set_sh_degree(uint32_t deg) {
+    if (deg > IGS_SH_MAX_DEGREE || igs_sh_dim(deg) > sh_stride_) {
+        throw std::invalid_argument("SH degree exceeds the allocated coefficient layout");
+    }
+    sh_degree_ = deg;
+}
+
 void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
+    const uint32_t stride = scene.sh_stride ? scene.sh_stride : igs_sh_stride(scene.sh_degree);
+    if ((stride != IGS_SH_REST_COEFFS && stride != IGS_SH4_REST_COEFFS) ||
+        scene.sh_degree > IGS_SH_MAX_DEGREE || igs_sh_dim(scene.sh_degree) > stride) {
+        throw std::invalid_argument("Invalid SH degree or coefficient layout");
+    }
+    const size_t packed_bytes = whole_exponent_blocks(scene.count) * igs_sh_rows(stride);
+    if (!scene.sh_rest_f && scene.sh_rest_q && scene.sh_rest_q_bytes < packed_bytes) {
+        throw std::invalid_argument("Quantized SH buffer too small");
+    }
     flush_pending_texture();
     ++forward_generation_;
     count_ = scene.count;
     sh_degree_ = scene.sh_degree;
+    sh_stride_ = stride;
     compact_box_mult_ = scene.compact_box_mult;
     has_filter_3d_ = false;
     if (count_ == 0u) {
@@ -279,7 +298,7 @@ void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
 
     if (scene.sh_rest_f != nullptr) {
         sh_rest_is_float_ = true;
-        sh_rest_f_.upload(dev, scene.sh_rest_f, P * IGS_SH_REST_VALUES * sizeof(float));
+        sh_rest_f_.upload(dev, scene.sh_rest_f, P * sh_values() * sizeof(float));
         sh_rest_q_ = MetalBuffer{};
     } else if (scene.sh_rest_q != nullptr && scene.sh_rest_q_bytes > 0) {
         sh_rest_is_float_ = false;
@@ -289,9 +308,8 @@ void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
         sh_rest_is_float_ = false;
         sh_rest_f_ = MetalBuffer{};
         // Allocate dummy zero buffer so shader bindings are always valid.
-        const size_t min_bytes = ((P + 31u) / 32u) * 32u * IGS_SH_REST_ROWS;
-        sh_rest_q_.resize(dev, min_bytes);
-        std::memset(sh_rest_q_.data(), 0, min_bytes);
+        sh_rest_q_.resize(dev, packed_bytes);
+        std::memset(sh_rest_q_.data(), 0, packed_bytes);
     }
 
     projected_.reserve(dev, P * sizeof(Mean2DConicOpacity));
@@ -313,12 +331,19 @@ void MetalRasterizer::bind_external_gaussians(
     const ExternalBufferRef& opacities,
     const ExternalBufferRef& sh_dc,
     const ExternalBufferRef& sh_rest_f) {
+    if (sh_degree > IGS_SH_MAX_DEGREE) throw std::invalid_argument("Unsupported SH degree");
+    const bool wide = sh_rest_f.size_bytes == size_t(count) * IGS_SH4_REST_VALUES * sizeof(float);
+    const uint32_t stride = wide ? IGS_SH4_REST_COEFFS : igs_sh_stride(sh_degree);
+    if (sh_rest_f.mtl_buffer_ptr && sh_rest_f.size_bytes != size_t(count) * 3u * stride * sizeof(float)) {
+        throw std::invalid_argument("SH buffer must contain 15 coefficients per channel, or 24 for SH4");
+    }
     ++forward_generation_;
     compact_fp16_ = false;
     compact_geom_ = MetalBuffer{};
     has_opacity_linear_ = false;
     opacity_linear_ = MetalBuffer{};
     sh_degree_ = sh_degree;
+    sh_stride_ = stride;
     compact_box_mult_ = compact_box_mult;
     if (count == 0u) {
         count_ = 0u;
@@ -362,14 +387,13 @@ void MetalRasterizer::bind_external_gaussians(
     sh_dc_.wrap_external(reinterpret_cast<void*>(sh_dc.mtl_buffer_ptr), sh_dc.byte_offset, sh_dc.size_bytes, dev);
 
     if (sh_rest_f.mtl_buffer_ptr != 0 && sh_rest_f.size_bytes > 0) {
-        check_size("sh_rest_f", sh_rest_f.size_bytes, P * IGS_SH_REST_VALUES * sizeof(float));
         sh_rest_is_float_ = true;
         sh_rest_f_.wrap_external(reinterpret_cast<void*>(sh_rest_f.mtl_buffer_ptr), sh_rest_f.byte_offset, sh_rest_f.size_bytes, dev);
         sh_rest_q_ = MetalBuffer{};
     } else {
         sh_rest_is_float_ = false;
         sh_rest_f_ = MetalBuffer{};
-        const size_t min_bytes = ((P + 31u) / 32u) * 32u * IGS_SH_REST_ROWS;
+        const size_t min_bytes = whole_exponent_blocks(P) * igs_sh_rows(sh_stride_);
         sh_rest_q_.resize(dev, min_bytes);
         if (sh_rest_q_.data()) std::memset(sh_rest_q_.data(), 0, min_bytes);
     }
@@ -786,6 +810,7 @@ void MetalRasterizer::encode_binning_and_sort_indirect_on_encoder(
 
     IndirectPrepUniforms ipu{};
     ipu.num_gaussians = count_;
+    ipu.sh_values = sh_values();
     ipu.num_tiles = num_tiles;
     ipu.grid_x = grid_x;
     ipu.grid_y = grid_y;
@@ -899,7 +924,7 @@ void MetalRasterizer::encode_training_prepare_and_bin_indirect(
     }
 
     PreprocessUniforms pu = make_preprocess_uniforms(
-        cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
+        cam, width, height, count_, sh_degree_, sh_stride_, compact_box_mult_, scale_modifier,
         sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
     pu.is_2dgs = is_2dgs_ ? 1u : 0u;
     BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
@@ -928,7 +953,7 @@ void MetalRasterizer::encode_compute_projected_normals(
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
     PreprocessUniforms pu = make_preprocess_uniforms(
-        cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
+        cam, width, height, count_, sh_degree_, sh_stride_, compact_box_mult_, scale_modifier,
         sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
     pu.is_2dgs = is_2dgs_ ? 1u : 0u;
     ctx_.encode_compute(encoder, "compute_projected_normals",
@@ -1107,7 +1132,7 @@ void MetalRasterizer::encode_backward_preprocess_indirect(
     grad_rotations.resize(dev, P * 4u * sizeof(float));
     grad_opacities.resize(dev, P * sizeof(float));
     grad_sh_dc.resize(dev, P * 3u * sizeof(float));
-    grad_sh_rest.resize(dev, P * IGS_SH_REST_VALUES * sizeof(float));
+    grad_sh_rest.resize(dev, P * sh_values() * sizeof(float));
 
     const bool has_dg = (grad_depth_proj != nullptr && grad_depth_proj->valid());
     const bool opt_pose = (grad_cam_pose != nullptr);
@@ -1128,6 +1153,7 @@ void MetalRasterizer::encode_backward_preprocess_indirect(
     bpu.scale_modifier = scale_modifier;
     bpu.num_gaussians = count_;
     bpu.sh_degree = sh_degree_;
+    bpu.sh_stride = sh_stride_;
     bpu.sh_rest_is_float = sh_rest_is_float_ ? 1u : 0u;
     bpu.filter_2d_var = filter_2d_var_;
     bpu.has_filter_3d = has_filter_3d_ ? 1u : 0u;
@@ -1255,7 +1281,7 @@ void MetalRasterizer::prepare_and_count(
     tile_ranges_.reserve(ctx_.mtl_device(), static_cast<size_t>(num_tiles) * sizeof(TileRange));
 
     PreprocessUniforms pu = make_preprocess_uniforms(
-        cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
+        cam, width, height, count_, sh_degree_, sh_stride_, compact_box_mult_, scale_modifier,
         sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
     if (has_opacity_linear_) pu.is_2dgs |= 2u;
     pu.jitter_x = jitter_x;
@@ -1318,7 +1344,7 @@ RenderTimings MetalRasterizer::render_to_buffer(
             tile_ranges_.reserve(ctx_.mtl_device(), static_cast<size_t>(num_tiles_ind) * sizeof(TileRange));
 
             PreprocessUniforms pu = make_preprocess_uniforms(
-                cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
+                cam, width, height, count_, sh_degree_, sh_stride_, compact_box_mult_, scale_modifier,
                 sh_rest_is_float_, grid_x_ind, grid_y_ind, has_filter_3d_, filter_2d_var_, is_2dgs_);
             pu.min_opacity_cutoff = min_opacity_cutoff_;
             pu.max_scale_cutoff = max_scale_cutoff_;
@@ -1562,7 +1588,7 @@ RenderTimings MetalRasterizer::render_to_texture(
         tile_ranges_.reserve(ctx_.mtl_device(), static_cast<size_t>(num_tiles) * sizeof(TileRange));
 
         PreprocessUniforms pu = make_preprocess_uniforms(
-            cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
+            cam, width, height, count_, sh_degree_, sh_stride_, compact_box_mult_, scale_modifier,
             sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
         pu.min_opacity_cutoff = min_opacity_cutoff_;
         pu.max_scale_cutoff = max_scale_cutoff_;
@@ -1699,7 +1725,7 @@ RenderTimings MetalRasterizer::render_depth_to_texture(
         tile_ranges_.reserve(ctx_.mtl_device(), static_cast<size_t>(num_tiles) * sizeof(TileRange));
 
         PreprocessUniforms pu = make_preprocess_uniforms(
-            cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
+            cam, width, height, count_, sh_degree_, sh_stride_, compact_box_mult_, scale_modifier,
             sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
         pu.min_opacity_cutoff = min_opacity_cutoff_;
         pu.max_scale_cutoff = max_scale_cutoff_;
@@ -1742,7 +1768,11 @@ RenderTimings MetalRasterizer::render_depth_to_texture(
 
 void MetalRasterizer::decode_sh_rest(
     const int8_t* sh_rest_q, size_t bytes, uint32_t count, std::vector<float>& out_rgb) {
-    out_rgb.resize(static_cast<size_t>(count) * IGS_SH_REST_COEFFS * 3u);
+    const size_t padded = whole_exponent_blocks(count);
+    const uint32_t stride = bytes == padded * igs_sh_rows(IGS_SH4_REST_COEFFS)
+        ? IGS_SH4_REST_COEFFS : IGS_SH_REST_COEFFS;
+    if (bytes != padded * igs_sh_rows(stride)) throw std::invalid_argument("Invalid packed SH size");
+    out_rgb.resize(static_cast<size_t>(count) * stride * 3u);
     if (count == 0u) return;
     MetalBuffer in_buf = ctx_.make_buffer(bytes);
     std::memcpy(in_buf.data(), sh_rest_q, bytes);
@@ -1751,7 +1781,7 @@ void MetalRasterizer::decode_sh_rest(
     void* cb = ctx_.begin_command_buffer();
     ctx_.dispatch_compute(cb, "decode_sh_rest_test",
                           {{in_buf.mtl_buffer(), 0}, {out_buf.mtl_buffer(), 0}},
-                          {{&count, sizeof(count)}},
+                          {{&count, sizeof(count)}, {&stride, sizeof(stride)}},
                           count, 1, 1, 128, 1, 1);
     MetalContext::commit_and_wait(cb);
     std::memcpy(out_rgb.data(), out_buf.data(), out_rgb.size() * sizeof(float));
@@ -1769,7 +1799,7 @@ void* MetalRasterizer::forward_training_prepare_submit_async(
     const uint32_t grid_x = div_up(width, IGS_BLOCK_X);
     const uint32_t grid_y = div_up(height, IGS_BLOCK_Y);
     PreprocessUniforms pu = make_preprocess_uniforms(
-        cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
+        cam, width, height, count_, sh_degree_, sh_stride_, compact_box_mult_, scale_modifier,
         sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
     BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
     BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
@@ -1875,7 +1905,7 @@ uint32_t MetalRasterizer::forward_training_prepare(
     }
 
     PreprocessUniforms pu = make_preprocess_uniforms(
-        cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
+        cam, width, height, count_, sh_degree_, sh_stride_, compact_box_mult_, scale_modifier,
         sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
     BufferBinding sh_q = sh_rest_q_.valid() ? sh_rest_q_.binding() : sh_dc_.binding();
     BufferBinding sh_f = sh_rest_f_.valid() ? sh_rest_f_.binding() : sh_dc_.binding();
@@ -2335,7 +2365,7 @@ RenderTimings MetalRasterizer::render_temporal_to_textures(
         tile_ranges_.reserve(ctx_.mtl_device(), static_cast<size_t>(num_tiles) * sizeof(TileRange));
 
         PreprocessUniforms pu = make_preprocess_uniforms(
-            cam, width, height, count_, sh_degree_, compact_box_mult_, scale_modifier,
+            cam, width, height, count_, sh_degree_, sh_stride_, compact_box_mult_, scale_modifier,
             sh_rest_is_float_, grid_x, grid_y, has_filter_3d_, filter_2d_var_, is_2dgs_);
         pu.is_2dgs = is_2dgs_ ? 1u : 0u;
         pu.jitter_x = jitter_x;
@@ -2561,7 +2591,7 @@ void MetalRasterizer::encode_backward_preprocess(
     grad_rotations.resize(dev, P * 4u * sizeof(float));
     grad_opacities.resize(dev, P * sizeof(float));
     grad_sh_dc.resize(dev, P * 3u * sizeof(float));
-    grad_sh_rest.resize(dev, P * IGS_SH_REST_VALUES * sizeof(float));
+    grad_sh_rest.resize(dev, P * sh_values() * sizeof(float));
 
     const bool has_dg = (grad_depth_proj != nullptr && grad_depth_proj->valid());
     const bool opt_pose = (grad_cam_pose != nullptr);
@@ -2582,6 +2612,7 @@ void MetalRasterizer::encode_backward_preprocess(
     bpu.scale_modifier = scale_modifier;
     bpu.num_gaussians = count_;
     bpu.sh_degree = sh_degree_;
+    bpu.sh_stride = sh_stride_;
     bpu.sh_rest_is_float = sh_rest_is_float_ ? 1u : 0u;
     bpu.filter_2d_var = filter_2d_var_;
     bpu.has_filter_3d = has_filter_3d_ ? 1u : 0u;
@@ -2651,18 +2682,41 @@ double MetalRasterizer::backward_preprocess(
     return 0.0;
 }
 
+const float* MetalRasterizer::export_sh_rest(std::vector<float>& scratch, bool snapshot) const {
+    scratch.clear();
+    if (!count_ || !sh_degree_) return nullptr;
+    const uint32_t dst = igs_sh_stride(sh_degree_);
+    const float* src = sh_rest_f_.data_as<float>();
+    if (src && !snapshot && dst == sh_stride_) return src;
+    scratch.resize(size_t(count_) * 3 * dst);
+    if (src) {
+        copy_sh_channels(scratch.data(), dst, src, sh_stride_, count_);
+    } else {
+        const auto* codes = sh_rest_q_.data_as<int8_t>();
+        for (size_t i = 0; i < count_; ++i) {
+            for (uint32_t j = 0; j < igs_sh_dim(sh_degree_); ++j) {
+                float rgb[3];
+                decode_sh_rest_coeff(codes, i, j, rgb, sh_stride_ == IGS_SH4_REST_COEFFS ? 4 : 3);
+                for (int c = 0; c < 3; ++c) scratch[(3 * i + c) * dst + j] = rgb[c];
+            }
+        }
+    }
+    return scratch.data();
+}
+
 void MetalRasterizer::quantize_sh_rest_gpu(MetalBuffer& out_q) {
     const uint32_t num_blocks = div_up(count_, static_cast<uint32_t>(IGS_SH_BLOCK_GAUSSIANS));
     const size_t total_bytes = static_cast<size_t>(num_blocks)
                              * static_cast<size_t>(IGS_SH_BLOCK_GAUSSIANS)
-                             * static_cast<size_t>(IGS_SH_REST_ROWS);
+                             * static_cast<size_t>(igs_sh_rows(sh_stride_));
     out_q.resize(ctx_.mtl_device(), total_bytes);
     if (count_ == 0u) return;
+    if (!sh_rest_has_float()) throw std::invalid_argument("Quantization requires floating-point SH data");
 
     void* cb = ctx_.begin_command_buffer();
     ctx_.dispatch_compute(cb, "pack_sh_rest_quantized",
                           {sh_rest_f_.binding(), out_q.binding()},
-                          {{&count_, sizeof(count_)}},
+                          {{&count_, sizeof(count_)}, {&sh_stride_, sizeof(sh_stride_)}},
                           num_blocks * static_cast<uint32_t>(IGS_SH_BLOCK_GAUSSIANS), 1, 1,
                           static_cast<uint32_t>(IGS_SH_BLOCK_GAUSSIANS), 1, 1);
     MetalContext::commit_and_wait(cb);

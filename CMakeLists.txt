@@ -102,6 +102,9 @@ target_include_directories(instantgs_metal PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/metal/shaders"
 )
 target_compile_options(instantgs_metal PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+# SPZ v4 uses Zstandard. Keep the apps and Python wheel independent of Homebrew at runtime.
+find_package(zstd CONFIG REQUIRED HINTS /opt/homebrew/opt/zstd /usr/local/opt/zstd)
+target_link_libraries(instantgs_metal PRIVATE zstd::libzstd_static)
 target_link_libraries(instantgs_metal PUBLIC
     "-framework Metal"
     "-framework QuartzCore"
@@ -161,12 +164,20 @@ endif()
 
 if(INSTANTGS_BUILD_TESTS)
     enable_testing()
+    add_executable(instantgs-spz-test metal/tests/test_spz.cpp)
+    target_link_libraries(instantgs-spz-test PRIVATE instantgs_metal zstd::libzstd_static)
+    add_test(NAME instantgs-spz-test COMMAND instantgs-spz-test)
+
     # Verification & benchmark executable.
     add_executable(instantgs-metal-test
         metal/tests/test_main.mm
     )
     target_compile_options(instantgs-metal-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
     target_link_libraries(instantgs-metal-test PRIVATE instantgs_metal)
+
+    add_executable(instantgs-metal-sh4-test metal/tests/test_sh4.mm)
+    target_compile_options(instantgs-metal-sh4-test PRIVATE -O3 -fobjc-arc -Wall -Wextra)
+    target_link_libraries(instantgs-metal-sh4-test PRIVATE instantgs_metal)
 
     # Phase 2 training & gradient verification executable.
     add_executable(instantgs-metal-train-test
@@ -298,6 +309,7 @@ if(INSTANTGS_BUILD_TESTS)
 
     foreach(_t
         instantgs-metal-test
+        instantgs-metal-sh4-test
         instantgs-metal-train-test
         instantgs-metal-phase3-test
         instantgs-metal-phase4-test
@@ -672,6 +684,7 @@ if(INSTANTGS_BUILD_STUDIO)
             "${CMAKE_CURRENT_SOURCE_DIR}"
             "${STUDIO_WEBP_LIB}"
             "${STUDIO_SHARPYUV_LIB}"
+            "$<TARGET_FILE:zstd::libzstd_static>"
         DEPENDS instantgs_studio_bridge instantgs_metallib
             $<$<TARGET_EXISTS:instantgs-heic-extract>:instantgs-heic-extract>
             $<$<TARGET_EXISTS:instantgs-vision-mask>:instantgs-vision-mask>
@@ -695,7 +708,7 @@ if(INSTANTGS_BUILD_STUDIO)
         add_test(NAME instantgs-preparation-test
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/metal/studio/build_studio_app.sh"
                 "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}"
-                "${STUDIO_WEBP_LIB}" "${STUDIO_SHARPYUV_LIB}" --test-preparation
+                "${STUDIO_WEBP_LIB}" "${STUDIO_SHARPYUV_LIB}" "$<TARGET_FILE:zstd::libzstd_static>" --test-preparation
         )
 
         add_executable(instantgs-studio-test

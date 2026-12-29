@@ -1,5 +1,6 @@
 #include "metal/cli/color_match.h"
 #include "metal/common/exporters.h"
+#include "metal/common/sh_rest_codes.h"
 #include "metal/training/live_train_session.h"
 #include "metal/training/metal_knn.h"
 #include "metal/training/metal_structure_tensor.h"
@@ -73,7 +74,8 @@ LiveTrainSession::LiveTrainSession(
         }
         GaussianScene gs{};
         gs.count = loaded.count;
-        gs.sh_degree = loaded.sh_degree;
+        gs.sh_degree = std::min(loaded.sh_degree, cfg_.max_sh_degree);
+        gs.sh_stride = igs_metal::reserve_training_sh(loaded.sh_rest_f, loaded.count, loaded.sh_degree, cfg_.max_sh_degree);
         gs.compact_box_mult = cfg_.compact_box_mult;
         gs.means3D = loaded.means3D.data();
         gs.scales_raw = loaded.scales_raw.data();
@@ -94,7 +96,7 @@ LiveTrainSession::LiveTrainSession(
         compute_knn3_mean_dist2(ctx_, rast_, scene_.points_xyz.data(), init_P, dist2);
 
         std::vector<float> scales(3u * init_P), rots(4u * init_P, 0.0f), ops(init_P),
-                           dc(3u * init_P), rest(45u * init_P, 0.0f);
+                           dc(3u * init_P), rest(size_t(init_P) * 3 * igs_sh_stride(cfg_.max_sh_degree), 0.0f);
         const float init_logit = std::log(cfg_.pcd_init_opacity / (1.0f - cfg_.pcd_init_opacity));
         for (uint32_t i = 0; i < init_P; ++i) {
             const float log_s = std::log(std::sqrt(std::max(dist2[i], 1.0e-7f)));
@@ -111,6 +113,7 @@ LiveTrainSession::LiveTrainSession(
         GaussianScene gs{};
         gs.count = init_P;
         gs.sh_degree = 0u;
+        gs.sh_stride = igs_sh_stride(cfg_.max_sh_degree);
         gs.compact_box_mult = cfg_.compact_box_mult;
         gs.means3D = scene_.points_xyz.data();
         gs.scales_raw = scales.data();

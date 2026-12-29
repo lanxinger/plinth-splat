@@ -16,8 +16,8 @@ struct ExportGaussianData {
     const float* rotations = nullptr;   // [P * 4] (w, x, y, z)
     const float* opacities = nullptr;   // [P]     logit opacity
     const float* sh_dc = nullptr;       // [P * 3]
-    const float* sh_rest_f = nullptr;   // [P * 3 * 15] channel-major (nullable)
-    std::string model;                  // optional SOG v3 model tag: "", "antialiased", or "2dgs"
+    const float* sh_rest_f = nullptr;   // [P, 3, 15] for SH0–3 or [P, 3, 24] for SH4 channel-major (nullable)
+    std::string model;                  // "", "antialiased", or "2dgs" (SOG only)
     const float* opacity_linear = nullptr;  // optional linear opacity (allows SOG v3 A > 1 up to 1.5625)
 };
 
@@ -30,7 +30,7 @@ struct OwnedGaussianData {
     std::vector<float> opacities;   // [P]
     std::vector<float> opacity_linear;  // non-empty when any Gaussian has A > 1.0 (SOG v3 §3.6)
     std::vector<float> sh_dc;       // [P * 3]
-    std::vector<float> sh_rest_f;   // [P * 3 * 15]
+    std::vector<float> sh_rest_f;   // [P, 3, 15] for SH0–3 or [P, 3, 24] for SH4
     std::string model;              // "", "antialiased", or "2dgs"
 };
 
@@ -43,14 +43,18 @@ struct SogExportOptions {
 // Exports antimatter15 / web-viewer compatible .splat (32 bytes/Gaussian, importance-sorted).
 void export_splat(const std::string& path, const ExportGaussianData& data);
 
-// Exports Niantic Scaniverse SPZ v2 gzip-compressed Gaussian Splat format.
+// Writes the SPZ v4 container with independently compressed Zstandard streams.
+inline constexpr uint32_t kSpzExportVersion = 4;
 void export_spz(const std::string& path, const ExportGaussianData& data, uint8_t fractional_bits = 12);
 
-// Loads an SPZ v2 file back into InstantGS host float arrays (for round-trip verification & viewing).
+// Reads SPZ v4 and legacy gzip v2/v3 scenes into the renderer's SH0–4 layout.
 void load_spz(const std::string& path, OwnedGaussianData& out);
 
 // Loads an antimatter15 / web-viewer .splat file (32 bytes/Gaussian) into InstantGS host float arrays.
 void load_splat(const std::string& path, OwnedGaussianData& out);
+
+// Writes only the active bands, in channel-major PLY order.
+void export_ply(const std::string& path, const ExportGaussianData& data);
 
 // Loads a standard 3DGS / InstantGS binary little-endian point_cloud.ply into host float arrays.
 void load_ply_gaussians(const std::string& path, OwnedGaussianData& out);

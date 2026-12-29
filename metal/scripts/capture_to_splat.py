@@ -2731,7 +2731,7 @@ def main() -> int:
     ap.add_argument("--mask-soft", action="store_true",
                     help="Save 8-bit soft alpha matte instead of binary 0/255 PNG")
     ap.add_argument("--no-undistort", action="store_true", help="Disable automatic lens undistortion")
-    ap.add_argument("--sh-degree", type=int, default=None, help="Max spherical harmonics degree (0..3)")
+    ap.add_argument("--sh-degree", type=int, default=None, help="Max spherical harmonics degree (0..4)")
     ap.add_argument("--batch-size", type=int, default=0, help="Explicit views per training step (0=auto/progressive)")
     ap.add_argument("--low-vram", action="store_true", help="Force bounded LRU image cache")
     ap.add_argument("--mcmc", action="store_true", help="Enable 3DGS-MCMC relocation densification")

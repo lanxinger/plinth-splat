@@ -2,13 +2,19 @@
 #include "metal/shaders/shader_types.h"
 
 #include <zlib.h>
+#include <zstd.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -20,8 +26,11 @@ namespace {
 constexpr float kShC0 = 0.28209479177387814f;
 constexpr float kSpzColorScale = 0.15f;
 constexpr uint32_t kSpzMagic = 0x5053474Eu;  // "NGSP" little-endian
-constexpr uint32_t kSpzVersion = 2u;
+constexpr uint8_t kSpzAntialiased = 1;
+constexpr uint8_t kMaxFractionalBits = 24;
 
+// https://github.com/nianticlabs/spz#file-format
+// The legacy gzip header ends just before toc_offset, with num_streams reserved.
 struct SpzHeader {
     uint32_t magic;
     uint32_t version;
@@ -29,9 +38,28 @@ struct SpzHeader {
     uint8_t sh_degree;
     uint8_t fractional_bits;
     uint8_t flags;
-    uint8_t reserved;
+    uint8_t num_streams;
+    uint32_t toc_offset;
+    uint8_t reserved[12];
 };
-static_assert(sizeof(SpzHeader) == 16, "SpzHeader must be 16 bytes");
+struct SpzTocEntry {
+    uint64_t compressed;
+    uint64_t uncompressed;
+};
+static_assert(std::endian::native == std::endian::little);
+static_assert(sizeof(SpzHeader) == 32 && offsetof(SpzHeader, toc_offset) == 16);
+static_assert(sizeof(SpzTocEntry) == 16);
+
+using SpzStreams = std::array<std::vector<uint8_t>, 6>;
+using SpzToc = std::array<SpzTocEntry, 6>;
+
+// Plinth / PLY is right-down-forward. SPZ is right-up-back. A half-turn
+// about X flips Y and Z in positions and quaternions, and these real SH terms.
+constexpr float kSpzShSign[IGS_SH4_REST_COEFFS] = {
+    -1, -1, 1,  -1, 1, 1, -1, 1,  -1, 1, -1, -1, 1, -1, 1,
+    // Match nianticlabs/spz coordinateConverter.flipSh[23] (= y) on the wire.
+    -1, 1, -1, 1, 1, -1, 1, -1, -1
+};
 
 inline float sigmoidf_safe(float x) {
     if (x >= 0.0f) {
@@ -52,37 +80,64 @@ inline uint8_t to_u8(float v) {
 }
 
 inline uint8_t quantize_sh_spz(float x, int bucket_size) {
-    const int q = static_cast<int>(std::lround(x * 128.0f + 128.0f));
+    const int q = static_cast<int>(std::lround(std::clamp(x, -1.0f, 1.0f) * 128.0f)) + 128;
     const int rounded = ((q + bucket_size / 2) / bucket_size) * bucket_size;
     return static_cast<uint8_t>(std::clamp(rounded, 0, 255));
 }
 
-inline int sh_dim_for_degree(uint32_t deg) {
-    switch (deg) {
-        case 0: return 0;
-        case 1: return 3;
-        case 2: return 8;
-        default: return 15;
+std::array<size_t, 6> spz_stream_sizes(const SpzHeader& hdr) {
+    const size_t n = hdr.num_points;
+    return {9 * n, n, 3 * n, 3 * n, (hdr.version == 2 ? 3 : 4) * n,
+            3 * igs_sh_dim(hdr.sh_degree) * n};
+}
+
+// SPZ v3+ packs XYZW as a 2-bit omitted index and three sign/magnitude
+// 10-bit components. The omitted (largest) component is always positive.
+void pack_spz_rotation(const float* wxyz, uint8_t* dst) {
+    const float q[] = {wxyz[1], -wxyz[2], -wxyz[3], wxyz[0]};
+    int largest = 0;
+    float norm2 = 0.0f;
+    for (int j = 0; j < 4; ++j) {
+        norm2 += q[j] * q[j];
+        if (std::abs(q[j]) > std::abs(q[largest])) largest = j;
     }
+    uint32_t bits = 3u << 30;  // identity for a degenerate input
+    if (norm2 > 0.0f && std::isfinite(norm2)) {
+        const float inv = 1.0f / std::sqrt(norm2);
+        bits = largest;
+        for (int j = 0; j < 4; ++j) {
+            if (j == largest) continue;
+            const uint32_t sign = ((q[j] < 0) != (q[largest] < 0)) ? 512u : 0u;
+            const uint32_t magnitude = std::lround(std::abs(q[j]) * inv * (511.0f * std::sqrt(2.0f)));
+            bits = (bits << 10) | sign | magnitude;
+        }
+    }
+    std::memcpy(dst, &bits, sizeof(bits));
+}
+
+void unpack_spz_rotation(const uint8_t* src, float* wxyz) {
+    uint32_t bits;
+    std::memcpy(&bits, src, sizeof(bits));
+    const int largest = bits >> 30;
+    float q[4];
+    float remaining = 1.0f;
+    for (int j = 3; j >= 0; --j) {
+        if (j == largest) continue;
+        q[j] = float(bits & 511u) / (511.0f * std::sqrt(2.0f));
+        if (bits & 512u) q[j] = -q[j];
+        remaining -= q[j] * q[j];
+        bits >>= 10;
+    }
+    q[largest] = std::sqrt(std::max(0.0f, remaining));
+    wxyz[0] = q[3];
+    wxyz[1] = q[0];
+    wxyz[2] = -q[1];
+    wxyz[3] = -q[2];
 }
 
 void ensure_parent_dir(const std::string& path) {
     const auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent);
-}
-
-void gz_write_all(gzFile gz, const void* ptr, size_t bytes) {
-    const uint8_t* p = static_cast<const uint8_t*>(ptr);
-    size_t remaining = bytes;
-    while (remaining > 0) {
-        const unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(remaining, 1u << 28));
-        const int written = gzwrite(gz, p, chunk);
-        if (written <= 0) {
-            throw std::runtime_error("gzwrite failed while writing SPZ file");
-        }
-        p += written;
-        remaining -= static_cast<size_t>(written);
-    }
 }
 
 void gz_read_all(gzFile gz, void* ptr, size_t bytes) {
@@ -97,6 +152,120 @@ void gz_read_all(gzFile gz, void* ptr, size_t bytes) {
         p += got;
         remaining -= static_cast<size_t>(got);
     }
+}
+
+template <typename Job>
+void for_spz_streams(size_t count, Job job) {
+    std::array<std::future<void>, 6> tasks;
+    for (size_t i = 0; i < count; ++i) {
+        tasks[i] = std::async(std::launch::async, job, i);
+    }
+    for (size_t i = 0; i < count; ++i) tasks[i].get();
+}
+
+void write_spz_v4(const std::string& path, const SpzHeader& hdr, SpzStreams& streams) {
+    SpzToc toc{};
+    for_spz_streams(hdr.num_streams, [&](size_t i) {
+        auto& src = streams[i];
+        std::vector<uint8_t> frame(ZSTD_compressBound(src.size()));
+        const size_t size = ZSTD_compress(frame.data(), frame.size(), src.data(), src.size(), 12);
+        if (ZSTD_isError(size)) {
+            throw std::runtime_error(std::string("SPZ compression failed: ") + ZSTD_getErrorName(size));
+        }
+        toc[i] = {size, src.size()};
+        frame.resize(size);
+        src.swap(frame);
+    });
+
+    std::ofstream file(path, std::ios::binary);
+    if (!file) throw std::runtime_error("Failed to open .spz for writing: " + path);
+    file.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    file.write(reinterpret_cast<const char*>(toc.data()), hdr.num_streams * sizeof(SpzTocEntry));
+    for (size_t i = 0; i < hdr.num_streams; ++i) {
+        file.write(reinterpret_cast<const char*>(streams[i].data()), streams[i].size());
+    }
+    file.close();
+    if (!file) throw std::runtime_error("Failed while writing .spz: " + path);
+}
+
+void check_spz_header(const SpzHeader& hdr, uint64_t file_size) {
+    // Match the reference loader's sanity bound before allocating from the file's point count.
+    if (hdr.magic != kSpzMagic || hdr.sh_degree > IGS_SH_MAX_DEGREE || hdr.fractional_bits > kMaxFractionalBits ||
+        !hdr.num_points || hdr.num_points > INT32_MAX || uint64_t(hdr.num_points) * 9 > file_size * 1024) {
+        throw std::runtime_error("Invalid SPZ header");
+    }
+}
+
+void read_spz_streams(const std::string& path, SpzHeader& hdr, SpzStreams& streams) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) throw std::runtime_error("Failed to open .spz for reading: " + path);
+    const std::streamoff file_size = file.tellg();
+    file.seekg(0);
+    if (file_size < 2) throw std::runtime_error("Truncated SPZ file: " + path);
+    if (file.get() == 0x1f && file.peek() == 0x8b) {
+        file.close();
+        std::unique_ptr<gzFile_s, decltype(&gzclose)> gz(gzopen(path.c_str(), "rb"), gzclose);
+        if (!gz) throw std::runtime_error("Failed to open gzipped SPZ: " + path);
+        gz_read_all(gz.get(), &hdr, offsetof(SpzHeader, toc_offset));
+        check_spz_header(hdr, file_size);
+        if (hdr.version != 2 && hdr.version != 3) {
+            throw std::runtime_error("Unsupported gzip SPZ version: " + std::to_string(hdr.version));
+        }
+        const auto sizes = spz_stream_sizes(hdr);
+        for (size_t i = 0; i < streams.size(); ++i) {
+            streams[i].resize(sizes[i]);
+            gz_read_all(gz.get(), streams[i].data(), sizes[i]);
+        }
+        return;
+    }
+
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) {
+        throw std::runtime_error("Truncated SPZ header: " + path);
+    }
+    check_spz_header(hdr, file_size);
+    if (hdr.version != 4) throw std::runtime_error("Unsupported SPZ version: " + std::to_string(hdr.version));
+    const size_t toc_bytes = hdr.num_streams * sizeof(SpzTocEntry);
+    if (hdr.num_streams != (hdr.sh_degree ? 6 : 5) || hdr.toc_offset < sizeof(hdr) ||
+        hdr.toc_offset + toc_bytes > uint64_t(file_size)) {
+        throw std::runtime_error("Invalid SPZ stream table: " + path);
+    }
+
+    // Skip optional vendor extensions between the header and the table.
+    SpzToc toc{};
+    file.seekg(hdr.toc_offset);
+    if (!file.read(reinterpret_cast<char*>(toc.data()), toc_bytes)) {
+        throw std::runtime_error("Truncated SPZ stream table: " + path);
+    }
+    const auto sizes = spz_stream_sizes(hdr);
+    uint64_t remaining = file_size - hdr.toc_offset - toc_bytes;
+    for (size_t i = 0; i < hdr.num_streams; ++i) {
+        if (toc[i].uncompressed != sizes[i] || !toc[i].compressed || toc[i].compressed > remaining) {
+            throw std::runtime_error("Invalid SPZ stream size: " + path);
+        }
+        remaining -= toc[i].compressed;
+    }
+    if (remaining) throw std::runtime_error("Unexpected trailing SPZ data: " + path);
+
+    for (size_t i = 0; i < hdr.num_streams; ++i) {
+        streams[i].resize(toc[i].compressed);
+        if (!file.read(reinterpret_cast<char*>(streams[i].data()), streams[i].size())) {
+            throw std::runtime_error("Truncated SPZ stream: " + path);
+        }
+    }
+    for_spz_streams(hdr.num_streams, [&](size_t i) {
+        auto& src = streams[i];
+        const auto content_size = ZSTD_getFrameContentSize(src.data(), src.size());
+        if (content_size != ZSTD_CONTENTSIZE_UNKNOWN && content_size != sizes[i]) {
+            throw std::runtime_error("Invalid SPZ frame size: " + path);
+        }
+        std::vector<uint8_t> data(sizes[i]);
+        const size_t size = ZSTD_decompress(data.data(), data.size(), src.data(), src.size());
+        if (ZSTD_isError(size) || size != sizes[i]) {
+            throw std::runtime_error("Failed to decompress SPZ stream " + std::to_string(i) + ": " + path);
+        }
+        src.swap(data);
+    });
 }
 
 }  // namespace
@@ -164,170 +333,109 @@ void export_splat(const std::string& path, const ExportGaussianData& data) {
 }
 
 void export_spz(const std::string& path, const ExportGaussianData& data, uint8_t fractional_bits) {
-    const uint32_t P = data.count;
-    const uint32_t deg = std::min(data.sh_degree, 3u);
-    const uint32_t effective_deg = (data.sh_rest_f != nullptr) ? deg : 0u;
-    const int sh_dim = sh_dim_for_degree(effective_deg);
+    if (!data.count || data.count > INT32_MAX || !data.means3D || !data.rotations ||
+        !data.scales_raw || !data.opacities || !data.sh_dc) {
+        throw std::invalid_argument("SPZ export needs a non-empty Gaussian scene");
+    }
+    if (fractional_bits > kMaxFractionalBits) {
+        throw std::invalid_argument("SPZ fractional bits must be in the range 0–24");
+    }
     ensure_parent_dir(path);
 
     SpzHeader hdr{};
     hdr.magic = kSpzMagic;
-    hdr.version = kSpzVersion;
-    hdr.num_points = P;
-    hdr.sh_degree = static_cast<uint8_t>(effective_deg);
+    hdr.version = kSpzExportVersion;
+    hdr.num_points = data.count;
+    if (data.sh_degree > IGS_SH_MAX_DEGREE) throw std::invalid_argument("Unsupported SH degree");
+    hdr.sh_degree = data.sh_rest_f ? data.sh_degree : 0u;
     hdr.fractional_bits = fractional_bits;
-    hdr.flags = 0u;
-    hdr.reserved = 0u;
+    hdr.flags = data.model == "antialiased" ? kSpzAntialiased : 0;
+    hdr.num_streams = hdr.sh_degree ? 6 : 5;
+    hdr.toc_offset = sizeof(hdr);
 
-    const float pos_scale = static_cast<float>(1u << fractional_bits);
-    std::vector<uint8_t> positions(size_t(P) * 9u);
-    std::vector<uint8_t> alphas(P);
-    std::vector<uint8_t> colors(size_t(P) * 3u);
-    std::vector<uint8_t> scales(size_t(P) * 3u);
-    std::vector<uint8_t> rotations(size_t(P) * 3u);
-    std::vector<uint8_t> sh(size_t(P) * size_t(sh_dim) * 3u);
-
-    for (uint32_t i = 0; i < P; ++i) {
-        for (int c = 0; c < 3; ++c) {
-            const int32_t q = std::clamp(
-                static_cast<int32_t>(std::lround(data.means3D[3u * i + c] * pos_scale)),
-                -8388608, 8388607);
-            const size_t base = size_t(i) * 9u + size_t(c) * 3u;
-            positions[base + 0u] = static_cast<uint8_t>(q & 0xFF);
-            positions[base + 1u] = static_cast<uint8_t>((q >> 8) & 0xFF);
-            positions[base + 2u] = static_cast<uint8_t>((q >> 16) & 0xFF);
+    SpzStreams streams;
+    const auto sizes = spz_stream_sizes(hdr);
+    for (size_t i = 0; i < streams.size(); ++i) streams[i].resize(sizes[i]);
+    auto& [positions, alphas, colors, scales, rotations, sh] = streams;
+    const float pos_scale = float(1u << fractional_bits);
+    const size_t sh_dim = igs_sh_dim(hdr.sh_degree);
+    const size_t stride = igs_sh_stride(hdr.sh_degree);
+    for (size_t i = 0; i < data.count; ++i) {
+        for (size_t c = 0; c < 3; ++c) {
+            const size_t j = 3 * i + c;
+            const float p = data.means3D[j] * (c == 0 ? pos_scale : -pos_scale);
+            const int32_t q = std::lround(std::clamp(p, -8388608.0f, 8388607.0f));
+            std::memcpy(&positions[3 * j], &q, 3);
+            colors[j] = to_u8(data.sh_dc[j] * (kSpzColorScale * 255.0f) + 127.5f);
+            scales[j] = to_u8((data.scales_raw[j] + 10.0f) * 16.0f);
         }
-
         alphas[i] = to_u8(sigmoidf_safe(data.opacities[i]) * 255.0f);
+        pack_spz_rotation(&data.rotations[4 * i], &rotations[4 * i]);
 
-        for (int c = 0; c < 3; ++c) {
-            colors[3u * i + c] = to_u8((data.sh_dc[3u * i + c] * kSpzColorScale + 0.5f) * 255.0f);
-            scales[3u * i + c] = to_u8((data.scales_raw[3u * i + c] + 10.0f) * 16.0f);
-        }
-
-        float w = data.rotations[4u * i + 0u];
-        float x = data.rotations[4u * i + 1u];
-        float y = data.rotations[4u * i + 2u];
-        float z = data.rotations[4u * i + 3u];
-        const float norm = std::sqrt(w * w + x * x + y * y + z * z);
-        if (norm > 0.0f) {
-            const float inv = (w < 0.0f ? -1.0f : 1.0f) / norm;
-            x *= inv; y *= inv; z *= inv;
-        } else {
-            x = y = z = 0.0f;
-        }
-        rotations[3u * i + 0u] = to_u8(x * 127.5f + 127.5f);
-        rotations[3u * i + 1u] = to_u8(y * 127.5f + 127.5f);
-        rotations[3u * i + 2u] = to_u8(z * 127.5f + 127.5f);
-
-        if (sh_dim > 0) {
-            // InstantGS sh_rest_f is [P, 3, 15]; SPZ stores [P, sh_dim, 3].
-            const float* src = data.sh_rest_f + size_t(i) * IGS_SH_REST_VALUES;
-            uint8_t* dst = sh.data() + size_t(i) * size_t(sh_dim) * 3u;
-            for (int k = 0; k < sh_dim; ++k) {
-                const int bucket = (k < 3) ? 8 : 16;  // SPZ v2: 5-bit deg1, 4-bit deg2-3
-                dst[3 * k + 0] = quantize_sh_spz(src[0 * IGS_SH_REST_COEFFS + k], bucket);
-                dst[3 * k + 1] = quantize_sh_spz(src[1 * IGS_SH_REST_COEFFS + k], bucket);
-                dst[3 * k + 2] = quantize_sh_spz(src[2 * IGS_SH_REST_COEFFS + k], bucket);
+        // Plinth uses [point, channel, coefficient], SPZ uses [point, coefficient, channel].
+        for (size_t k = 0; k < sh_dim; ++k) {
+            const int bucket = k < 3 ? 8 : 16;
+            for (size_t c = 0; c < 3; ++c) {
+                const float v = data.sh_rest_f[(3 * i + c) * stride + k];
+                sh[(i * sh_dim + k) * 3 + c] = quantize_sh_spz(v * kSpzShSign[k], bucket);
             }
         }
     }
-
-    gzFile gz = gzopen(path.c_str(), "wb6");
-    if (!gz) throw std::runtime_error("Failed to open .spz for writing: " + path);
-    try {
-        gz_write_all(gz, &hdr, sizeof(hdr));
-        if (P > 0u) {
-            gz_write_all(gz, positions.data(), positions.size());
-            gz_write_all(gz, alphas.data(), alphas.size());
-            gz_write_all(gz, colors.data(), colors.size());
-            gz_write_all(gz, scales.data(), scales.size());
-            gz_write_all(gz, rotations.data(), rotations.size());
-            if (!sh.empty()) gz_write_all(gz, sh.data(), sh.size());
-        }
-    } catch (...) {
-        gzclose(gz);
-        throw;
-    }
-    if (gzclose(gz) != Z_OK) {
-        throw std::runtime_error("Failed closing .spz file: " + path);
-    }
+    write_spz_v4(path, hdr, streams);
 }
 
 void load_spz(const std::string& path, OwnedGaussianData& out) {
-    gzFile gz = gzopen(path.c_str(), "rb");
-    if (!gz) throw std::runtime_error("Failed to open .spz for reading: " + path);
     SpzHeader hdr{};
-    std::vector<uint8_t> positions, alphas, colors, scales, rotations, sh;
-    try {
-        gz_read_all(gz, &hdr, sizeof(hdr));
-        if (hdr.magic != kSpzMagic || hdr.version != kSpzVersion) {
-            throw std::runtime_error("Unsupported SPZ header/version in: " + path);
-        }
-        const uint32_t P = hdr.num_points;
-        const int sh_dim = sh_dim_for_degree(hdr.sh_degree);
-        positions.resize(size_t(P) * 9u);
-        alphas.resize(P);
-        colors.resize(size_t(P) * 3u);
-        scales.resize(size_t(P) * 3u);
-        rotations.resize(size_t(P) * 3u);
-        sh.resize(size_t(P) * size_t(sh_dim) * 3u);
-        if (P > 0u) {
-            gz_read_all(gz, positions.data(), positions.size());
-            gz_read_all(gz, alphas.data(), alphas.size());
-            gz_read_all(gz, colors.data(), colors.size());
-            gz_read_all(gz, scales.data(), scales.size());
-            gz_read_all(gz, rotations.data(), rotations.size());
-            if (!sh.empty()) gz_read_all(gz, sh.data(), sh.size());
-        }
-    } catch (...) {
-        gzclose(gz);
-        throw;
-    }
-    gzclose(gz);
+    SpzStreams streams;
+    read_spz_streams(path, hdr, streams);
+    const auto& [positions, alphas, colors, scales, rotations, sh] = streams;
+    const size_t n = hdr.num_points;
+    const size_t sh_dim = igs_sh_dim(hdr.sh_degree);
+    const size_t stride = igs_sh_stride(hdr.sh_degree);
+    const float inv_pos_scale = 1.0f / float(1u << hdr.fractional_bits);
+    // Plinth's original v2 writer stored native coordinates without converting to RUB.
+    const bool legacy_v2 = hdr.version == 2;
 
-    const uint32_t P = hdr.num_points;
-    const int sh_dim = sh_dim_for_degree(hdr.sh_degree);
-    const float inv_pos_scale = 1.0f / static_cast<float>(1u << hdr.fractional_bits);
-
-    out.count = P;
+    out.count = hdr.num_points;
     out.sh_degree = hdr.sh_degree;
-    out.means3D.resize(size_t(P) * 3u);
-    out.scales_raw.resize(size_t(P) * 3u);
-    out.rotations.resize(size_t(P) * 4u);
-    out.opacities.resize(P);
-    out.sh_dc.resize(size_t(P) * 3u);
-    out.sh_rest_f.assign(size_t(P) * IGS_SH_REST_VALUES, 0.0f);
+    out.model = (hdr.flags & kSpzAntialiased) ? "antialiased" : "";
+    out.opacity_linear.clear();
+    out.means3D.resize(n * 3);
+    out.scales_raw.resize(n * 3);
+    out.rotations.resize(n * 4);
+    out.opacities.resize(n);
+    out.sh_dc.resize(n * 3);
+    out.sh_rest_f.assign(n * 3 * stride, 0.0f);
 
-    for (uint32_t i = 0; i < P; ++i) {
-        for (int c = 0; c < 3; ++c) {
-            const size_t base = size_t(i) * 9u + size_t(c) * 3u;
-            int32_t q = int32_t(positions[base + 0u])
-                      | (int32_t(positions[base + 1u]) << 8)
-                      | (int32_t(positions[base + 2u]) << 16);
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t c = 0; c < 3; ++c) {
+            const size_t j = 3 * i + c;
+            int32_t q = 0;
+            std::memcpy(&q, &positions[3 * j], 3);
             if (q & 0x800000) q |= ~0xFFFFFF;
-            out.means3D[3u * i + c] = float(q) * inv_pos_scale;
-            out.sh_dc[3u * i + c] = (float(colors[3u * i + c]) / 255.0f - 0.5f) / kSpzColorScale;
-            out.scales_raw[3u * i + c] = float(scales[3u * i + c]) / 16.0f - 10.0f;
+            out.means3D[j] = float(q) * (legacy_v2 || c == 0 ? inv_pos_scale : -inv_pos_scale);
+            out.sh_dc[j] = (float(colors[j]) / 255.0f - 0.5f) / kSpzColorScale;
+            out.scales_raw[j] = float(scales[j]) / 16.0f - 10.0f;
         }
         out.opacities[i] = inv_sigmoidf_safe(float(alphas[i]) / 255.0f);
 
-        const float rx = float(rotations[3u * i + 0u]) / 127.5f - 1.0f;
-        const float ry = float(rotations[3u * i + 1u]) / 127.5f - 1.0f;
-        const float rz = float(rotations[3u * i + 2u]) / 127.5f - 1.0f;
-        const float rw = std::sqrt(std::max(0.0f, 1.0f - (rx * rx + ry * ry + rz * rz)));
-        out.rotations[4u * i + 0u] = rw;
-        out.rotations[4u * i + 1u] = rx;
-        out.rotations[4u * i + 2u] = ry;
-        out.rotations[4u * i + 3u] = rz;
+        float* rot = &out.rotations[4 * i];
+        if (legacy_v2) {
+            float remaining = 1.0f;
+            for (size_t j = 0; j < 3; ++j) {
+                rot[j + 1] = float(rotations[3 * i + j]) / 127.5f - 1.0f;
+                remaining -= rot[j + 1] * rot[j + 1];
+            }
+            rot[0] = std::sqrt(std::max(0.0f, remaining));
+        } else {
+            unpack_spz_rotation(&rotations[4 * i], rot);
+        }
 
-        if (sh_dim > 0) {
-            const uint8_t* src = sh.data() + size_t(i) * size_t(sh_dim) * 3u;
-            float* dst = out.sh_rest_f.data() + size_t(i) * IGS_SH_REST_VALUES;
-            for (int k = 0; k < sh_dim; ++k) {
-                dst[0 * IGS_SH_REST_COEFFS + k] = (float(src[3 * k + 0]) - 128.0f) / 128.0f;
-                dst[1 * IGS_SH_REST_COEFFS + k] = (float(src[3 * k + 1]) - 128.0f) / 128.0f;
-                dst[2 * IGS_SH_REST_COEFFS + k] = (float(src[3 * k + 2]) - 128.0f) / 128.0f;
+        for (size_t k = 0; k < sh_dim; ++k) {
+            const float sign = legacy_v2 ? 1.0f : kSpzShSign[k];
+            for (size_t c = 0; c < 3; ++c) {
+                const uint8_t v = sh[(i * sh_dim + k) * 3 + c];
+                out.sh_rest_f[(3 * i + c) * stride + k] = sign * (float(v) - 128.0f) / 128.0f;
             }
         }
     }
@@ -430,6 +538,47 @@ float ply_read_as_float(const uint8_t* ptr, const std::string& t) {
 
 }  // namespace
 
+void export_ply(const std::string& path, const ExportGaussianData& d) {
+    const uint32_t P = d.count;
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent);
+    std::ofstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("Failed to open PLY for writing: " + path);
+
+    const uint32_t degree = d.sh_rest_f ? d.sh_degree : 0u;
+    if (degree > IGS_SH_MAX_DEGREE) throw std::invalid_argument("Unsupported SH degree");
+    const uint32_t sh_dim = igs_sh_dim(degree);
+    const uint32_t stride = igs_sh_stride(degree);
+    const uint32_t rest_vals = 3u * sh_dim;
+
+    f << "ply\n"
+      << "format binary_little_endian 1.0\n"
+      << "element vertex " << P << "\n"
+      << "property float x\nproperty float y\nproperty float z\n"
+      << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
+    for (uint32_t i = 0; i < rest_vals; ++i) f << "property float f_rest_" << i << "\n";
+    f << "property float opacity\n"
+      << "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+      << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+      << "end_header\n";
+
+    for (uint32_t i = 0; i < P; ++i) {
+        f.write(reinterpret_cast<const char*>(d.means3D + 3u * i), 3u * sizeof(float));
+        f.write(reinterpret_cast<const char*>(d.sh_dc + 3u * i), 3u * sizeof(float));
+        if (sh_dim > 0u) {
+            const float* g_rest = d.sh_rest_f + size_t(i) * 3u * stride;
+            for (uint32_t ch = 0u; ch < 3u; ++ch) {
+                f.write(reinterpret_cast<const char*>(g_rest + ch * stride),
+                        sh_dim * sizeof(float));
+            }
+        }
+        f.write(reinterpret_cast<const char*>(d.opacities + i), sizeof(float));
+        f.write(reinterpret_cast<const char*>(d.scales_raw + 3u * i), 3u * sizeof(float));
+        f.write(reinterpret_cast<const char*>(d.rotations + 4u * i), 4u * sizeof(float));
+    }
+    if (!f) throw std::runtime_error("Failed while writing PLY: " + path);
+}
+
 void load_ply_gaussians(const std::string& path, OwnedGaussianData& out) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Failed to open PLY for reading: " + path);
@@ -523,25 +672,20 @@ void load_ply_gaussians(const std::string& path, OwnedGaussianData& out) {
     }
 
     // Discover contiguous f_rest_0..N-1 properties and check type/layout.
-    std::vector<const PlyProp*> prest;
-    int max_rest_idx = -1;
-    for (int k = 0; k < IGS_SH_REST_VALUES; ++k) {
-        const PlyProp* pp = find_prop(*vertex_elem, "f_rest_" + std::to_string(k));
-        if (pp) {
-            if (static_cast<int>(prest.size()) != k) {
-                throw std::runtime_error("PLY has non-contiguous f_rest_* properties: " + path);
-            }
-            prest.push_back(pp);
-            max_rest_idx = k;
-        }
-    }
-    const size_t rest_n = prest.size();
-    if (rest_n != 0u && rest_n != 9u && rest_n != 24u && rest_n != 45u) {
+    const size_t rest_n = std::count_if(vertex_elem->props.begin(), vertex_elem->props.end(),
+        [](const PlyProp& prop) { return prop.name.starts_with("f_rest_"); });
+    if (rest_n != 0u && rest_n != 9u && rest_n != 24u && rest_n != 45u && rest_n != 72u) {
         throw std::runtime_error(
             "PLY has unsupported f_rest property count (" + std::to_string(rest_n) +
-            "; expected 0, 9, 24, or 45): " + path);
+            "; expected 0, 9, 24, 45, or 72): " + path);
     }
-    const size_t rest_k = rest_n / 3u;  // 0, 3, 8, or 15 per RGB channel
+    std::vector<const PlyProp*> prest(rest_n);
+    for (size_t k = 0; k < rest_n; ++k) {
+        prest[k] = find_prop(*vertex_elem, "f_rest_" + std::to_string(k));
+        if (!prest[k]) throw std::runtime_error("PLY has non-contiguous f_rest_* properties: " + path);
+    }
+    const size_t rest_k = rest_n / 3u;  // 0, 3, 8, 15, or 24 per RGB channel
+    const size_t stride = rest_k == 24u ? IGS_SH4_REST_COEFFS : IGS_SH_REST_COEFFS;
 
     bool rest_quantized = false;
     const PlyElem* exp_elem = nullptr;
@@ -593,7 +737,7 @@ void load_ply_gaussians(const std::string& path, OwnedGaussianData& out) {
     out.rotations.resize(size_t(vertex_count) * 4u);
     out.opacities.resize(vertex_count);
     out.sh_dc.resize(size_t(vertex_count) * 3u);
-    out.sh_rest_f.assign(size_t(vertex_count) * IGS_SH_REST_VALUES, 0.0f);
+    out.sh_rest_f.assign(size_t(vertex_count) * 3 * stride, 0.0f);
 
     std::vector<int8_t> raw_codes;
     std::vector<int8_t> exponents;
@@ -632,7 +776,7 @@ void load_ply_gaussians(const std::string& path, OwnedGaussianData& out) {
                         for (size_t c = 0; c < rest_k; ++c) {
                             const size_t src_idx = ch * rest_k + c;
                             const float v = ply_read_as_float(row.data() + prest[src_idx]->offset, prest[src_idx]->type);
-                            out.sh_rest_f[size_t(i) * IGS_SH_REST_VALUES + ch * IGS_SH_REST_COEFFS + c] = v;
+                            out.sh_rest_f[(size_t(i) * 3 + ch) * stride + c] = v;
                             if (v != 0.0f) any_rest_nonzero = true;
                         }
                     }
@@ -674,7 +818,7 @@ void load_ply_gaussians(const std::string& path, OwnedGaussianData& out) {
                     const float v = std::ldexp(
                         static_cast<float>(raw_codes[size_t(i) * rest_n + src_idx]),
                         static_cast<int>(exponents[blk * rest_n + src_idx]));
-                    out.sh_rest_f[size_t(i) * IGS_SH_REST_VALUES + ch * IGS_SH_REST_COEFFS + c] = v;
+                    out.sh_rest_f[(size_t(i) * 3 + ch) * stride + c] = v;
                     if (v != 0.0f) any_rest_nonzero = true;
                 }
             }
@@ -682,7 +826,8 @@ void load_ply_gaussians(const std::string& path, OwnedGaussianData& out) {
     }
 
     uint32_t sh_deg = 0u;
-    if (any_rest_nonzero && max_rest_idx >= 0) {
+    if (rest_k == 24u) sh_deg = 4u;
+    else if (any_rest_nonzero) {
         if (rest_k == 15u) sh_deg = 3u;
         else if (rest_k == 8u) sh_deg = 2u;
         else if (rest_k == 3u) sh_deg = 1u;

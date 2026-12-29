@@ -224,7 +224,7 @@ kernel void prepare_indirect_dispatch(
     const uint32_t dup_tgs = (clamped > 0u) ? ((u.num_gaussians + 127u) / 128u) : 0u;
     const uint32_t rng_tgs = (clamped > 0u) ? ((clamped + 255u) / 256u) : 0u;
     const uint32_t g_tgs128 = (overflow == 0u) ? ((u.num_gaussians + 127u) / 128u) : 0u;
-    const uint32_t rest_elems = u.num_gaussians * IGS_SH_REST_VALUES;
+    const uint32_t rest_elems = u.num_gaussians * u.sh_values;
     const uint32_t rest_tgs256 = (overflow == 0u) ? ((rest_elems + 255u) / 256u) : 0u;
 
     out->args_dup       = { dup_tgs, 1u, 1u, 0u };

@@ -32,7 +32,7 @@ struct ExportStudioInspectorView: View {
                             .foregroundStyle(PlinthDesign.text)
                         Toggle("PlayCanvas SOG v3 (.sog)", isOn: $vm.exportSelection.exportSOG)
                             .font(PlinthDesign.bodyFont(11.5))
-                        Toggle("Scaniverse SPZ v2 (.spz)", isOn: $vm.exportSelection.exportSPZ)
+                        Toggle("\(IGSStudioEngine.spzExportLabel) (.spz)", isOn: $vm.exportSelection.exportSPZ)
                             .font(PlinthDesign.bodyFont(11.5))
                         Toggle("Web-Viewer Splat (.splat)", isOn: $vm.exportSelection.exportSplat)
                             .font(PlinthDesign.bodyFont(11.5))

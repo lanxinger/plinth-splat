@@ -13,6 +13,7 @@
 #include <vector>
 
 #import "metal/studio/Bridge/IGSStudioEngine.h"
+#include "metal/common/exporters.h"
 
 namespace fs = std::filesystem;
 
@@ -266,6 +267,35 @@ int main() {
                 [sEng undoEdit];
                 check([sEng sceneBounds].aliveCount == 2, "Undo after inverted box crop must restore both splats");
                 std::printf("[Studio Test] Inverted box crop normalization OK\n");
+
+                NSString* spzPath = [NSString stringWithUTF8String:(synthDir + "/mini.spz").c_str()];
+                IGSExportResult* spz = [sEng exportSPZToPath:spzPath fractionalBits:12 decimateCount:0 error:&sErr];
+                check([spz.summary isEqualToString:@"SPZ v4"] && spz.gaussianCount == 2, "SPZ v4 export summary");
+                IGSProbeResult* probe = [IGSStudioEngine probeInputAtPath:spzPath];
+                check(probe.isTrainedScene && [probe.kind isEqualToString:@"SPZ"], "SPZ scene probe");
+                check([sEng loadTrainedSceneAtPath:spzPath error:&sErr] && [sEng sceneBounds].aliveCount == 2,
+                      sErr ? [sErr.localizedDescription UTF8String] : "reload mini.spz failed");
+                std::printf("[Studio Test] SPZ v4 export and reload OK\n");
+
+                // A 90° turn about Z preserves the m=+4 term, cos(4*phi).
+                const std::string sh4Path = synthDir + "/sh4.ply";
+                const float xyz[] = {0, 0, 1}, sc[] = {-2, -2, -2}, quat[] = {1, 0, 0, 0};
+                const float dc[] = {0, 0, 0}, opacity = 1;
+                float sh4[72] = {};
+                sh4[71] = 0.5f;
+                igs_metal::export_ply(sh4Path, {1, 4, xyz, sc, quat, &opacity, dc, sh4, {}});
+                check([sEng loadTrainedSceneAtPath:[NSString stringWithUTF8String:sh4Path.c_str()] error:&sErr],
+                      "Open SH4 PLY");
+                [sEng rotateSceneAxis:2 degrees:90.0f];
+                check([sEng exportSPZToPath:spzPath fractionalBits:12 decimateCount:0 error:&sErr] != nil,
+                      "Export rotated SH4");
+                check([sEng loadTrainedSceneAtPath:spzPath error:&sErr] && [sEng currentSnapshot].shDegree == 4,
+                      "Reopen SH4 SPZ");
+                igs_metal::OwnedGaussianData loaded;
+                igs_metal::load_spz(spzPath.fileSystemRepresentation, loaded);
+                check(loaded.sh_rest_f.size() == 72 && loaded.sh_rest_f.back() == 0.5f,
+                      "SH4 term lost during Studio rotation or SPZ export");
+
                 test_compare_projection(sEng, fs::path(synthDir) / "compare");
                 test_holdout_and_cancellation(sEng, fs::path(synthDir) / "compare");
                 fs::remove_all(synthDir);
@@ -444,7 +474,7 @@ int main() {
                         b0.extent, (long)beforeCrop, (long)afterCrop,
                         (long)[eng sceneBounds].aliveCount, (long)rDecMesh.faceCount);
 
-            // 8. Export SOG v3, SPZ v2, .splat from edited scene
+            // 8. Export SOG v3, SPZ v4, .splat from edited scene
             IGSExportResult* rSog = [eng exportSOGToPath:[NSString stringWithUTF8String:(outDir + "/edited.sog").c_str()]
                                              paletteSize:0 decimateCount:0 error:&err];
             check(rSog != nil && rSog.fileSizeBytes > 1000, err ? [err.localizedDescription UTF8String] : "SOG export failed");

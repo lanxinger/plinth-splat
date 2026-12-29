@@ -38,12 +38,13 @@ struct GaussianScene {
     const float* rotations = nullptr;   // [count * 4] (w, x, y, z)
     const float* opacities = nullptr;   // [count]     (logit opacity)
     const float* sh_dc = nullptr;       // [count * 3]
-    // Provide EITHER quantized sh_rest_q (InstantGS int8 blocks) OR float sh_rest_f ([count, 3, 15]).
+    // Provide EITHER quantized sh_rest_q (InstantGS int8 blocks) OR float sh_rest_f ([count, 3, sh_stride]).
     const int8_t* sh_rest_q = nullptr;
     size_t sh_rest_q_bytes = 0;
-    const float* sh_rest_f = nullptr;   // [count * 45]
+    const float* sh_rest_f = nullptr;
     const float* opacity_linear = nullptr;  // optional SOG v3 linear opacity (supports A > 1)
     bool compact_fp16 = false;          // Wave 10: inference-only 24B half-precision geom+DC layout
+    uint32_t sh_stride = 0;  // 0 derives 15 or 24 from sh_degree. Training may reserve 24 early.
 };
 
 struct RenderTimings {
@@ -333,6 +334,8 @@ public:
 
     // Packs FP32 sh_rest_f_ on GPU into InstantGS quantized int8 blocks.
     void quantize_sh_rest_gpu(MetalBuffer& out_q);
+    // Return the active layout for export, using scratch for a snapshot or a stride change.
+    const float* export_sh_rest(std::vector<float>& scratch, bool snapshot = false) const;
     void switch_to_quantized_sh_rest();
     void switch_to_float_sh_rest();
     bool sh_rest_has_float() const { return sh_rest_f_.valid() && sh_rest_f_.size_bytes() > 0; }
@@ -369,7 +372,9 @@ public:
 
     // Direct GPU parameter buffer accessors (for in-place Adam, densification, and PLY export).
     uint32_t sh_degree() const { return sh_degree_; }
-    void set_sh_degree(uint32_t deg) { sh_degree_ = deg; }
+    void set_sh_degree(uint32_t deg);
+    uint32_t sh_stride() const { return sh_stride_; }
+    uint32_t sh_values() const { return 3u * sh_stride_; }
     float compact_box_mult() const { return compact_box_mult_; }
     void set_compact_box_mult(float m) { compact_box_mult_ = m; }
     bool sh_rest_is_float() const { return sh_rest_is_float_; }
@@ -471,6 +476,7 @@ private:
     uint32_t count_ = 0;
     uint64_t forward_generation_ = 0;
     uint32_t sh_degree_ = 3;
+    uint32_t sh_stride_ = 15;
     float compact_box_mult_ = 0.25f;
     float min_opacity_cutoff_ = 0.0f;
     float max_scale_cutoff_ = 0.0f;

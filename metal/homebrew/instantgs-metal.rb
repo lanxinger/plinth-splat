@@ -11,6 +11,7 @@ class InstantgsMetal < Formula
   depends_on "cmake" => :build
   depends_on "ninja" => :build
   depends_on "webp" => :build
+  depends_on "zstd" => :build
   depends_on "glfw"
 
   def install
@@ -22,6 +23,7 @@ class InstantgsMetal < Formula
 
     libexec.install "build/instantgs-train", "build/instantgs-viewer", "build/instantgs-heic-extract", "build/instantgs-vision-mask", "build/instantgs_metal.metallib"
     libexec.install "build/fonts" if File.directory?("build/fonts")
+    doc.install "metal/common/zstd-LICENSE.txt" if File.exist?("metal/common/zstd-LICENSE.txt")
 
     bin.install_symlink libexec/"instantgs-train"
     bin.install_symlink libexec/"instantgs-viewer"

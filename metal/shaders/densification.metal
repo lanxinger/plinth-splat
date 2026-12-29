@@ -393,9 +393,9 @@ kernel void apply_long_axis_split(
     sh_dc[child * 3u + 1u] = sh_dc[pidx * 3u + 1u];
     sh_dc[child * 3u + 2u] = sh_dc[pidx * 3u + 2u];
 
-    const uint64_t sb = uint64_t(pidx) * uint64_t(IGS_SH_REST_VALUES);
-    const uint64_t db = uint64_t(child) * uint64_t(IGS_SH_REST_VALUES);
-    for (uint64_t k = 0; k < uint64_t(IGS_SH_REST_VALUES); ++k) {
+    const uint64_t sb = uint64_t(pidx) * uint64_t(u.sh_values);
+    const uint64_t db = uint64_t(child) * uint64_t(u.sh_values);
+    for (uint64_t k = 0; k < uint64_t(u.sh_values); ++k) {
         sh_rest[db + k] = sh_rest[sb + k];
     }
 
@@ -431,7 +431,7 @@ kernel void apply_structure_clone_and_split(
                             rotations[pidx * 4u + 2u], rotations[pidx * 4u + 3u]);
     const float op = opacities[pidx];
     const float3 dc = float3(sh_dc[pidx * 3u], sh_dc[pidx * 3u + 1u], sh_dc[pidx * 3u + 2u]);
-    const uint64_t sb = uint64_t(pidx) * uint64_t(IGS_SH_REST_VALUES);
+    const uint64_t sb = uint64_t(pidx) * uint64_t(u.sh_values);
 
     if (clone_flags[pidx] != 0u) {
         const uint32_t dst = u.old_count + clone_offsets[pidx];
@@ -442,8 +442,8 @@ kernel void apply_structure_clone_and_split(
             rotations[dst * 4u + 2u] = q.z; rotations[dst * 4u + 3u] = q.w;
             opacities[dst] = op;
             sh_dc[dst * 3u] = dc.x; sh_dc[dst * 3u + 1u] = dc.y; sh_dc[dst * 3u + 2u] = dc.z;
-            const uint64_t db = uint64_t(dst) * uint64_t(IGS_SH_REST_VALUES);
-            for (uint64_t k = 0; k < uint64_t(IGS_SH_REST_VALUES); ++k) sh_rest[db + k] = sh_rest[sb + k];
+            const uint64_t db = uint64_t(dst) * uint64_t(u.sh_values);
+            for (uint64_t k = 0; k < uint64_t(u.sh_values); ++k) sh_rest[db + k] = sh_rest[sb + k];
             reset_moment_mask[dst] = 1u;
         }
     }
@@ -489,8 +489,8 @@ kernel void apply_structure_clone_and_split(
             rotations[dst * 4u + 2u] = q.z; rotations[dst * 4u + 3u] = q.w;
             opacities[dst] = child_op;
             sh_dc[dst * 3u] = dc.x; sh_dc[dst * 3u + 1u] = dc.y; sh_dc[dst * 3u + 2u] = dc.z;
-            const uint64_t db = uint64_t(dst) * uint64_t(IGS_SH_REST_VALUES);
-            for (uint64_t k = 0; k < uint64_t(IGS_SH_REST_VALUES); ++k) sh_rest[db + k] = sh_rest[sb + k];
+            const uint64_t db = uint64_t(dst) * uint64_t(u.sh_values);
+            for (uint64_t k = 0; k < uint64_t(u.sh_values); ++k) sh_rest[db + k] = sh_rest[sb + k];
             reset_moment_mask[dst] = 1u;
         }
     }

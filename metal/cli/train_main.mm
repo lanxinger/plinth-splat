@@ -1,6 +1,7 @@
 #include "metal/cli/colmap_loader.h"
 #include "metal/cli/color_match.h"
 #include "metal/common/exporters.h"
+#include "metal/common/sh_rest_codes.h"
 #include "metal/common/mesh_export.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
@@ -254,7 +255,7 @@ int main(int argc, char** argv) {
             } else if (a == "--fp32_sh_moments") {
                 fp16_sh = false;
             } else if (a == "--sh_degree") {
-                cfg.max_sh_degree = static_cast<uint32_t>(std::clamp(std::stoi(next()), 0, 3));
+                cfg.max_sh_degree = static_cast<uint32_t>(std::clamp(std::stoi(next()), 0, int(IGS_SH_MAX_DEGREE)));
             } else if (a == "--export_splat") {
                 export_splat_path = next();
             } else if (a == "--export_spz") {
@@ -467,7 +468,8 @@ int main(int argc, char** argv) {
             }
             igs_metal::GaussianScene gs{};
             gs.count = loaded.count;
-            gs.sh_degree = loaded.sh_degree;
+            gs.sh_degree = std::min(loaded.sh_degree, cfg.max_sh_degree);
+            gs.sh_stride = igs_metal::reserve_training_sh(loaded.sh_rest_f, loaded.count, loaded.sh_degree, cfg.max_sh_degree);
             gs.compact_box_mult = cfg.compact_box_mult;
             gs.means3D = loaded.means3D.data();
             gs.scales_raw = loaded.scales_raw.data();
@@ -482,7 +484,7 @@ int main(int argc, char** argv) {
             igs_metal::compute_knn3_mean_dist2(ctx, rast, scene.points_xyz.data(), init_P, dist2);
 
             std::vector<float> scales(3u * init_P), rots(4u * init_P), ops(init_P),
-                               dc(3u * init_P), rest(45u * init_P, 0.0f);
+                               dc(3u * init_P), rest(size_t(init_P) * 3 * igs_sh_stride(cfg.max_sh_degree), 0.0f);
             const float init_logit = std::log(cfg.pcd_init_opacity / (1.0f - cfg.pcd_init_opacity));
             for (uint32_t i = 0; i < init_P; ++i) {
                 const float log_s = std::log(std::sqrt(std::max(dist2[i], 1.0e-7f)));
@@ -499,6 +501,7 @@ int main(int argc, char** argv) {
             igs_metal::GaussianScene gs{};
             gs.count = init_P;
             gs.sh_degree = 0u;
+            gs.sh_stride = igs_sh_stride(cfg.max_sh_degree);
             gs.compact_box_mult = cfg.compact_box_mult;
             gs.means3D = scene.points_xyz.data();
             gs.scales_raw = scales.data();
@@ -966,7 +969,7 @@ int main(int argc, char** argv) {
             if (rast.sh_degree() > 0u && rast.sh_rest_is_float()) {
                 rast.switch_to_quantized_sh_rest();
                 const EvalMetrics q_test_m = eval_views_metrics(ctx, rast, trainer, img_cache, scene.test_views, bg);
-                const double fp32_mb = double(rast.gaussian_count()) * 180.0 / (1024.0 * 1024.0);
+                const double fp32_mb = double(rast.gaussian_count()) * rast.sh_values() * sizeof(float) / (1024.0 * 1024.0);
                 const double q_mb = double(rast.sh_rest_q_bytes()) / (1024.0 * 1024.0);
                 std::printf("  Quant SH  : PSNR=%.2f dB  SSIM=%.4f  (%.1f MB -> %.1f MB, %.2fx)\n",
                             q_test_m.psnr, q_test_m.ssim, fp32_mb, q_mb, q_mb > 0.0 ? fp32_mb / q_mb : 0.0);
@@ -1034,7 +1037,8 @@ int main(int argc, char** argv) {
             src.rotations = rast.rotations_buf().data_as<float>();
             src.opacities = op_baked.empty() ? rast.opacities_buf().data_as<float>() : op_baked.data();
             src.sh_dc = rast.sh_dc_buf().data_as<float>();
-            src.sh_rest_f = (rast.sh_rest_is_float() && rast.sh_degree() > 0u) ? rast.sh_rest_f_buf().data_as<float>() : nullptr;
+            std::vector<float> rest_snapshot;
+            src.sh_rest_f = rast.export_sh_rest(rest_snapshot);
             src.model = cfg.use_2dgs ? "2dgs" : (cfg.use_mip_splatting ? "antialiased" : "");
             igs_metal::decimate_gaussians(src, decimate_count, decimated_data, &ctx);
             size_t over_unity = 0;

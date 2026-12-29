@@ -1,7 +1,7 @@
 #include "shader_types.h"
 
 constant uint32_t kSogTileK = 16u;
-constant uint32_t kSogMaxDim = 45u;
+constant uint32_t kSogMaxDim = IGS_SH4_REST_VALUES;
 
 // Wave 10: Tiled GPU k-means assignment (zero M x K distance matrix).
 // Supports both Level-1 coarse (is_batched=0: 1 TG = 64 threads over all points, shared [0, k_total))
@@ -188,8 +188,8 @@ kernel void sog_decimate_merge(
 
     float A[3][3] = {{0,0,0},{0,0,0},{0,0,0}};
     if (u.has_rest != 0u) {
-        for (uint32_t k = 0u; k < IGS_SH_REST_VALUES; ++k) {
-            out_rest[uint64_t(t) * IGS_SH_REST_VALUES + k] = 0.0f;
+        for (uint32_t k = 0u; k < u.sh_values; ++k) {
+            out_rest[uint64_t(t) * u.sh_values + k] = 0.0f;
         }
     }
 
@@ -229,9 +229,9 @@ kernel void sog_decimate_merge(
         }
         if (u.has_rest != 0u) {
             const float wn = w * inv_w;
-            const uint64_t sb = uint64_t(g) * IGS_SH_REST_VALUES;
-            const uint64_t db = uint64_t(t) * IGS_SH_REST_VALUES;
-            for (uint32_t k = 0u; k < IGS_SH_REST_VALUES; ++k) {
+            const uint64_t sb = uint64_t(g) * u.sh_values;
+            const uint64_t db = uint64_t(t) * u.sh_values;
+            for (uint32_t k = 0u; k < u.sh_values; ++k) {
                 out_rest[db + k] += wn * in_rest[sb + k];
             }
         }

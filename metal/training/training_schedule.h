@@ -27,7 +27,7 @@ struct ScheduleOverrides {
 // Mirrors arguments/__init__.py defaults for InstantGS Apple Silicon training.
 struct TrainConfig {
     uint32_t iterations = 1000;
-    std::array<uint32_t, 3> sh_degree_iterations = {150, 350, 550};
+    std::array<uint32_t, 4> sh_degree_iterations = {150, 350, 550, 750};
     uint32_t max_sh_degree = 3;
 
     // Wave 13: Quality preset, 11x11 Gaussian D-SSIM, background noise & tail annealing.
@@ -237,7 +237,7 @@ inline void apply_training_schedule(TrainConfig& cfg, const ScheduleOverrides& o
     cfg.freq_stats_interval = (iters > 8000u) ? 100u : ((iters >= 5000u) ? 50u : 25u);
 
     const uint32_t sh_step = std::clamp(iters / 8u, 250u, 1000u);
-    cfg.sh_degree_iterations = {sh_step, sh_step * 2u, sh_step * 3u};
+    cfg.sh_degree_iterations = {sh_step, sh_step * 2u, sh_step * 3u, sh_step * 4u};
 
     const uint32_t p0 = (iters * 35u) / 100u;
     const uint32_t p1 = (iters * 55u) / 100u;
@@ -309,7 +309,7 @@ inline float ppisp_lr_at_iter(uint32_t iter, const TrainConfig& cfg) {
 
 inline uint32_t sh_degree_at_iter(uint32_t iter, const TrainConfig& cfg) {
     uint32_t deg = 0u;
-    for (uint32_t d = 0; d < 3u && d < cfg.max_sh_degree; ++d) {
+    for (uint32_t d = 0; d < cfg.sh_degree_iterations.size() && d < cfg.max_sh_degree; ++d) {
         if (iter >= cfg.sh_degree_iterations[d]) deg = d + 1u;
     }
     return deg;

@@ -33,6 +33,7 @@
 #include "metal/cli/sfm_refine.h"
 #include "metal/cli/wide_lens.h"
 #include "metal/common/exporters.h"
+#include "metal/common/sh_rotation.h"
 #include "metal/common/mesh_export.h"
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
@@ -291,98 +292,6 @@ igs::CameraEntry transform_camera_entry(
     return etx;
 }
 
-// Evaluates exact real SH basis functions matching metal/shaders/preprocess.metal.
-void eval_sh_band_basis(int band, double x, double y, double z, double* out) {
-    if (band == 1) {
-        constexpr double c1 = 0.4886025119029199;
-        out[0] = -c1 * y;
-        out[1] =  c1 * z;
-        out[2] = -c1 * x;
-    } else if (band == 2) {
-        const double xx = x * x, yy = y * y, zz = z * z;
-        out[0] =  1.0925484305920792 * x * y;
-        out[1] = -1.0925484305920792 * y * z;
-        out[2] =  0.31539156525252005 * (2.0 * zz - xx - yy);
-        out[3] = -1.0925484305920792 * x * z;
-        out[4] =  0.5462742152960396 * (xx - yy);
-    } else {
-        const double xx = x * x, yy = y * y, zz = z * z;
-        out[0] = -0.5900435899266435 * y * (3.0 * xx - yy);
-        out[1] =  2.890611442640554 * x * y * z;
-        out[2] = -0.4570457994644658 * y * (4.0 * zz - xx - yy);
-        out[3] =  0.3731763325901154 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy);
-        out[4] = -0.4570457994644658 * x * (4.0 * zz - xx - yy);
-        out[5] =  1.445305721320277 * z * (xx - yy);
-        out[6] = -0.5900435899266435 * x * (xx - 3.0 * yy);
-    }
-}
-
-// Computes exact orthogonal band rotation matrices M[band] such that c' = M * c
-// satisfies sum c'_m Y_m(R d) == sum c_m Y_m(d) identically for all unit directions d.
-void build_sh_rotation_band(int band, const std::array<double, 9>& R, double M[49]) {
-    const int dim = 2 * band + 1;
-    constexpr int N = 32;
-    constexpr double kGolden = 2.39996322972865332;
-    double A[7 * 7] = {};
-    double B[7 * 7] = {};
-
-    for (int k = 0; k < N; ++k) {
-        const double z = 1.0 - 2.0 * (double(k) + 0.5) / double(N);
-        const double r = std::sqrt(std::max(0.0, 1.0 - z * z));
-        const double theta = kGolden * double(k);
-        const double x = r * std::cos(theta);
-        const double y = r * std::sin(theta);
-        const double rx = R[0] * x + R[1] * y + R[2] * z;
-        const double ry = R[3] * x + R[4] * y + R[5] * z;
-        const double rz = R[6] * x + R[7] * y + R[8] * z;
-        double y0[7] = {}, y1[7] = {};
-        eval_sh_band_basis(band, x, y, z, y0);
-        eval_sh_band_basis(band, rx, ry, rz, y1);
-        for (int i = 0; i < dim; ++i) {
-            for (int j = 0; j < dim; ++j) {
-                A[i * dim + j] += y0[i] * y0[j];
-                B[i * dim + j] += y0[i] * y1[j];
-            }
-        }
-    }
-
-    // Solve A * X = B via Gaussian elimination with partial pivoting (X = M^T).
-    double aug[7][14] = {};
-    for (int i = 0; i < dim; ++i) {
-        for (int j = 0; j < dim; ++j) {
-            aug[i][j] = A[i * dim + j];
-            aug[i][dim + j] = B[i * dim + j];
-        }
-    }
-    for (int col = 0; col < dim; ++col) {
-        int piv = col;
-        double best = std::fabs(aug[col][col]);
-        for (int row = col + 1; row < dim; ++row) {
-            if (std::fabs(aug[row][col]) > best) {
-                best = std::fabs(aug[row][col]);
-                piv = row;
-            }
-        }
-        if (piv != col) {
-            for (int j = 0; j < 2 * dim; ++j) std::swap(aug[col][j], aug[piv][j]);
-        }
-        const double d = aug[col][col];
-        if (std::fabs(d) < 1e-12) continue;
-        for (int j = col; j < 2 * dim; ++j) aug[col][j] /= d;
-        for (int row = 0; row < dim; ++row) {
-            if (row == col) continue;
-            const double f = aug[row][col];
-            for (int j = col; j < 2 * dim; ++j) aug[row][j] -= f * aug[col][j];
-        }
-    }
-    // M = X^T -> M[m * dim + n] = X[n][m] = aug[n][dim + m].
-    for (int m = 0; m < dim; ++m) {
-        for (int n = 0; n < dim; ++n) {
-            M[m * dim + n] = aug[n][dim + m];
-        }
-    }
-}
-
 bool is_identity_rot(const std::array<double, 9>& R) {
     return std::fabs(R[0] - 1.0) < 1e-7 && std::fabs(R[4] - 1.0) < 1e-7 && std::fabs(R[8] - 1.0) < 1e-7 &&
            std::fabs(R[1]) < 1e-7 && std::fabs(R[2]) < 1e-7 && std::fabs(R[3]) < 1e-7 &&
@@ -507,45 +416,6 @@ void write_png_bgra(const std::string& path, const std::vector<uint8_t>& bgra, u
     CFRelease(dst);
     CGImageRelease(img);
     if (!ok) throw std::runtime_error("Failed to write PNG: " + path);
-}
-
-void write_ply_file(const std::string& path, const igs_metal::ExportGaussianData& d) {
-    const uint32_t P = d.count;
-    const auto parent = fs::path(path).parent_path();
-    if (!parent.empty()) fs::create_directories(parent);
-    std::ofstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("Failed to open PLY for writing: " + path);
-
-    const uint32_t eff_deg = (d.sh_rest_f != nullptr) ? std::min(d.sh_degree, 3u) : 0u;
-    const uint32_t sh_dim = (eff_deg == 0u) ? 0u : (eff_deg == 1u ? 3u : (eff_deg == 2u ? 8u : 15u));
-    const uint32_t rest_vals = 3u * sh_dim;
-
-    f << "ply\n"
-      << "format binary_little_endian 1.0\n"
-      << "element vertex " << P << "\n"
-      << "property float x\nproperty float y\nproperty float z\n"
-      << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
-    for (uint32_t i = 0; i < rest_vals; ++i) f << "property float f_rest_" << i << "\n";
-    f << "property float opacity\n"
-      << "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
-      << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
-      << "end_header\n";
-
-    for (uint32_t i = 0; i < P; ++i) {
-        f.write(reinterpret_cast<const char*>(d.means3D + 3u * i), 3u * sizeof(float));
-        f.write(reinterpret_cast<const char*>(d.sh_dc + 3u * i), 3u * sizeof(float));
-        if (sh_dim > 0u) {
-            const float* g_rest = d.sh_rest_f + size_t(IGS_SH_REST_VALUES) * i;
-            for (uint32_t ch = 0u; ch < 3u; ++ch) {
-                f.write(reinterpret_cast<const char*>(g_rest + ch * IGS_SH_REST_COEFFS),
-                        sh_dim * sizeof(float));
-            }
-        }
-        f.write(reinterpret_cast<const char*>(d.opacities + i), sizeof(float));
-        f.write(reinterpret_cast<const char*>(d.scales_raw + 3u * i), 3u * sizeof(float));
-        f.write(reinterpret_cast<const char*>(d.rotations + 4u * i), 4u * sizeof(float));
-    }
-    if (!f) throw std::runtime_error("Failed while writing PLY: " + path);
 }
 
 bool is_image_ext(const std::string& ext) {
@@ -713,19 +583,15 @@ struct StudioEditState {
         out.opacities.reserve(alive_n);
         out.sh_dc.reserve(alive_n * 3u);
         const bool has_rest = !base_rest_f.empty() && sh_degree > 0;
-        if (has_rest) out.sh_rest_f.reserve(alive_n * IGS_SH_REST_VALUES);
+        const size_t sh_values = 3u * igs_sh_stride(sh_degree);
+        if (has_rest) out.sh_rest_f.reserve(alive_n * sh_values);
         const bool has_opl = !base_op_lin.empty();
         if (has_opl) out.opacity_linear.reserve(alive_n);
 
         const float log_s = std::log(std::max(cur.scale, 1e-6f));
         const auto qr = quat_from_mat3(cur.rot);
         const bool rot_sh = has_rest && !is_identity_rot(cur.rot);
-        double shM1[49] = {}, shM2[49] = {}, shM3[49] = {};
-        if (rot_sh) {
-            build_sh_rotation_band(1, cur.rot, shM1);
-            if (sh_degree >= 2) build_sh_rotation_band(2, cur.rot, shM2);
-            if (sh_degree >= 3) build_sh_rotation_band(3, cur.rot, shM3);
-        }
+        const igs_metal::ShRotation sh_rotation(rot_sh ? sh_degree : 0, cur.rot);
 
         for (uint32_t i = 0; i < base_count; ++i) {
             if (!cur.alive[i]) continue;
@@ -756,38 +622,13 @@ struct StudioEditState {
             out.sh_dc.push_back(base_dc[3 * i + 1]);
             out.sh_dc.push_back(base_dc[3 * i + 2]);
             if (has_rest) {
-                const float* rp = base_rest_f.data() + size_t(i) * IGS_SH_REST_VALUES;
-                if (!rot_sh) {
-                    out.sh_rest_f.insert(out.sh_rest_f.end(), rp, rp + IGS_SH_REST_VALUES);
+                const float* src = base_rest_f.data() + size_t(i) * sh_values;
+                if (rot_sh) {
+                    const size_t start = out.sh_rest_f.size();
+                    out.sh_rest_f.resize(start + sh_values);
+                    sh_rotation.apply(src, out.sh_rest_f.data() + start);
                 } else {
-                    float rot_buf[IGS_SH_REST_VALUES] = {};
-                    for (int ch = 0; ch < 3; ++ch) {
-                        const float* src = rp + ch * IGS_SH_REST_COEFFS;
-                        float* dst = rot_buf + ch * IGS_SH_REST_COEFFS;
-                        // L=1 (indices 0..2)
-                        for (int m = 0; m < 3; ++m) {
-                            double acc = 0.0;
-                            for (int n = 0; n < 3; ++n) acc += shM1[m * 3 + n] * double(src[n]);
-                            dst[m] = static_cast<float>(acc);
-                        }
-                        // L=2 (indices 3..7)
-                        if (sh_degree >= 2) {
-                            for (int m = 0; m < 5; ++m) {
-                                double acc = 0.0;
-                                for (int n = 0; n < 5; ++n) acc += shM2[m * 5 + n] * double(src[3 + n]);
-                                dst[3 + m] = static_cast<float>(acc);
-                            }
-                        }
-                        // L=3 (indices 8..14)
-                        if (sh_degree >= 3) {
-                            for (int m = 0; m < 7; ++m) {
-                                double acc = 0.0;
-                                for (int n = 0; n < 7; ++n) acc += shM3[m * 7 + n] * double(src[8 + n]);
-                                dst[8 + m] = static_cast<float>(acc);
-                            }
-                        }
-                    }
-                    out.sh_rest_f.insert(out.sh_rest_f.end(), rot_buf, rot_buf + IGS_SH_REST_VALUES);
+                    out.sh_rest_f.insert(out.sh_rest_f.end(), src, src + sh_values);
                 }
             }
         }
@@ -894,21 +735,14 @@ igs_metal::OwnedGaussianData read_rasterizer_owned(
             out.opacities[i] = op[i];
         }
     }
-    if (out.sh_degree > 0 && rast.sh_rest_is_float() && rast.sh_rest_f_buf().valid()) {
-        const float* rf = rast.sh_rest_f_buf().data_as<float>();
-        out.sh_rest_f.assign(rf, rf + size_t(P) * IGS_SH_REST_VALUES);
-    }
-    if (ppisp && ppisp->enabled() && P > 0u) {
+    rast.export_sh_rest(out.sh_rest_f, true);
+    if (ppisp && ppisp->enabled()) {
         const igs_metal::PpispLook look = ppisp->average_look();
-        const uint32_t sh_dim = (!out.sh_rest_f.empty() && out.sh_degree > 0u)
-            ? (out.sh_degree == 1u ? 3u : (out.sh_degree == 2u ? 8u : 15u))
-            : 0u;
-        for (uint32_t i = 0u; i < P; ++i) {
-            look.bake_gaussian_sh(
-                out.sh_dc.data() + size_t(i) * 3u,
-                sh_dim > 0u ? (out.sh_rest_f.data() + size_t(i) * IGS_SH_REST_VALUES) : nullptr,
-                IGS_SH_REST_COEFFS,
-                sh_dim);
+        const uint32_t stride = igs_sh_stride(out.sh_degree);
+        for (size_t i = 0; i < P; ++i) {
+            look.bake_gaussian_sh(out.sh_dc.data() + i * 3,
+                out.sh_rest_f.empty() ? nullptr : out.sh_rest_f.data() + i * 3 * stride,
+                stride, igs_sh_dim(out.sh_degree));
         }
     }
     return out;
@@ -1851,6 +1685,10 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     return nil;
 }
 
++ (NSString *)spzExportLabel {
+    return [NSString stringWithFormat:@"SPZ v%u", igs_metal::kSpzExportVersion];
+}
+
 + (IGSProbeResult *)probeInputAtPath:(NSString *)path {
     IGSProbeResult* res = [[IGSProbeResult alloc] init];
     if (!path || path.length == 0) return res;
@@ -1896,7 +1734,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         } else if (ext == ".spz") {
             res.kind = @"SPZ";
             res.isTrainedScene = YES;
-            res.detailSummary = @"Scaniverse SPZ v2 Gaussian splat scene";
+            res.detailSummary = @"SPZ compressed Gaussian splat scene";
         } else if (ext == ".splat") {
             res.kind = @"Splat";
             res.isTrainedScene = YES;
@@ -2277,7 +2115,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
 
         igs_metal::TrainConfig tc{};
         tc.iterations = std::max(1u, config.iterations);
-        tc.max_sh_degree = std::min(3u, config.maxSHDegree);
+        tc.max_sh_degree = std::min(IGS_SH_MAX_DEGREE, config.maxSHDegree);
         tc.white_background = config.whiteBackground;
         tc.use_mip_splatting = config.useMipSplatting;
         tc.use_2dgs = config.use2DGS;
@@ -3203,7 +3041,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         const igs_metal::OwnedGaussianData data = [self _gatherForExportWithDecimate:decimateCount];
         igs_metal::export_spz(outP, make_export_view(data), fractionalBits == 0 ? 12 : fractionalBits);
         return [self _makeExportResultPath:outP startT:t0 count:data.count
-                                   summary:"Scaniverse SPZ v2"];
+                                   summary:IGSStudioEngine.spzExportLabel.UTF8String];
     } catch (const std::exception& e) {
         set_error(error, 13, e.what());
         return nil;
@@ -3247,7 +3085,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         const std::string outPly = (to_lower(tp.extension().string()) == ".ply")
             ? target
             : (tp / "scene_edited.ply").string();
-        write_ply_file(outPly, make_export_view(data));
+        igs_metal::export_ply(outPly, make_export_view(data));
         return [self _makeExportResultPath:outPly startT:t0 count:data.count
                                    summary:"Standalone 3DGS PLY"];
     } catch (const std::exception& e) {

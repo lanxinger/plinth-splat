@@ -307,7 +307,7 @@ uint32_t DensityManager::compact_all(
         MetalBuffer fresh;
         void* cb = ctx_.begin_command_buffer();
         compact_one_pair(ctx_, cb, target, fresh, keep_flags, offsets_a_, reset_moment_mask,
-                         total_count, survivors, IGS_SH_REST_VALUES, az, is_u16);
+                         total_count, survivors, rast_.sh_values(), az, is_u16);
         MetalContext::commit_and_wait(cb);
         target = std::move(fresh);
     };
@@ -410,8 +410,8 @@ DensityEventStats DensityManager::run_long_axis_split(
         grow_buf(rast_.rotations_buf(),  size_t(P) * 4u * sizeof(float), size_t(total) * 4u * sizeof(float));
         grow_buf(rast_.opacities_buf(),  size_t(P) * sizeof(float),      size_t(total) * sizeof(float));
         grow_buf(rast_.sh_dc_buf(),      size_t(P) * 3u * sizeof(float), size_t(total) * 3u * sizeof(float));
-        grow_buf(rast_.sh_rest_f_buf(),  size_t(P) * IGS_SH_REST_VALUES * sizeof(float),
-                                         size_t(total) * IGS_SH_REST_VALUES * sizeof(float));
+        grow_buf(rast_.sh_rest_f_buf(),  size_t(P) * rast_.sh_values() * sizeof(float),
+                                         size_t(total) * rast_.sh_values() * sizeof(float));
         grow_buf(trainer_.m_means3D_buf(),   size_t(P) * 3u * sizeof(float), size_t(total) * 3u * sizeof(float));
         grow_buf(trainer_.v_means3D_buf(),   size_t(P) * 3u * sizeof(float), size_t(total) * 3u * sizeof(float));
         grow_buf(trainer_.m_scales_buf(),    size_t(P) * 3u * sizeof(float), size_t(total) * 3u * sizeof(float));
@@ -423,10 +423,10 @@ DensityEventStats DensityManager::run_long_axis_split(
         grow_buf(trainer_.m_sh_dc_buf(),     size_t(P) * 3u * sizeof(float), size_t(total) * 3u * sizeof(float));
         grow_buf(trainer_.v_sh_dc_buf(),     size_t(P) * 3u * sizeof(float), size_t(total) * 3u * sizeof(float));
         const size_t sh_m_elem = trainer_.fp16_sh_moments() ? sizeof(uint16_t) : sizeof(float);
-        grow_buf(trainer_.m_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sh_m_elem,
-                                             size_t(total) * IGS_SH_REST_VALUES * sh_m_elem);
-        grow_buf(trainer_.v_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sh_m_elem,
-                                             size_t(total) * IGS_SH_REST_VALUES * sh_m_elem);
+        grow_buf(trainer_.m_sh_rest_buf(),   size_t(P) * rast_.sh_values() * sh_m_elem,
+                                             size_t(total) * rast_.sh_values() * sh_m_elem);
+        grow_buf(trainer_.v_sh_rest_buf(),   size_t(P) * rast_.sh_values() * sh_m_elem,
+                                             size_t(total) * rast_.sh_values() * sh_m_elem);
         grow_buf(densification_stats_, size_t(P) * sizeof(DensificationStats), size_t(total) * sizeof(DensificationStats));
         grow_buf(freq_stats_,          size_t(P) * sizeof(FreqStats),          size_t(total) * sizeof(FreqStats));
 
@@ -436,6 +436,7 @@ DensityEventStats DensityManager::run_long_axis_split(
         std::memset(reset_tmp.data(), 0, size_t(total) * sizeof(uint8_t));
 
         LongAxisSplitUniforms lu{};
+        lu.sh_values = rast_.sh_values();
         lu.old_count = P;
         lu.max_capacity = total;
         lu.log_long_axis_scale = std::log(cfg.densify_child_shrink);
@@ -606,8 +607,8 @@ DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, 
         grow_buf(rast_.rotations_buf(),  size_t(P) * 4u * sizeof(float), size_t(capped_total) * 4u * sizeof(float));
         grow_buf(rast_.opacities_buf(),  size_t(P) * sizeof(float),      size_t(capped_total) * sizeof(float));
         grow_buf(rast_.sh_dc_buf(),      size_t(P) * 3u * sizeof(float), size_t(capped_total) * 3u * sizeof(float));
-        grow_buf(rast_.sh_rest_f_buf(),  size_t(P) * IGS_SH_REST_VALUES * sizeof(float),
-                                         size_t(capped_total) * IGS_SH_REST_VALUES * sizeof(float));
+        grow_buf(rast_.sh_rest_f_buf(),  size_t(P) * rast_.sh_values() * sizeof(float),
+                                         size_t(capped_total) * rast_.sh_values() * sizeof(float));
         grow_buf(trainer_.m_means3D_buf(),   size_t(P) * 3u * sizeof(float), size_t(capped_total) * 3u * sizeof(float));
         grow_buf(trainer_.v_means3D_buf(),   size_t(P) * 3u * sizeof(float), size_t(capped_total) * 3u * sizeof(float));
         grow_buf(trainer_.m_scales_buf(),    size_t(P) * 3u * sizeof(float), size_t(capped_total) * 3u * sizeof(float));
@@ -619,10 +620,10 @@ DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, 
         grow_buf(trainer_.m_sh_dc_buf(),     size_t(P) * 3u * sizeof(float), size_t(capped_total) * 3u * sizeof(float));
         grow_buf(trainer_.v_sh_dc_buf(),     size_t(P) * 3u * sizeof(float), size_t(capped_total) * 3u * sizeof(float));
         const size_t sh_m_elem = trainer_.fp16_sh_moments() ? sizeof(uint16_t) : sizeof(float);
-        grow_buf(trainer_.m_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sh_m_elem,
-                                             size_t(capped_total) * IGS_SH_REST_VALUES * sh_m_elem);
-        grow_buf(trainer_.v_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sh_m_elem,
-                                             size_t(capped_total) * IGS_SH_REST_VALUES * sh_m_elem);
+        grow_buf(trainer_.m_sh_rest_buf(),   size_t(P) * rast_.sh_values() * sh_m_elem,
+                                             size_t(capped_total) * rast_.sh_values() * sh_m_elem);
+        grow_buf(trainer_.v_sh_rest_buf(),   size_t(P) * rast_.sh_values() * sh_m_elem,
+                                             size_t(capped_total) * rast_.sh_values() * sh_m_elem);
         grow_buf(densification_stats_, size_t(P) * sizeof(DensificationStats), size_t(capped_total) * sizeof(DensificationStats));
         grow_buf(freq_stats_,          size_t(P) * sizeof(FreqStats),          size_t(capped_total) * sizeof(FreqStats));
     }
@@ -632,6 +633,7 @@ DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, 
 
     if (capped_total > P) {
         StructureApplyUniforms au{};
+        au.sh_values = rast_.sh_values();
         au.old_count = P;
         au.clone_count = num_clones;
         au.max_capacity = capped_total;
@@ -988,7 +990,7 @@ void DensityManager::reorder_morton() {
         if (!target.valid() || target.size_bytes() == 0u) return;
         MetalBuffer fresh;
         void* cb = ctx_.begin_command_buffer();
-        gather_one(ctx_, cb, target, fresh, *sorted_vals, P, IGS_SH_REST_VALUES, is_u16);
+        gather_one(ctx_, cb, target, fresh, *sorted_vals, P, rast_.sh_values(), is_u16);
         MetalContext::commit_and_wait(cb);
         target = std::move(fresh);
     };
@@ -1033,10 +1035,10 @@ float mcmc_scale_multiplier(float alpha_old, float alpha_new, uint32_t N) {
     return std::clamp(static_cast<float>(double(alpha_old) / denom), 0.1f, 2.0f);
 }
 
-void zero_adam_slot(MetalTrainer& tr, uint32_t idx) {
+void zero_adam_slot(MetalTrainer& tr, uint32_t idx, uint32_t sh_values) {
     const size_t i3 = size_t(idx) * 3u;
     const size_t i4 = size_t(idx) * 4u;
-    const size_t i45 = size_t(idx) * IGS_SH_REST_VALUES;
+    const size_t rest_offset = size_t(idx) * sh_values;
     auto zf = [](MetalBuffer& b, size_t off, size_t n) {
         if (b.valid() && (off + n) * sizeof(float) <= b.size_bytes()) {
             std::memset(b.data_as<float>() + off, 0, n * sizeof(float));
@@ -1048,13 +1050,13 @@ void zero_adam_slot(MetalTrainer& tr, uint32_t idx) {
     zf(tr.m_opacities_buf(), idx, 1); zf(tr.v_opacities_buf(), idx, 1);
     zf(tr.m_sh_dc_buf(), i3, 3);     zf(tr.v_sh_dc_buf(), i3, 3);
     if (tr.fp16_sh_moments()) {
-        if (tr.m_sh_rest_buf().valid() && (i45 + IGS_SH_REST_VALUES) * sizeof(uint16_t) <= tr.m_sh_rest_buf().size_bytes()) {
-            std::memset(tr.m_sh_rest_buf().data_as<uint16_t>() + i45, 0, IGS_SH_REST_VALUES * sizeof(uint16_t));
-            std::memset(tr.v_sh_rest_buf().data_as<uint16_t>() + i45, 0, IGS_SH_REST_VALUES * sizeof(uint16_t));
+        if (tr.m_sh_rest_buf().valid() && (rest_offset + sh_values) * sizeof(uint16_t) <= tr.m_sh_rest_buf().size_bytes()) {
+            std::memset(tr.m_sh_rest_buf().data_as<uint16_t>() + rest_offset, 0, sh_values * sizeof(uint16_t));
+            std::memset(tr.v_sh_rest_buf().data_as<uint16_t>() + rest_offset, 0, sh_values * sizeof(uint16_t));
         }
     } else {
-        zf(tr.m_sh_rest_buf(), i45, IGS_SH_REST_VALUES);
-        zf(tr.v_sh_rest_buf(), i45, IGS_SH_REST_VALUES);
+        zf(tr.m_sh_rest_buf(), rest_offset, sh_values);
+        zf(tr.v_sh_rest_buf(), rest_offset, sh_values);
     }
 }
 
@@ -1170,8 +1172,8 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
         grow_buf(rast_.rotations_buf(),  size_t(P) * 4u * sizeof(float), size_t(new_P) * 4u * sizeof(float));
         grow_buf(rast_.opacities_buf(),  size_t(P) * sizeof(float),      size_t(new_P) * sizeof(float));
         grow_buf(rast_.sh_dc_buf(),      size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
-        grow_buf(rast_.sh_rest_f_buf(),  size_t(P) * IGS_SH_REST_VALUES * sizeof(float),
-                                         size_t(new_P) * IGS_SH_REST_VALUES * sizeof(float));
+        grow_buf(rast_.sh_rest_f_buf(),  size_t(P) * rast_.sh_values() * sizeof(float),
+                                         size_t(new_P) * rast_.sh_values() * sizeof(float));
         grow_buf(trainer_.m_means3D_buf(),   size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
         grow_buf(trainer_.v_means3D_buf(),   size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
         grow_buf(trainer_.m_scales_buf(),    size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
@@ -1183,10 +1185,10 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
         grow_buf(trainer_.m_sh_dc_buf(),     size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
         grow_buf(trainer_.v_sh_dc_buf(),     size_t(P) * 3u * sizeof(float), size_t(new_P) * 3u * sizeof(float));
         const size_t sh_m_elem = trainer_.fp16_sh_moments() ? sizeof(uint16_t) : sizeof(float);
-        grow_buf(trainer_.m_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sh_m_elem,
-                                             size_t(new_P) * IGS_SH_REST_VALUES * sh_m_elem);
-        grow_buf(trainer_.v_sh_rest_buf(),   size_t(P) * IGS_SH_REST_VALUES * sh_m_elem,
-                                             size_t(new_P) * IGS_SH_REST_VALUES * sh_m_elem);
+        grow_buf(trainer_.m_sh_rest_buf(),   size_t(P) * rast_.sh_values() * sh_m_elem,
+                                             size_t(new_P) * rast_.sh_values() * sh_m_elem);
+        grow_buf(trainer_.v_sh_rest_buf(),   size_t(P) * rast_.sh_values() * sh_m_elem,
+                                             size_t(new_P) * rast_.sh_values() * sh_m_elem);
         grow_buf(densification_stats_, size_t(P) * sizeof(DensificationStats), size_t(new_P) * sizeof(DensificationStats));
         grow_buf(freq_stats_,          size_t(P) * sizeof(FreqStats),          size_t(new_P) * sizeof(FreqStats));
         rast_.set_gaussian_count(new_P);
@@ -1211,7 +1213,7 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
         sc[3u * i + 0u] += log_sm;
         sc[3u * i + 1u] += log_sm;
         if (!is_2dgs) sc[3u * i + 2u] += log_sm;
-        zero_adam_slot(trainer_, i);
+        zero_adam_slot(trainer_, i, rast_.sh_values());
     }
 
     // Copy conserved state from parent into relocated/grown slots.
@@ -1222,11 +1224,11 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
         op[dst] = op[src];
         std::memcpy(dc  + 3u * dst, dc  + 3u * src, 3u * sizeof(float));
         if (rst) {
-            std::memcpy(rst + size_t(dst) * IGS_SH_REST_VALUES,
-                        rst + size_t(src) * IGS_SH_REST_VALUES,
-                        IGS_SH_REST_VALUES * sizeof(float));
+            std::memcpy(rst + size_t(dst) * rast_.sh_values(),
+                        rst + size_t(src) * rast_.sh_values(),
+                        rast_.sh_values() * sizeof(float));
         }
-        zero_adam_slot(trainer_, dst);
+        zero_adam_slot(trainer_, dst, rast_.sh_values());
     }
 
     stats.cloned = static_cast<uint32_t>(spawns.size());
@@ -1381,11 +1383,11 @@ DensityEventStats DensityManager::replace_dead_splats_step(const TrainConfig& cf
             op[dst] = new_op_logit;
             std::memcpy(dc + 3u * dst, dc + 3u * src, 3u * sizeof(float));
             if (rst) {
-                std::memcpy(rst + size_t(dst) * IGS_SH_REST_VALUES,
-                            rst + size_t(src) * IGS_SH_REST_VALUES,
-                            IGS_SH_REST_VALUES * sizeof(float));
+                std::memcpy(rst + size_t(dst) * rast_.sh_values(),
+                            rst + size_t(src) * rast_.sh_values(),
+                            rast_.sh_values() * sizeof(float));
             }
-            zero_adam_slot(trainer_, dst);
+            zero_adam_slot(trainer_, dst, rast_.sh_values());
             if (dstats) dstats[dst] = DensificationStats{};
         }
 
@@ -1394,7 +1396,7 @@ DensityEventStats DensityManager::replace_dead_splats_step(const TrainConfig& cf
         xyz[3u * src + 2u] = pz + ax_z * step;
         sc[3u * src + 0u] = s0; sc[3u * src + 1u] = s1; sc[3u * src + 2u] = s2;
         op[src] = new_op_logit;
-        zero_adam_slot(trainer_, src);
+        zero_adam_slot(trainer_, src, rast_.sh_values());
         if (dstats) dstats[src] = DensificationStats{};
     }
 
