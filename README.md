@@ -61,7 +61,7 @@ Studio is a native macOS 27+ app built with SwiftUI and Metal 4.1 on top of `lib
 - **Image Preparation** defaults to *Fast* for unposed photos and video. It uses Apple Vision masks and skips DA3. *Balanced* keeps the faster photo matching and uses BiRefNet and DA3 when available. *Maximum Quality* uses the full matching settings. The Batch Queue shares this choice. [See the preparation settings](metal/README.md#image-preparation).
 - **Camera reuse** is on by default for automatic photo preparation. Drop the dataset or its `images/` folder to use a matching reconstruction, including calibrated fisheyes in `colmap/sparse/0`. Keep the same output folder to reuse a previous Studio solve. [How Studio checks cameras and detects fisheyes](metal/README.md#camera-reuse-and-fisheye-detection).
 - **Fresh camera estimates** use **Metal Alignment** on 16–256 stills with the Fast preset and default camera settings. Enable **Object → Turntable capture** to align the masked foreground of a rotating subject. Choose **Models & Add-ons → Metal Alignment** to review the terms and download 241 MB. Studio falls back to COLMAP on a missing model, weak solution or failed solver. [Camera settings and build options](metal/README.md#metal-alignment).
-- **Training Quality** controls training separately with *Quick*, *Standard* and *High Quality*. Quick runs 3,000 iterations at up to half size, with a 1,600 px limit on the longer edge. The default Quick schedule stops adding splats at 500,000 and keeps larger initial point clouds intact. Choose **Image Size → Half** for the previous Quick settings. Expand **Advanced Settings** for individual camera alignment, masking, depth, color and training controls.
+- **Training Quality** controls training separately with *Quick*, *Standard* and *High Quality*. Quick runs 3,000 iterations at up to half size, with a 1,600 px limit on the longer edge. The default Quick schedule stops adding splats at 500,000 and keeps larger initial point clouds intact. It shuffles camera passes, prunes using optimizer history and prioritizes detail where multiple photos show errors. Adjust these [training strategies](metal/README.md#training-strategies) under **Advanced Settings → Expert Tuning**. Choose **Image Size → Half** for the previous Quick settings.
 - **[Hold out test photos](metal/README.md#held-out-photos)** reserves views for evaluation. Studio marks them in the grid and reports PSNR and SSIM when training finishes.
 - **Live training** shows the reconstruction in RGB or depth alongside progress, estimated time remaining, and optional **Live Charts**. Select a training photo and use **Compare Photo** (⌘G) to check the splat against the original. Drag to orbit and double-click or double-tap the viewport to reset the camera. Toggle camera positions with ⌘K, pause or resume with Space, and save a snapshot with ⇧⌘S.
 - **Ready (`Summary | Edit | Export`)**: Review test PSNR/SSIM and memory; switch seamlessly from live training into `Edit` (FP16 compact, Auto-Level, Recenter, AABB/Sphere crop, GPU Morton decimation, 10-level Undo/Redo); export **SOG v3**, **SPZ v4**, `.splat`, `.ply`, native **360° turntable MP4** (`AVAssetWriter` H.264, `720p`/`1080p`, `4s`/`6s`/`8s`), and photo-projected textured `.usdz` / `.glb` / `.obj` meshes with Quick Look preview, plus a sequential **Batch Queue** (`⇧⌘B`) for multi-folder unattended capture-to-export runs.
@@ -128,6 +128,10 @@ Video extraction replaces previously generated frames only after a successful ru
 ### Training CLI (`instantgs-train`)
 
 ```bash
+# Studio Quick preview for an unmasked scene, with held-out evaluation
+./build/instantgs-train -s /path/to/scene -m ./out/quick -r -2 --iterations 3000 --eval \
+  --max_gaussians 500000 --exif_exposure --shuffle_views --optimizer_prune_fraction 0.02 --multiview_error
+
 # Quality Profile (7k iters, 11×11 D-SSIM, tail annealing, held-out eval + resume checkpoint)
 ./build/instantgs-train -s /path/to/scene -m ./out/scene_q7k --iterations 7000 --eval --eval_every 1000 --save_resume
 
@@ -146,6 +150,8 @@ Video extraction replaces previously generated frames only after a successful ru
 # Resume from a saved checkpoint
 ./build/instantgs-train -s /path/to/scene -m ./out/scene_q7k --resume ./out/scene_q7k --iterations 15000 --eval
 ```
+
+The three Quick strategy flags are independent and opt-in on the CLI. See the [four-scene comparison](metal/README.md#quick-training-comparison) for quality, timings and the evaluation protocol.
 
 Like Studio Quick, the CLI preserves the full starting cloud, including when you resume. `--max_gaussians` limits growth during standard training. In MCMC mode, `--mcmc_cap` serves the same purpose. If the starting count exceeds the limit, the CLI warns you and training can finish above it. Normal pruning still applies.
 

@@ -20,6 +20,23 @@ void zero_buf(void* dev, MetalBuffer& buf, size_t bytes) {
     if (bytes > 0) std::memset(buf.data(), 0, bytes);
 }
 
+void mark_optimizer_prune(const float* scores, uint32_t* prune, uint32_t count, uint32_t limit) {
+    std::vector<std::pair<float, uint32_t>> ranked;
+    ranked.reserve(count);
+    uint32_t remaining = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (prune[i]) continue;
+        ++remaining;
+        if (scores[i] > 0.0f && std::isfinite(scores[i])) ranked.emplace_back(scores[i], i);
+    }
+    if (remaining <= 1u) return;
+    limit = std::min({limit, remaining - 1u, uint32_t(ranked.size())});
+    // Break ties by slot index and partition only the requested bottom fraction.
+    if (limit < ranked.size())
+        std::nth_element(ranked.begin(), ranked.begin() + limit, ranked.end());
+    for (uint32_t i = 0; i < limit; ++i) prune[ranked[i].second] = 1u;
+}
+
 void compact_one_pair_enc(
     MetalContext& ctx, void* enc,
     MetalBuffer& param, MetalBuffer& tmp,
@@ -165,7 +182,9 @@ void DensityManager::accumulate_freq_stats(
     const TrainConfig& cfg,
     uint32_t seed,
     float scale_modifier,
-    const MetalBuffer* mask_u8) {
+    const MetalBuffer* mask_u8,
+    const ViewLossInputs* loss,
+    uint32_t view_id) {
     const uint32_t P = rast_.gaussian_count();
     if (P == 0u) return;
     ensure_capacity(P);
@@ -190,6 +209,20 @@ void DensityManager::accumulate_freq_stats(
     u.eta_low_threshold = cfg.eta_low_threshold;
     u.scale_modifier = scale_modifier;
     u.flags = (use_mask ? 1u : 0u) | (rast_.is_2dgs() ? 2u : 0u);
+    const bool sample_error = cfg.multiview_error && !cfg.use_mcmc && loss;
+    if (sample_error) {
+        const size_t elements = size_t(width) * height * 3u;
+        const bool u8 = loss->target_chw.size_bytes() == elements;
+        if ((!u8 && loss->target_chw.size_bytes() != elements * sizeof(float)) ||
+            loss->prediction_chw.size_bytes() < elements * sizeof(float)) {
+            throw std::invalid_argument("Mismatched densification loss image size");
+        }
+        if (u8) u.flags |= 4u;
+        // Reserve zero for no evidence and 0xffff for confirmed multi-view
+        // error. Collisions in very large datasets can only defer promotion.
+        u.error_view = 1u + view_id % (IGS_MULTIVIEW_ERROR - 1u);
+        u.error_threshold = std::max(0.04f, std::sqrt(loss->mse));
+    }
 
     void* cb = ctx_.begin_command_buffer();
     ctx_.dispatch_compute(cb, "accumulate_freq_stats",
@@ -200,7 +233,10 @@ void DensityManager::accumulate_freq_stats(
                            {trainer_.projected_grads_buf().mtl_buffer(), 0},
                            {st_map.mtl_buffer(), 0},
                            {freq_stats_.mtl_buffer(), 0},
-                           use_mask ? mask_u8->binding() : dummy_mask_.binding()},
+                           use_mask ? mask_u8->binding() : dummy_mask_.binding(),
+                           sample_error ? loss->prediction_chw.binding() : dummy_mask_.binding(),
+                           sample_error && (u.flags & 4u) ? loss->target_chw.binding() : dummy_mask_.binding(),
+                           sample_error && !(u.flags & 4u) ? loss->target_chw.binding() : dummy_mask_.binding()},
                           {{&u, sizeof(u)}},
                           P, 1, 1, 128, 1, 1);
     MetalContext::commit_and_wait(cb);
@@ -215,6 +251,11 @@ void DensityManager::apply_opacity_decay(float decay) {
                           {{&decay, sizeof(decay)}, {&P, sizeof(P)}},
                           P, 1, 1, 256, 1, 1);
     MetalContext::commit_and_wait(cb);
+}
+
+void DensityManager::track_moment_starts(const TrainConfig& cfg, uint32_t count) {
+    if (cfg.optimizer_prune_fraction > 0.0f && moment_starts_.size_bytes() != size_t(count) * sizeof(float))
+        zero_buf(ctx_.mtl_device(), moment_starts_, size_t(count) * sizeof(float));
 }
 
 uint32_t DensityManager::compact_all(
@@ -238,7 +279,7 @@ uint32_t DensityManager::compact_all(
     {
         MetalBuffer n_xyz, n_sc, n_rot, n_op, n_dc;
         MetalBuffer nm_xyz, nv_xyz, nm_sc, nv_sc, nm_rot, nv_rot, nm_op, nv_op, nm_dc, nv_dc;
-        MetalBuffer n_stats, n_freq;
+        MetalBuffer n_stats, n_freq, n_starts;
 
         void* cb = ctx_.begin_command_buffer();
         void* enc = ctx_.begin_compute_encoder(cb);
@@ -262,6 +303,18 @@ uint32_t DensityManager::compact_all(
         cp(trainer_.v_opacities_buf(), nv_op,  1u, apply_zero_mask);
         cp(trainer_.m_sh_dc_buf(),     nm_dc,  3u, apply_zero_mask);
         cp(trainer_.v_sh_dc_buf(),     nv_dc,  3u, apply_zero_mask);
+
+        if (moment_starts_.valid()) {
+            n_starts.resize(ctx_.mtl_device(), size_t(survivors) * sizeof(float));
+            const uint32_t old_count = uint32_t(moment_starts_.size_bytes() / sizeof(float));
+            const uint32_t step = trainer_.step();
+            ctx_.encode_compute(enc, "compact_moment_starts",
+                                {moment_starts_.binding(), n_starts.binding(), keep_flags.binding(),
+                                 offsets_a_.binding(), reset_moment_mask.binding()},
+                                {{&total_count, sizeof(total_count)}, {&old_count, sizeof(old_count)},
+                                 {&step, sizeof(step)}},
+                                total_count, 1, 1, 128, 1, 1, false);
+        }
 
         n_stats.resize(ctx_.mtl_device(), static_cast<size_t>(survivors) * sizeof(DensificationStats));
         n_freq.resize(ctx_.mtl_device(), static_cast<size_t>(survivors) * sizeof(FreqStats));
@@ -299,6 +352,7 @@ uint32_t DensityManager::compact_all(
         trainer_.v_sh_dc_buf() = std::move(nv_dc);
         densification_stats_ = std::move(n_stats);
         freq_stats_ = std::move(n_freq);
+        moment_starts_ = std::move(n_starts);
     }
 
     // Stage 2: compact large SH buffers sequentially to minimize peak unified memory.
@@ -347,7 +401,7 @@ DensityEventStats DensityManager::run_long_axis_split(
     su.ratio_eps = 1.0e-6f;
     su.screen_extent_threshold = cfg.split_screen_extent_threshold;
     su.mass_conserving = cfg.mass_conserving_split ? 1u : 0u;
-    su.pad0 = 0u;
+    su.multiview_error = cfg.multiview_error && !cfg.use_mcmc;
     su.pad1 = 0u;
 
     flags_a_.resize(ctx_.mtl_device(), static_cast<size_t>(P) * sizeof(uint32_t));
@@ -356,7 +410,8 @@ DensityEventStats DensityManager::run_long_axis_split(
         ctx_.dispatch_compute(cb, "select_long_axis_parents",
                               {{densification_stats_.mtl_buffer(), 0},
                                {rast_.opacities_buf().mtl_buffer(), 0},
-                               {flags_a_.mtl_buffer(), 0}},
+                               {flags_a_.mtl_buffer(), 0},
+                               freq_stats_.binding()},
                               {{&su, sizeof(su)}},
                               P, 1, 1, 256, 1, 1);
         MetalContext::commit_and_wait(cb);
@@ -376,12 +431,14 @@ DensityEventStats DensityManager::run_long_axis_split(
             : nullptr;
         std::vector<std::pair<float, uint32_t>> cands;
         cands.reserve(num_splits);
+        const auto* freq = su.multiview_error ? freq_stats_.data_as<FreqStats>() : nullptr;
         for (uint32_t i = 0; i < P; ++i) {
             if (fa[i] != 0u) {
                 float sc = 0.0f;
                 if (ds) {
                     const float gm = (ds[i].denom > 0u) ? (ds[i].grad_abs_accum / float(ds[i].denom)) : 0.0f;
                     sc = gm + ds[i].max_screen_extent;
+                    if (freq) sc *= multiview_error_gain(freq[i].error_view);
                 }
                 cands.push_back({sc, i});
                 fa[i] = 0u;
@@ -399,6 +456,7 @@ DensityEventStats DensityManager::run_long_axis_split(
 
     const uint32_t total = P + num_splits;
     if (num_splits > 0u) {
+        track_moment_starts(cfg, P);
         void* dev = ctx_.mtl_device();
         auto grow_buf = [&](MetalBuffer& b, size_t old_bytes, size_t new_bytes) {
             MetalBuffer fresh = ctx_.make_buffer(new_bytes);
@@ -457,7 +515,8 @@ DensityEventStats DensityManager::run_long_axis_split(
                                {rast_.sh_rest_f_buf().mtl_buffer(), 0},
                                {flags_a_.mtl_buffer(), 0},
                                {offsets_a_.mtl_buffer(), 0},
-                               {reset_tmp.mtl_buffer(), 0}},
+                               {reset_tmp.mtl_buffer(), 0},
+                               freq_stats_.binding()},
                               {{&lu, sizeof(lu)}},
                               P, 1, 1, 128, 1, 1);
         MetalContext::commit_and_wait(cb);
@@ -488,7 +547,8 @@ DensityEventStats DensityManager::run_long_axis_split(
     return stats;
 }
 
-DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, float scene_extent) {
+DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, float scene_extent,
+                                                        uint32_t iteration) {
     DensityEventStats stats{};
     const uint32_t P = rast_.gaussian_count();
     stats.count_before = P;
@@ -496,7 +556,19 @@ DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, 
     if (P == 0u) return stats;
 
     ensure_capacity(P);
+    // Skip the last structure event so there is time to reuse freed capacity.
+    if (!iteration) iteration = trainer_.step();
+    const bool another_round = iteration < cfg.densify_until_iter &&
+        cfg.structure_densification_interval <= cfg.densify_until_iter - iteration;
+    const uint32_t prune_limit = another_round && cfg.optimizer_prune_fraction > 0.0f
+        ? uint32_t(std::min<double>(P - 1u, float(P) * cfg.optimizer_prune_fraction))
+        : 0u;
+    track_moment_starts(cfg, P);
     StructureSelectUniforms su{};
+    su.multiview_error = cfg.multiview_error && !cfg.use_mcmc;
+    su.optimizer_prune = prune_limit > 0u ? 1u : 0u;
+    su.adam_beta2 = cfg.adam_beta2;
+    su.moment_step = trainer_.step();
     su.count = P;
     su.split_ratio_grad_threshold = cfg.split_ratio_grad_threshold;
     su.split_ratio_threshold = cfg.split_ratio_threshold;
@@ -522,7 +594,10 @@ DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, 
                                {rast_.opacities_buf().mtl_buffer(), 0},
                                {flags_a_.mtl_buffer(), 0},
                                {flags_b_.mtl_buffer(), 0},
-                               {flags_c_.mtl_buffer(), 0}},
+                               {flags_c_.mtl_buffer(), 0},
+                               trainer_.v_opacities_buf().binding(),
+                               moment_starts_.valid() ? moment_starts_.binding() : dummy_mask_.binding(),
+                               offsets_a_.binding()},
                               {{&su, sizeof(su)}},
                               P, 1, 1, 256, 1, 1);
         MetalContext::commit_and_wait(cb);
@@ -555,11 +630,13 @@ DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, 
             : nullptr;
         std::vector<std::pair<float, uint32_t>> cands;
         cands.reserve(P / 4u + 1u);
+        const auto* freq = su.multiview_error ? freq_stats_.data_as<FreqStats>() : nullptr;
         for (uint32_t i = 0; i < P; ++i) {
             if (cf[i] != 0u || sc[i] > 0u) {
-                const float score = (ds && ds[i].denom > 0u)
+                float score = (ds && ds[i].denom > 0u)
                     ? (ds[i].grad_abs_accum / float(ds[i].denom))
                     : 0.0f;
+                if (freq) score *= multiview_error_gain(freq[i].error_view);
                 cands.push_back({score, i});
             }
         }
@@ -587,6 +664,8 @@ DensityEventStats DensityManager::run_structure_densify(const TrainConfig& cfg, 
         }
     }
 
+    // The select kernel borrows the clone scan's scratch space until this point.
+    if (prune_limit) mark_optimizer_prune(offsets_a_.data_as<float>(), pf, P, prune_limit);
     const uint32_t num_clones = rast_.exclusive_scan(flags_a_, offsets_a_, P);
     const uint32_t num_split_children = rast_.exclusive_scan(flags_b_, offsets_b_, P);
     const uint32_t fresh = num_clones + num_split_children;
@@ -934,7 +1013,7 @@ void DensityManager::reorder_morton() {
     {
         MetalBuffer n_xyz, n_sc, n_rot, n_op, n_dc;
         MetalBuffer nm_xyz, nv_xyz, nm_sc, nv_sc, nm_rot, nv_rot, nm_op, nv_op, nm_dc, nv_dc;
-        MetalBuffer n_stats, n_freq;
+        MetalBuffer n_stats, n_freq, n_starts;
         void* cb2 = ctx_.begin_command_buffer();
         void* enc2 = ctx_.begin_compute_encoder(cb2);
         auto g = [&](MetalBuffer& src, MetalBuffer& dst, uint32_t stride) {
@@ -956,6 +1035,7 @@ void DensityManager::reorder_morton() {
         g(trainer_.v_opacities_buf(), nv_op,  1u);
         g(trainer_.m_sh_dc_buf(),     nm_dc,  3u);
         g(trainer_.v_sh_dc_buf(),     nv_dc,  3u);
+        if (moment_starts_.valid()) g(moment_starts_, n_starts, 1u);
 
         if (densification_stats_.size_bytes() >= size_t(P) * sizeof(DensificationStats)) {
             gather_one_enc(ctx_, enc2, densification_stats_, n_stats, *sorted_vals, P, sizeof(DensificationStats) / sizeof(float));
@@ -983,6 +1063,7 @@ void DensityManager::reorder_morton() {
         trainer_.v_sh_dc_buf() = std::move(nv_dc);
         if (n_stats.size_bytes() > 0) densification_stats_ = std::move(n_stats);
         if (n_freq.size_bytes() > 0) freq_stats_ = std::move(n_freq);
+        moment_starts_ = std::move(n_starts);
     }
 
     // Stage 2: reorder large SH buffers sequentially to minimize peak unified memory.
@@ -1110,6 +1191,7 @@ DensityEventStats DensityManager::run_mcmc_step(const TrainConfig& cfg, uint32_t
         : nullptr;
 
     if (scene && cfg.lambda_scale_reg > 0.0f) regularize_mcmc_scales(rast_, *scene);
+    moment_starts_ = {}; // MCMC bypasses optimizer pruning and relocates arbitrary slots.
 
     std::vector<uint32_t> dead_idx, live_idx;
     std::vector<float> live_a, live_g;
@@ -1367,6 +1449,9 @@ DensityEventStats DensityManager::replace_dead_splats_step(const TrainConfig& cf
     }
     if (replaced == 0u) return stats;
 
+    track_moment_starts(cfg, P);
+    float* starts = moment_starts_.data_as<float>();
+    auto* freq = cfg.multiview_error ? freq_stats_.data_as<FreqStats>() : nullptr;
     float* xyz = rast_.means3D_buf().data_as<float>();
     float* sc  = rast_.scales_raw_buf().data_as<float>();
     float* rot = rast_.rotations_buf().data_as<float>();
@@ -1428,7 +1513,9 @@ DensityEventStats DensityManager::replace_dead_splats_step(const TrainConfig& cf
                             rast_.sh_values() * sizeof(float));
             }
             zero_adam_slot(trainer_, dst, rast_.sh_values());
+            if (starts) starts[dst] = float(trainer_.step());
             if (dstats) dstats[dst] = DensificationStats{};
+            if (freq) freq[dst].error_view = 0u;
         }
 
         xyz[3u * src + 0u] = px + ax_x * step;
@@ -1437,7 +1524,9 @@ DensityEventStats DensityManager::replace_dead_splats_step(const TrainConfig& cf
         sc[3u * src + 0u] = s0; sc[3u * src + 1u] = s1; sc[3u * src + 2u] = s2;
         op[src] = new_op_logit;
         zero_adam_slot(trainer_, src, rast_.sh_values());
+        if (starts) starts[src] = float(trainer_.step());
         if (dstats) dstats[src] = DensificationStats{};
+        if (freq) freq[src].error_view = 0u;
     }
 
     stats.split_children = static_cast<uint32_t>(replaced);

@@ -1,5 +1,6 @@
 #include "metal/rasterizer/metal_rasterizer.h"
 #include "metal/runtime/metal_context.h"
+#include "metal/shaders/shader_types.h"
 #include "metal/training/metal_densification.h"
 #include "metal/training/metal_knn.h"
 #include "metal/training/metal_structure_tensor.h"
@@ -501,6 +502,88 @@ void test_codex_densification_regressions(igs_metal::MetalContext& ctx, igs_meta
                 P, dot_axis);
 }
 
+void test_multiview_error(igs_metal::MetalContext& ctx, igs_metal::MetalRasterizer& rast) {
+    using namespace igs_metal;
+    ColmapScene rig;
+    rig.train_views.resize(4);
+    rig.train_views[1].source_frame_id = rig.train_views[2].source_frame_id = 0;
+    rig.train_views[3].source_frame_id = 1;
+    require(rig.training_frame_id(0) != rig.training_frame_id(1) &&
+            rig.training_frame_id(1) == rig.training_frame_id(2) &&
+            rig.training_frame_id(2) != rig.training_frame_id(3), "Expected one observation per rig frame");
+    constexpr uint32_t W = 64, H = 48, plane = W * H;
+    const auto cam = make_orbit_camera(0.0f, 4.0f, 0.0f, 0.6f);
+    auto st = ctx.make_buffer(plane * sizeof(float));
+    auto masked = ctx.make_buffer(plane);
+    auto pred = ctx.make_buffer(3u * plane * sizeof(float));
+    auto target = ctx.make_buffer(3u * plane);
+    auto target_f = ctx.make_buffer(3u * plane * sizeof(float));
+    std::fill_n(st.data_as<float>(), plane, 1.0f);
+    std::fill_n(masked.data_as<uint8_t>(), plane, 0u);
+    std::fill_n(pred.data_as<float>(), 3u * plane, 0.0f);
+    // Error in only the blue channel on the right half of the image.
+    for (uint32_t i = 0; i < 3u * plane; ++i) {
+        const bool error = i >= 2u * plane && i % W >= W / 2;
+        target.data_as<uint8_t>()[i] = error ? 255u : 0u;
+        target_f.data_as<float>()[i] = error ? 1.0f : 0.0f;
+    }
+
+    enum class Evidence { Off, SameCamera, Masked, LowError, Faint, TwoCameras };
+    auto winner = [&](Evidence evidence, bool capped, bool long_axis) {
+        // Tiny footprints lose opacity under the projection filter. Only the
+        // faint control should fall below the frequency sampler's opacity gate.
+        float xyz[6] = {-0.9f, 0, 0, 0.9f, 0, 0}, sc[6];
+        std::fill_n(sc, 6, evidence == Evidence::Faint ? -4.0f : -2.5f);
+        float rot[8] = {1, 0, 0, 0, 1, 0, 0, 0}, ops[2] = {2, 2}, dc[6] = {}, rest[90] = {};
+        rast.upload_gaussians({2, 0, 1.0f, xyz, sc, rot, ops, dc, nullptr, 0, rest});
+        MetalTrainer trainer(ctx, rast);
+        trainer.resize_grad_buffers(2);
+        DensityManager dm(ctx, rast, trainer);
+        MetalBuffer color;
+        rast.forward_training_prepare(cam, W, H, 1.0f, color, nullptr, false);
+        auto* grad = trainer.projected_grads_buf().data_as<float>();
+        std::fill_n(grad, IGS_PROJ_GRAD_FIELDS * 2u, 0.0f);
+        for (uint32_t i = 0; i < 2; ++i) {
+            const float g = (i == 0 ? 1.1f : 1.0f) * 2.0f / float(W);
+            grad[i * IGS_PROJ_GRAD_FIELDS + IGS_GRAD_MEAN_X] = g;
+            grad[i * IGS_PROJ_GRAD_FIELDS + IGS_GRAD_ABS_MEAN_X] = g;
+        }
+        dm.accumulate_step_stats(W, H);
+        TrainConfig cfg{};
+        const auto* projected = rast.projected_buf().data_as<Mean2DConicOpacity>();
+        require((projected[1].opacity > cfg.freq_opacity_threshold) == (evidence != Evidence::Faint),
+                "Unexpected projected opacity for multi-view test");
+        cfg.multiview_error = evidence != Evidence::Off;
+        cfg.max_gaussians = capped ? 3u : 4u;
+        cfg.percent_dense = 1.0f;
+        cfg.prune_ratio_threshold = cfg.split_ratio_threshold = 2.0f;
+        cfg.structure_grad_threshold = capped ? 0.9f : 1.15f;
+        cfg.densify_grad_abs_threshold = cfg.structure_grad_threshold * 0.5f;
+        cfg.densify_grad_consistency_mult = 1.0f;
+        const ViewLossInputs first{pred, target, 0.01f};
+        const ViewLossInputs second{pred, target_f, evidence == Evidence::LowError ? 0.25f : 0.01f};
+        dm.accumulate_freq_stats(cam, W, H, st, cfg, 3u, 1.0f, nullptr, &first, 0u);
+        dm.accumulate_freq_stats(cam, W, H, st, cfg, 7u, 1.0f,
+                                 evidence == Evidence::Masked ? &masked : nullptr, &second,
+                                 evidence == Evidence::SameCamera ? 0u : 1u);
+        dm.reorder_morton();
+        const auto result = long_axis ? dm.run_long_axis_split(cfg, 1.0f, false, false)
+                                      : dm.run_structure_densify(cfg, 1.0f);
+        require(result.count_after == 2u || result.count_after == 3u, "Invalid multi-view growth");
+        return result.count_after == 2u ? 0 : (rast.means3D_buf().data_as<float>()[6] > 0 ? 1 : -1);
+    };
+    for (bool long_axis : {false, true}) {
+        require(winner(Evidence::SameCamera, false, long_axis) == 0, "One camera voted twice");
+        require(winner(Evidence::Masked, false, long_axis) == 0, "Masked pixel voted");
+        require(winner(Evidence::LowError, false, long_axis) == 0, "Low residual voted");
+        require(winner(Evidence::Faint, false, long_axis) == 0, "A faint splat accumulated residual votes");
+        require(winner(Evidence::TwoCameras, false, long_axis) == 1, "Repeated error did not enable growth");
+        require(winner(Evidence::Off, true, long_axis) == -1, "Disabled mode changed cap priority");
+        require(winner(Evidence::TwoCameras, true, long_axis) == 1, "Cap ignored multi-view error");
+    }
+    std::printf("  [PASS] Test 6 (Multi-view residuals)       eligibility and cap priority\n");
+}
+
 }  // namespace
 
 int main() {
@@ -513,6 +596,7 @@ int main() {
     test_densification_invariants(ctx, rast);
     test_dynamic_sparse_training(ctx, rast);
     test_codex_densification_regressions(ctx, rast);
+    test_multiview_error(ctx, rast);
 
     std::printf("\nALL PHASE 3 TESTS PASSED.\n");
     return 0;

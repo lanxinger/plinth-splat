@@ -455,6 +455,87 @@ void test_3_mcmc_densification(MetalContext& ctx) {
                 rast.gaussian_count(), cfg.mcmc_cap, alive, d_opaque, d_transp);
 }
 
+void test_optimizer_prune(MetalContext& ctx) {
+    constexpr uint32_t P = 8;
+    std::array<float, P * 3> xyz{}, scales{}, dc{};
+    std::array<float, P * 4> rot{};
+    std::array<float, P * 45> rest{};
+    std::array<float, P> logits{0, 0, 0, 4, 0, 0, 0, -12};
+    scales.fill(-2.0f);
+    for (uint32_t i = 0; i < P; ++i) {
+        xyz[3*i] = float(i);
+        rot[4*i] = 1.0f;
+    }
+    scales[3] = scales[4] = scales[5] = -9.0f; // slot 1 is small enough to clone
+    GaussianScene scene{};
+    scene.count = P;
+    scene.sh_degree = 3;
+    scene.means3D = xyz.data(); scene.scales_raw = scales.data(); scene.rotations = rot.data();
+    scene.opacities = logits.data(); scene.sh_dc = dc.data(); scene.sh_rest_f = rest.data();
+    TrainConfig cfg{};
+    cfg.max_gaussians = P;
+    cfg.importance_score_threshold = -1.0f; // test both parent kinds without a frequency map
+    auto run = [&](float fraction, uint32_t iteration) {
+        MetalRasterizer rast(ctx);
+        rast.upload_gaussians(scene);
+        MetalTrainer trainer(ctx, rast);
+        DensityManager density(ctx, rast, trainer);
+        auto* stats = density.densification_stats_buf().data_as<DensificationStats>();
+        for (uint32_t i = 0; i < P; ++i) stats[i].denom = 1u;
+        stats[0].grad_abs_accum = 0.1f;
+        stats[1].grad_accum = 0.1f;
+        // Protect capped split/clone parents and zero moments. Slot 3 has
+        // low raw v, but high score after correcting for its near-opaque alpha.
+        const std::array<float, P> v{1e-8f, 1e-8f, 0, 1e-4f, 0.01f, 0.02f, 0.02f, 1e-8f};
+        std::copy(v.begin(), v.end(), trainer.v_opacities_buf().data_as<float>());
+        cfg.optimizer_prune_fraction = fraction;
+        const auto event = density.run_structure_densify(cfg, 1.0f, iteration);
+        check(event.cloned == 0 && event.split_children == 0, "Optimizer prune violated growth cap");
+        std::vector<float> kept;
+        for (uint32_t i = 0; i < event.count_after; ++i)
+            kept.push_back(rast.means3D_buf().data_as<float>()[3*i]);
+        return kept;
+    };
+    const std::vector<float> ordinary{0, 1, 2, 3, 4, 5, 6};
+    check(run(0.0f, 200) == ordinary, "Disabled optimizer prune altered opacity pruning");
+    check(run(0.25f, 600) == ordinary, "Optimizer prune ran during the final structure event");
+    check(run(0.25f, 200) == std::vector<float>({0, 1, 2, 3, 6}),
+          "Unexpected optimizer ranking, protected parent loss or unstable cutoff tie");
+
+    // Recent children and modified parents must retain their shorter moment
+    // history across both compaction and Morton permutation.
+    cfg.optimizer_prune_fraction = 0.25f;
+    scene.count = 3;
+    xyz[0] = 0.75f; xyz[3] = -0.75f; xyz[6] = 0.0f;
+    MetalRasterizer rast(ctx);
+    rast.upload_gaussians(scene);
+    MetalTrainer trainer(ctx, rast);
+    DensityManager density(ctx, rast, trainer);
+    const auto cam = make_lookat_cam({0, 0, -3.0f});
+    auto target = ctx.make_buffer(32 * 32 * 3 * sizeof(float));
+    std::fill_n(target.data_as<float>(), 32 * 32 * 3, 0.0f);
+    for (int i = 0; i < 4; ++i)
+        trainer.train_step(cam, 32, 32, {0, 0, 0}, target, {}, {});
+    auto* stats = density.densification_stats_buf().data_as<DensificationStats>();
+    stats[0].denom = 1u;
+    stats[0].grad_abs_accum = 0.1f;
+    const auto split = density.run_long_axis_split(cfg, 1.0f, true);
+    check(split.count_after == 4, "Expected one split for moment reset test");
+    density.reorder_morton();
+    stats = density.densification_stats_buf().data_as<DensificationStats>();
+    for (uint32_t i = 0; i < 4; ++i) {
+        stats[i].denom = 1u;
+        const float x = rast.means3D_buf().data_as<float>()[3*i];
+        rast.opacities_buf().data_as<float>()[i] = 0;
+        trainer.v_opacities_buf().data_as<float>()[i] = (x > 0.4f) ? 1.0f : (x < -0.4f ? 2.0f : 3.0f);
+    }
+    const auto event = density.run_structure_densify(cfg, 1.0f, 200);
+    check(event.count_after == 3, "Optimizer prune removed the wrong number of splats");
+    for (uint32_t i = 0; i < event.count_after; ++i)
+        check(rast.means3D_buf().data_as<float>()[3*i] > -0.4f, "Lost Adam age after split and reorder");
+    std::printf("  [PASS] Optimizer-guided pruning, capped parents and Adam moment age\n");
+}
+
 // --- Test 4: SOG v3 over-unity opaque-core rendering + decimate_gaussians ---
 void test_4_over_unity_and_decimate(MetalContext& ctx) {
     const uint32_t W = 64, H = 64;
@@ -709,9 +790,10 @@ int main() {
         test_1_bilagrid_zero_atomic(ctx);
         test_2_amx_sog_sh3();
         test_3_mcmc_densification(ctx);
+        test_optimizer_prune(ctx);
         test_4_over_unity_and_decimate(ctx);
         test_5_qem_uv_atlas_and_exports();
-        std::printf("All 5 Wave 9 tests PASSED!\n");
+        std::printf("All 6 Wave 9 tests PASSED!\n");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "Wave 9 test FAILED: %s\n", e.what());

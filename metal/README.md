@@ -186,6 +186,10 @@ Example:
 | `--bg_noise F` | `0.05` (Quality) | Per-step uniform background jitter amplitude in `[0, 0.5]` during training (clean background at eval) |
 | `--prune_max_scale` | `0.0` | Prune Gaussians larger than `F * cameras_extent` (`0` = disabled) |
 | `--max_gaussians` | `2000000` | Standard training stops adding Gaussians at this count. Larger starting and resumed clouds are preserved. |
+| `--training_seed N` | `42` | Seed the camera sampler and background jitter. The held-out split stays fixed. |
+| `--shuffle_views` | off | Draw each training view once per shuffled pass. Start a fresh pass when the resolution changes. MCMC always uses this sampler. |
+| `--optimizer_prune_fraction F` | `0` | Allow optimizer-guided removal of up to this fraction at eligible structure refinement steps. Requires `0 ≤ F < 1`. Studio's switch uses `0.02`. |
+| `--multiview_error` | off | Prioritize splats with repeated color errors when selecting which splats to clone or split. |
 | `--batch_size` | auto | Fixed mini-batch size (`1..8`); overrides progressive batch schedule |
 | `--progressive` / `--no_progressive` | auto (`>= 800`) | Enable/disable `quarter -> half -> full` resolution training |
 | `--fp32_sh_moments` | off | Use FP32 instead of FP16 scaled `sh_rest` Adam moments |
@@ -215,6 +219,14 @@ Example:
 Studio, the viewer, the CLI and the Python bindings write [SPZ v4](https://github.com/nianticlabs/spz#file-format). Positions use 12 fractional bits by default. The exporter converts Plinth's PLY axes (right, down, forward) to SPZ's default axes (right, up, back), including rotations and spherical harmonics.
 
 Import accepts v2, v3 and v4. Plinth keeps the original axes of its v2 exports. Plinth skips vendor extensions and does not preserve them on re-export.
+
+### Training strategies
+
+Studio exposes **Shuffle Camera Passes**, **Optimizer-Guided Pruning** and **Multi-View Error Refinement** in **Advanced Settings → Expert Tuning**. Both interactive and batch Quick enable all three for a fresh 3,000-step 3D preview with Auto quality, progressive resolution and automatic batch size. Other schedules and resumes keep the original defaults. Selecting a training preset resets manual strategy overrides. MCMC always shuffles views and replaces both standard refinement operations, so Studio hides those controls and the CLI rejects conflicting flags.
+
+Optimizer-guided pruning ranks eligible splats using the bias-corrected second Adam moment for opacity, divided by squared transmittance. It protects candidate parents even if their children would exceed the growth limit. At 3,000 Quick iterations, it can prune at steps 300, 600, 900, 1,200 and 1,500. It skips the final structure step so training has time to reuse the freed capacity. This can trade detail for speed. Per-splat moment ages are tracked during a run. A resumed optimizer treats existing slots as having history from step zero. Camera order also restarts on resume using the seed and resume iteration.
+
+Multi-view refinement samples the RGB residual on the same visible, unmasked footprints used for structure statistics. The mean absolute channel error must exceed both 0.04 and the current view's root mean squared error in two distinct training frames. Such splats get a 20% boost to the gradient used for selection and to their priority when growth is limited. The boost leaves the training loss and growth limits unchanged. This sampled approximation reuses the training render and never reads held-out photos.
 
 ### MCMC scale regularization
 
@@ -399,6 +411,36 @@ Measured on **Apple M4 Pro (24 GB unified memory)**, macOS arm64:
 | Zero-copy PyTorch MPS fwd+bwd (`P=100k @ 800×600`) | **`4.17 ms`** vs **`8.65 ms`** CPU-staged (**`2.07x`** speedup, `0.00e+00` img diff) |
 | GPU 11×11 SSIM evaluator (`137×99`) | `0.99284` (`9.34e-08` err vs FP64 CPU reference) |
 | `.spz` v4 round-trip (`P=4,096` SH3) | `945 KB` PLY → `114 KB` SPZ (**`8.24x`**), `35.13 dB` round-trip PSNR |
+
+### Quick training comparison
+
+On an Apple M4 Pro, the original three-seed comparison against Quick at `b4dbb9c` measured these changes in held-out image quality and training time. Each configuration used the same 132 test photos across four scenes. The pairwise comparisons used a second set of Quick controls. Quality averages weight each scene equally. Time changes use total training seconds across matched runs.
+
+| Enabled strategies | Δ PSNR (dB) | Δ SSIM | Δ time |
+|---|---:|---:|---:|
+| Shuffle | +0.095 | +0.00196 | −0.12% |
+| Optimizer pruning | +0.014 | +0.00006 | −1.45% |
+| Multi-view error | +0.030 | +0.00014 | +0.55% |
+| Shuffle + pruning | +0.063 | +0.00189 | −1.61% |
+| Shuffle + error | +0.073 | +0.00198 | +0.28% |
+| Pruning + error | −0.014 | −0.00016 | −1.39% |
+| All three | +0.102 | +0.00212 | −1.58% |
+
+With all three enabled, mean PSNR improved on Train (+0.145 dB), DrJohnson (+0.114 dB) and Truck (+0.201 dB). On Playroom, the first three seeds (42, 137, 2026) lost 0.053 dB. Adding five more paired seeds (7, 73, 313, 997, 12345) brought Playroom's eight-seed mean to +0.178 dB and +0.00131 SSIM. Across these 17 pairs, all three together trained faster every time and improved both quality scores in 12 runs. Individual seeds can regress. The comparison used unmasked scenes with fixed poses and no depth supervision.
+
+The headless Studio runner compares the original Quick settings, each strategy by itself and all three together. It uses three training seeds and the same held-out split for each scene. Provide the original `tandt_db` directory with `db/{playroom,drjohnson}` and `tandt/{train,truck}` subdirectories.
+
+```bash
+python3 metal/scripts/benchmark_workspace.py -- bash -ec '
+  cmake -S . -B "$BENCH_WORK/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DINSTANTGS_BUILD_VIEWER=OFF -DINSTANTGS_USE_COLMAP_SPARSE=OFF -DINSTANTGS_BUILD_GOSSAMER=OFF
+  cmake --build "$BENCH_WORK/build" --target instantgs-quick-trial --parallel 8
+  python3 metal/scripts/benchmark_quick.py /path/to/tandt_db \
+    --binary "$BENCH_WORK/build/instantgs-quick-trial" --out output/quick-trial
+'
+```
+
+By default the control uses the same binary with all three switches off. Use `--baseline` to supply a separate trial binary. Run the comparison again with `--pairs` for the three two-strategy combinations and a fresh control. Choose a new output directory for each comparison. The report checks for higher mean test PSNR and SSIM and no more than 5% longer training time on **each** scene. It measures the training loop in four-step calls including one final holdout evaluation. Loading, interactive rendering, image preparation and export are excluded.
 
 ### Multi-Scene Real-World Benchmarks (Tanks & Temples + Deep Blending, `-r 2 --eval`)
 Download scenes selectively via HTTP Range:

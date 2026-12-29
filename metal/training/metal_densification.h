@@ -39,7 +39,9 @@ public:
         const TrainConfig& cfg,
         uint32_t seed,
         float scale_modifier = 1.0f,
-        const MetalBuffer* mask_u8 = nullptr);
+        const MetalBuffer* mask_u8 = nullptr,
+        const ViewLossInputs* loss = nullptr,
+        uint32_t view_id = 0);
 
     DensityEventStats run_long_axis_split(
         const TrainConfig& cfg,
@@ -49,7 +51,8 @@ public:
 
     DensityEventStats run_structure_densify(
         const TrainConfig& cfg,
-        float scene_extent);
+        float scene_extent,
+        uint32_t iteration = 0);
 
     DensityEventStats run_prune(
         float min_opacity,
@@ -78,6 +81,7 @@ public:
 
 private:
     void ensure_capacity(uint32_t cap);
+    void track_moment_starts(const TrainConfig& cfg, uint32_t count);
     uint32_t compact_all(
         uint32_t total_count,
         const MetalBuffer& keep_flags,
@@ -94,6 +98,8 @@ private:
     MetalBuffer flags_a_;
     MetalBuffer flags_b_;
     MetalBuffer flags_c_;
+    // Per-Gaussian Adam reset step, only needed by optimizer-guided pruning.
+    MetalBuffer moment_starts_;
     MetalBuffer offsets_a_;
     MetalBuffer offsets_b_;
     MetalBuffer reset_mask_;

@@ -947,6 +947,17 @@ struct ConfigureInspectorView: View {
     @ViewBuilder
     private var expertControls: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if !vm.params.useMCMC {
+                Toggle("Shuffle Camera Passes", isOn: $vm.params.strategies.shuffleViews)
+                    .font(PlinthDesign.bodyFont(11))
+                    .help("Visit each training photo once per pass in random order. Start a new pass when resolution changes.")
+                Toggle("Optimizer-Guided Pruning", isOn: $vm.params.strategies.optimizerPruning)
+                    .font(PlinthDesign.bodyFont(11))
+                    .help("Free up to 2% of splats at each early refinement using opacity gradient history. Can remove fine detail.")
+                Toggle("Multi-View Error Refinement", isOn: $vm.params.strategies.multiviewError)
+                    .font(PlinthDesign.bodyFont(11))
+                    .help("Prioritize splitting splats where at least two training photos show high color error.")
+            }
             Toggle("11×11 Gaussian D-SSIM", isOn: $vm.params.useSSIM11x11)
                 .font(PlinthDesign.bodyFont(11))
             Toggle("Tail Annealing (cbm → 1.0)", isOn: $vm.params.annealCompactBox)

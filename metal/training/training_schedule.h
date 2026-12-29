@@ -27,6 +27,8 @@ struct ScheduleOverrides {
 // Mirrors arguments/__init__.py defaults for InstantGS Apple Silicon training.
 struct TrainConfig {
     uint32_t iterations = 1000;
+    uint32_t training_seed = 42;  // Camera order and background jitter.
+    bool shuffle_views = false;
     std::array<uint32_t, 4> sh_degree_iterations = {150, 350, 550, 750};
     uint32_t max_sh_degree = 3;
 
@@ -121,6 +123,8 @@ struct TrainConfig {
     bool exif_exposure = false;
 
     // Densification & pruning.
+    float optimizer_prune_fraction = 0.0f;
+    bool multiview_error = false;
     uint32_t densify_from_iter = 60;
     uint32_t densify_until_iter = 700;
     uint32_t densification_interval = 40;
@@ -173,6 +177,9 @@ struct TrainConfig {
     uint32_t max_gaussians = 2000000;
     bool white_background = false;
     uint32_t batch_size = 1;
+
+    bool shuffle_camera_passes() const { return use_mcmc || shuffle_views; }
+    uint32_t view_seed(uint32_t start_iter) const { return training_seed + start_iter * 2654435761u; }
 };
 
 enum class HullPass { None, Sampled, Full };

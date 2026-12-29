@@ -8,7 +8,7 @@
 
 namespace igs_metal {
 
-// MCMC needs coverage at each resolution. A complete pass visits every
+// Shuffled passes restart at each resolution. A complete pass visits every
 // training camera once, even when the pass ends in the middle of a batch.
 class TrainingViewSampler {
 public:

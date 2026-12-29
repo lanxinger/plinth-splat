@@ -42,12 +42,13 @@ inline float d_hash_uniform(uint32_t h) {
     return float(h >> 8u) * 5.9604644775390625e-8f;
 }
 
-inline uint32_t pack_split_k(uint32_t kx, uint32_t ky, uint32_t kz) {
-    return (kx & 0xFFu) | ((ky & 0xFFu) << 8u) | ((kz & 0xFFu) << 16u);
+inline uint16_t pack_split_k(uint32_t kx, uint32_t ky, uint32_t kz) {
+    static_assert(kSplitKMax < 16u, "Split factor must fit in a nibble");
+    return uint16_t(kx | (ky << 4u) | (kz << 8u));
 }
 
 inline uint32_t unpack_split_k(uint32_t packed, int axis) {
-    const uint32_t v = (packed >> uint32_t(8 * axis)) & 0xFFu;
+    const uint32_t v = (packed >> uint32_t(4 * axis)) & 0xFu;
     return max(v, 1u);
 }
 
@@ -146,7 +147,10 @@ kernel void accumulate_freq_stats(
     device const float* st_map                [[buffer(5)]],
     device FreqStats* freq_stats              [[buffer(6)]],
     device const uchar* mask                  [[buffer(7)]],
-    constant FreqStatsUniforms& u             [[buffer(8)]],
+    device const float* prediction            [[buffer(8)]],
+    device const uchar* target_u8             [[buffer(9)]],
+    device const float* target_f32            [[buffer(10)]],
+    constant FreqStatsUniforms& u             [[buffer(11)]],
     uint idx                                  [[thread_position_in_grid]])
 {
     if (idx >= u.count) return;
@@ -217,6 +221,24 @@ kernel void accumulate_freq_stats(
     float sc[3] = {scale.x, scale.y, scale.z};
     float max_a2 = 0.0f;
     FreqStats fs = freq_stats[idx];
+    // Sample exactly the masked, jittered footprint used for structure
+    // evidence. A second observation from the same camera cannot qualify.
+    if (u.error_view != 0u && fs.error_view != IGS_MULTIVIEW_ERROR && fs.error_view != u.error_view) {
+        const float px = rint(sx), py = rint(sy);
+        if (px >= 0.0f && py >= 0.0f && px < float(u.width) && py < float(u.height)) {
+            const uint64_t plane = uint64_t(u.width) * u.height;
+            const uint64_t pixel = uint64_t(uint32_t(py)) * u.width + uint32_t(px);
+            float error = 0.0f;
+            for (uint32_t c = 0u; c < 3u; ++c) {
+                const uint64_t i = c * plane + pixel;
+                const float target = (u.flags & 4u) ? float(target_u8[i]) * (1.0f / 255.0f) : target_f32[i];
+                error += fabs(prediction[i] - target);
+            }
+            if (error > 3.0f * u.error_threshold) {
+                fs.error_view = fs.error_view == 0u ? uint16_t(u.error_view) : IGS_MULTIVIEW_ERROR;
+            }
+        }
+    }
     uint32_t ks[3];
     for (int j = 0; j < 3; ++j) {
         if (is_2dgs && j == 2) {
@@ -252,7 +274,8 @@ kernel void select_long_axis_parents(
     device const DensificationStats* stats [[buffer(0)]],
     device const float* opacities          [[buffer(1)]],
     device uint32_t* parent_flags          [[buffer(2)]],
-    constant LongAxisSelectUniforms& u     [[buffer(3)]],
+    device const FreqStats* freq_stats     [[buffer(3)]],
+    constant LongAxisSelectUniforms& u     [[buffer(4)]],
     uint idx                               [[thread_position_in_grid]])
 {
     if (idx >= u.count) return;
@@ -264,7 +287,8 @@ kernel void select_long_axis_parents(
     const float x = 1.0f - r;
     const float x2 = x * x, x4 = x2 * x2, x8 = x4 * x4;
     const float w = u.score_base + u.score_weight * ((x8 * x4) * (x2 * x));
-    const float score = fabs(grads_abs) * w;
+    const float gain = u.multiview_error ? multiview_error_gain(freq_stats[idx].error_view) : 1.0f;
+    const float score = fabs(grads_abs) * w * gain;
     const bool oversized = (u.screen_extent_threshold > 0.0f && s.max_screen_extent >= u.screen_extent_threshold);
     bool sel = (score >= u.grad_threshold) || oversized;
     if (u.opacity_gate != 0u && sel) {
@@ -284,19 +308,23 @@ kernel void select_structure_densify(
     device uint32_t* clone_flags            [[buffer(4)]],
     device uint32_t* split_counts           [[buffer(5)]],
     device uint32_t* prune_flags            [[buffer(6)]],
-    constant StructureSelectUniforms& u     [[buffer(7)]],
+    device const float* opacity_v           [[buffer(7)]],
+    device const float* moment_starts       [[buffer(8)]],
+    device float* prune_scores              [[buffer(9)]],
+    constant StructureSelectUniforms& u     [[buffer(10)]],
     uint idx                                [[thread_position_in_grid]])
 {
     if (idx >= u.count) return;
     const DensificationStats s = stats[idx];
     const float inv_den = (s.denom != 0u) ? (1.0f / float(s.denom)) : 0.0f;
-    const float grads = s.grad_accum * inv_den;
-    const float grads_abs = s.grad_abs_accum * inv_den;
+    const FreqStats fs = freq_stats[idx];
+    const float gain = u.multiview_error ? multiview_error_gain(fs.error_view) : 1.0f;
+    const float grads = s.grad_accum * inv_den * gain;
+    const float grads_abs = s.grad_abs_accum * inv_den * gain;
     const bool clone_grad_high = fabs(grads) >= u.structure_grad_threshold;
     const bool abs_high = fabs(grads_abs) >= u.structure_grad_abs_threshold;
     const bool ratio_grad_high = fabs(grads) >= u.split_ratio_grad_threshold;
 
-    const FreqStats fs = freq_stats[idx];
     const float views = float(fs.accum_view_count);
     const bool valid = (views > 0.0f);
     const float high_ratio = valid ? (float(fs.eta_high_count) / views) : 0.0f;
@@ -323,13 +351,28 @@ kernel void select_structure_densify(
     }
 
     bool prune = ((low_ratio > u.prune_ratio_threshold) && valid) || (s.denom == 0u);
-    if (d_sigmoid(opacities[idx]) < u.prune_min_opacity) prune = true;
+    const float alpha = d_sigmoid(opacities[idx]);
+    if (alpha < u.prune_min_opacity) prune = true;
     if (u.max_scale_gate != 0u && max_s > u.prune_max_scale) prune = true;
     // Note: split parents are marked pruned on the host ONLY if all split children fit under max_gaussians.
 
     clone_flags[idx] = do_clone ? 1u : 0u;
     split_counts[idx] = children;
     prune_flags[idx] = prune ? 1u : 0u;
+    if (u.optimizer_prune != 0u) {
+        // InstantGS OptimizerPruneKey. Protect candidates even when they lose
+        // the growth-budget contest and no children are emitted this round.
+        const bool eligible = !prune && !high_ratio_and_grad && !do_clone && !do_split &&
+                              alpha >= u.prune_min_opacity && opacity_v[idx] > 0.0f;
+        float score = 0.0f; // zero means ineligible
+        if (eligible) {
+            const float age = max(float(u.moment_step) - moment_starts[idx], 1.0f);
+            const float v_hat = opacity_v[idx] / (1.0f - pow(u.adam_beta2, age));
+            const float transmission = 1.0f - alpha;
+            score = v_hat / max(transmission * transmission, 1.0e-6f);
+        }
+        prune_scores[idx] = score;
+    }
 }
 
 // --- Long-axis split ---
@@ -344,7 +387,8 @@ kernel void apply_long_axis_split(
     device const uint32_t* parent_flags    [[buffer(6)]],
     device const uint32_t* parent_offsets  [[buffer(7)]],
     device uint8_t* reset_moment_mask      [[buffer(8)]],
-    constant LongAxisSplitUniforms& u      [[buffer(9)]],
+    device FreqStats* freq_stats           [[buffer(9)]],
+    constant LongAxisSplitUniforms& u      [[buffer(10)]],
     uint pidx                              [[thread_position_in_grid]])
 {
     if (pidx >= u.old_count) return;
@@ -352,6 +396,7 @@ kernel void apply_long_axis_split(
     const uint32_t out_idx = parent_offsets[pidx];
     const uint32_t child = u.old_count + out_idx;
     if (child >= u.max_capacity) return;
+    freq_stats[pidx].error_view = 0u;
 
     const float3 p_xyz = float3(means3D[pidx * 3u], means3D[pidx * 3u + 1u], means3D[pidx * 3u + 2u]);
     const float s0 = scales_raw[pidx * 3u];
@@ -555,6 +600,23 @@ kernel void compact_group_floats(
     for (uint32_t k = 0; k < stride; ++k) {
         dst[d_base + k] = z ? 0.0f : src[s_base + k];
     }
+}
+
+// The start-step buffer predates the new children. Their first optimizer
+// step, like that of a modified parent, will be the next training step.
+kernel void compact_moment_starts(
+    device const float* starts       [[buffer(0)]],
+    device float* dst                [[buffer(1)]],
+    device const uint32_t* keep      [[buffer(2)]],
+    device const uint32_t* offsets   [[buffer(3)]],
+    device const uint8_t* reset      [[buffer(4)]],
+    constant uint32_t& count         [[buffer(5)]],
+    constant uint32_t& old_count     [[buffer(6)]],
+    constant uint32_t& step          [[buffer(7)]],
+    uint idx                         [[thread_position_in_grid]])
+{
+    if (idx >= count || keep[idx] == 0u) return;
+    dst[offsets[idx]] = idx >= old_count || reset[idx] != 0u ? float(step) : starts[idx];
 }
 
 kernel void compact_densification_stats(

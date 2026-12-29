@@ -42,8 +42,8 @@ LiveTrainSession::LiveTrainSession(
       eval_every_(eval_every),
       should_cancel_(std::move(should_cancel)),
       img_cache_(image_cache_mb > 0 ? (image_cache_mb * 1024ull * 1024ull) : (384ull * 1024ull * 1024ull)),
-      rng_(42),
-      sampler_(cfg.use_mcmc) {
+      rng_(cfg.view_seed(0)),
+      sampler_(cfg.shuffle_camera_passes()) {
     if (scene_.train_views.empty()) {
         throw std::runtime_error("Scene must have at least 1 training view");
     }
@@ -216,7 +216,7 @@ LiveTrainSession::LiveTrainSession(
         if (iter_ >= cfg_.densify_until_iter) {
             released_st_ = true;
         }
-        rng_.seed(42u + iter_ * 2654435761u);
+        rng_.seed(cfg_.view_seed(iter_));
     }
 
     all_train_cams_.reserve(scene_.train_views.size());
@@ -425,10 +425,11 @@ bool LiveTrainSession::step(uint32_t num_steps) {
             };
         }
         if (record_freq) {
-            opts.post_view_stats = [&](uint32_t bv, uint32_t vw, uint32_t vh) {
+            opts.post_view_loss_stats = [&](uint32_t bv, uint32_t vw, uint32_t vh, const ViewLossInputs& loss) {
                 const size_t vi = batch_ids[bv];
                 density_->accumulate_freq_stats(batch_cams[bv], vw, vh, st_maps_[lvl][vi], cfg_,
-                                                iter * 31u + bv * 7u, 1.0f, batch_masks[bv]);
+                                                iter * 31u + bv * 7u, 1.0f, batch_masks[bv], &loss,
+                                                scene_.training_frame_id(vi));
             };
         }
 
@@ -488,7 +489,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         } else {
             if (in_density && iter % cfg_.structure_densification_interval == 0) {
                 trainer_->flush_async();
-                const auto ds = density_->run_structure_densify(cfg_, static_cast<float>(scene_.cameras_extent));
+                const auto ds = density_->run_structure_densify(cfg_, static_cast<float>(scene_.cameras_extent), iter);
                 if (ds.cloned || ds.split_children || ds.pruned) { density_->reorder_morton(); topology_changed = true; }
             } else if (in_density && iter % cfg_.densification_interval == 0) {
                 trainer_->flush_async();

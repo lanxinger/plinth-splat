@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -36,6 +37,7 @@ constexpr const char* kUsage =
     "[--eval] [--white_background] [--compact_box_mult M] "
     "[--lambda_dssim D] [--lambda_opacity_reg F] [--lambda_scale_reg F] "
     "[--max_gaussians K] [--prune_max_scale F] [--densify_until_iter N] "
+    "[--training_seed N] [--shuffle_views] [--optimizer_prune_fraction F] [--multiview_error] "
     "[--batch_size B] [--progressive | --no_progressive] [--fp32_sh_moments] [--sh_degree D] "
     "[--masks DIR|none] [--alpha_masks] [--invert_masks] [--no_undistort] [--no_gpu_image_prep] [--native_pp] "
     "[--eval_every N] [--resume DIR|PLY] [--save_resume] "
@@ -290,6 +292,23 @@ int main(int argc, char** argv) {
                 lambda_distort_explicit = true;
             } else if (a == "--distort_from_iter") {
                 cfg.distort_from_iter = static_cast<uint32_t>(std::max(0, std::stoi(next())));
+            } else if (a == "--training_seed") {
+                const std::string value = next();
+                const auto end = value.data() + value.size();
+                const auto result = std::from_chars(value.data(), end, cfg.training_seed);
+                if (result.ec != std::errc{} || result.ptr != end)
+                    throw std::runtime_error("--training_seed must be an unsigned 32-bit integer");
+            } else if (a == "--shuffle_views") {
+                cfg.shuffle_views = true;
+            } else if (a == "--optimizer_prune_fraction") {
+                const std::string value = next();
+                size_t used = 0;
+                const float f = std::stof(value, &used);
+                if (used != value.size() || !(f >= 0.0f && f < 1.0f))
+                    throw std::runtime_error("--optimizer_prune_fraction must be in [0, 1)");
+                cfg.optimizer_prune_fraction = f;
+            } else if (a == "--multiview_error") {
+                cfg.multiview_error = true;
             } else if (a == "--mcmc") {
                 cfg.use_mcmc = true;
             } else if (a == "--mcmc_cap") {
@@ -362,6 +381,8 @@ int main(int argc, char** argv) {
             cfg.lambda_distort = 2.0f;
         }
         if (cfg.use_mcmc) {
+            if (cfg.optimizer_prune_fraction > 0.0f || cfg.multiview_error)
+                throw std::runtime_error("MCMC replaces standard densification. Remove --optimizer_prune_fraction and --multiview_error.");
             if (!sched_ov.opacity_reg_explicit) cfg.lambda_opacity_reg = 5.0e-4f;
         }
         igs_metal::apply_training_schedule(cfg, sched_ov);
@@ -628,8 +649,8 @@ int main(int argc, char** argv) {
         igs_metal::LossConfig loss_cfg{cfg.lambda_l1, cfg.lambda_dssim, cfg.lambda_l2, 1e-4f, 9e-4f, cfg.use_ssim_11x11};
 
         const auto t_init = std::chrono::steady_clock::now();
-        std::mt19937 rng(42u + res_iter * 2654435761u);
-        igs_metal::TrainingViewSampler sampler(cfg.use_mcmc);
+        std::mt19937 rng(cfg.view_seed(res_iter));
+        igs_metal::TrainingViewSampler sampler(cfg.shuffle_camera_passes());
         std::uniform_real_distribution<float> bg_jitter(-1.0f, 1.0f);
 
         uint32_t quarter_end = 0u, half_end = 0u;
@@ -822,10 +843,11 @@ int main(int argc, char** argv) {
                 };
             }
             if (record_freq) {
-                opts.post_view_stats = [&](uint32_t bv, uint32_t vw, uint32_t vh) {
+                opts.post_view_loss_stats = [&](uint32_t bv, uint32_t vw, uint32_t vh, const igs_metal::ViewLossInputs& loss) {
                     const size_t vi = batch_ids[bv];
                     density.accumulate_freq_stats(batch_cams[bv], vw, vh, st_maps[lvl][vi], cfg,
-                                                  iter * 31u + bv * 7u, 1.0f, batch_masks[bv]);
+                                                  iter * 31u + bv * 7u, 1.0f, batch_masks[bv], &loss,
+                                                  scene.training_frame_id(vi));
                 };
             }
 
@@ -883,7 +905,7 @@ int main(int argc, char** argv) {
             } else {
                 if (in_density && iter % cfg.structure_densification_interval == 0) {
                     trainer.flush_async();
-                    const auto ds = density.run_structure_densify(cfg, static_cast<float>(scene.cameras_extent));
+                    const auto ds = density.run_structure_densify(cfg, static_cast<float>(scene.cameras_extent), iter);
                     if (ds.cloned || ds.split_children || ds.pruned) { density.reorder_morton(); topology_changed = true; }
                 } else if (in_density && iter % cfg.densification_interval == 0) {
                     trainer.flush_async();

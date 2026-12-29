@@ -187,9 +187,19 @@ void test_holdout_and_cancellation(IGSStudioEngine* eng, const fs::path& root) {
     cfg.progressive = NO;
     cfg.evalSplit = YES;
     cfg.evalEvery = 0;
+    check(cfg.trainingSeed == 42 && !cfg.shuffleViews && !cfg.multiviewError && cfg.optimizerPruneFraction == 0,
+          "Bridge should preserve the baseline unless a preset or override requests a strategy");
+    NSError* error = nil;
+    cfg.optimizerPruneFraction = 1.0f;
+    check(![eng startTrainingWithConfig:cfg error:&error] && [error.localizedDescription containsString:@"fraction"],
+          "Invalid pruning fraction should be rejected");
+    check(eng.currentSnapshot.iteration == 4, "Invalid strategy must preserve the previous session");
+    error = nil;
+    cfg.optimizerPruneFraction = 0.02f;
+    cfg.multiviewError = YES;
+    cfg.shuffleViews = YES;
     __block int remaining = 1;
     cfg.shouldCancel = ^BOOL{ return remaining-- <= 0; };
-    NSError* error = nil;
     check(![eng startTrainingWithConfig:cfg error:&error] && [error.localizedDescription containsString:@"Cancelled"],
           "Cancellation during image loading should stop the replacement");
     check(eng.currentSnapshot.iteration == 4, "Cancelled load must preserve the previous session");

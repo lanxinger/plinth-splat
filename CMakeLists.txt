@@ -673,6 +673,10 @@ if(INSTANTGS_BUILD_STUDIO)
         "-framework CoreVideo"
     )
 
+    add_executable(instantgs-quick-trial EXCLUDE_FROM_ALL metal/scripts/quick_trial.mm)
+    target_compile_options(instantgs-quick-trial PRIVATE -O3 -fobjc-arc -Wall -Wextra)
+    target_link_libraries(instantgs-quick-trial PRIVATE instantgs_studio_bridge)
+
     set(STUDIO_WEBP_LIB "")
     set(STUDIO_SHARPYUV_LIB "")
     if(WEBP_STATIC_LIB)
