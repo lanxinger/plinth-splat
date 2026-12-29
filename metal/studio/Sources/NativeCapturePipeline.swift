@@ -150,35 +150,25 @@ enum NativeCapturePipeline {
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = pipe
-        var leftover = ""
-        let lineLock = NSLock()
-        pipe.fileHandleForReading.readabilityHandler = { fh in
-            let data = fh.availableData
-            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
-            lineLock.lock()
-            leftover += chunk
-            let parts = leftover.components(separatedBy: "\n")
-            leftover = parts.last ?? ""
-            let complete = Array(parts.dropLast())
-            lineLock.unlock()
-            for line in complete where !line.isEmpty {
-                onLine?(line)
-            }
-        }
         cancelToken.setProcess(proc)
-        defer {
-            cancelToken.setProcess(nil)
-            pipe.fileHandleForReading.readabilityHandler = nil
-        }
+        defer { cancelToken.setProcess(nil) }
         try proc.run()
         // Close the cancellation race between registering and launching the child.
         if cancelToken.isCancelled && proc.isRunning { proc.terminate() }
+        // Drain on the calling worker so even the final diagnostics arrive before
+        // the exit status. A read can split a line or a UTF-8 character.
+        var pending = Data()
+        while true {
+            let chunk = pipe.fileHandleForReading.availableData
+            if chunk.isEmpty { break }
+            pending.append(chunk)
+            while let end = pending.firstIndex(of: 0x0A) {
+                if end > pending.startIndex { onLine?(String(decoding: pending[..<end], as: UTF8.self)) }
+                pending.removeSubrange(...end)
+            }
+        }
+        if !pending.isEmpty { onLine?(String(decoding: pending, as: UTF8.self)) }
         proc.waitUntilExit()
-        lineLock.lock()
-        let rem = leftover
-        leftover = ""
-        lineLock.unlock()
-        if !rem.isEmpty { onLine?(rem) }
         return proc.terminationStatus
     }
 
@@ -1256,6 +1246,32 @@ enum NativeCapturePipeline {
         }
     }
 
+    static func runAlignmentHelper(executable: URL, arguments: [String], cancelToken: NativePipelineCancelToken,
+                                   onLog: @escaping (String) -> Void, progress: @escaping (Int) -> Void) throws {
+        // MPSGraph can print this for each attention graph even when inference
+        // succeeds. Keep one copy for a failed process and pass real errors through.
+        let importWarning = "Failed to import MPS module"
+        var sawImportWarning = false
+        let rc = try runSubprocess(executable: executable, arguments: arguments, cancelToken: cancelToken) { line in
+            if line.trimmingCharacters(in: .whitespacesAndNewlines) == importWarning {
+                sawImportWarning = true
+            } else if line.hasPrefix("GOSSAMER_PROGRESS "), let n = Int(line.dropFirst("GOSSAMER_PROGRESS ".count)) {
+                progress(n)
+            } else if line.hasPrefix("GOSSAMER_") {
+                onLog("ALIGNMENT_" + line.dropFirst("GOSSAMER_".count))
+            } else if line.hasPrefix("[Gossamer]") {
+                onLog("[\(PoseBackend.alignmentName)]" + line.dropFirst("[Gossamer]".count))
+            } else {
+                onLog(line)
+            }
+        }
+        guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
+        guard rc == 0 else {
+            if sawImportWarning { onLog(importWarning) }
+            throw NativePipelineError.message("\(PoseBackend.alignmentName) exited with status \(rc)")
+        }
+    }
+
     // Work in a private directory until coverage, tracks and the exported
     // COLMAP model have all passed validation. A failed helper must leave every
     // staged image and all sensor metadata available to the fallback solver.
@@ -1271,15 +1287,16 @@ enum NativeCapturePipeline {
         let trial = workDir.appendingPathComponent("_gossamer_\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: trial, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: trial) }
-        onStatus("Checking Gossamer camera weights…")
+        let name = PoseBackend.alignmentName
+        onStatus("Checking \(name) weights…")
         if weightCheck?.matches(model) == true {
-            onLog("[native] Verified Gossamer camera weights during staging")
+            onLog("[native] Verified \(name) weights during staging")
         } else {
             try NativeCoreMLRunner.verifyChecksum(of: model, for: .gossamer, cancelled: { cancelToken.isCancelled })
         }
         guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
         let masks = vision.map { settings in
-            onLog("[native] Starting Apple Vision masks alongside Gossamer")
+            onLog("[native] Starting Apple Vision masks alongside \(name)")
             return VisionMaskPrefetch { stopped in
                 try NativeCoreMLRunner.generateCaptureMasks(
                     dataset: workDir, output: trial, options: settings.options, prefetch: true,
@@ -1287,19 +1304,13 @@ enum NativeCapturePipeline {
             }
         }
         defer { masks?.cancelAndWait() }
-        onStatus("Estimating cameras with Gossamer…")
-        let rc = try runSubprocess(executable: executable,
+        onStatus("Estimating cameras with \(name)…")
+        try runAlignmentHelper(executable: executable,
             arguments: [images.path, model.path, trial.path, String(imageCount), "fast"],
-            cancelToken: cancelToken) { line in
-                if line.hasPrefix("GOSSAMER_PROGRESS "), let n = Int(line.dropFirst("GOSSAMER_PROGRESS ".count)) {
-                    onStatus("Gossamer cameras \(n)%…")
-                    onProgress?("Gossamer", n, 100)
-                } else {
-                    onLog(line)
-                }
+            cancelToken: cancelToken, onLog: onLog) { n in
+                onStatus("\(name) \(n)%…")
+                onProgress?(name, n, 100)
             }
-        guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
-        guard rc == 0 else { throw NativePipelineError.message("Gossamer exited with status \(rc)") }
         let report = try JSONDecoder().decode(GossamerCameraReport.self,
                                                from: Data(contentsOf: trial.appendingPathComponent("report.json")))
         if let reason = report.rejection(imageCount: imageCount, minimum: minimum) {
@@ -1324,7 +1335,7 @@ enum NativeCapturePipeline {
         }
         guard let inspected = IGSStudioEngine.existingReconstruction(atPath: trial.path),
               inspected["views"] as? Int == report.registered else {
-            throw NativePipelineError.message("Gossamer output failed camera and image validation")
+            throw NativePipelineError.message("\(name) output failed camera and image validation")
         }
         guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
         try fm.moveItem(at: trial.appendingPathComponent("sparse"), to: workDir.appendingPathComponent("sparse"))
@@ -1343,9 +1354,9 @@ enum NativeCapturePipeline {
         // remain untouched. Unregistered views must not train or get masks.
         for file in dropped {
             try? fm.removeItem(at: file)
-            onLog("[native] Gossamer left \(file.lastPathComponent) unregistered")
+            onLog("[native] \(name) left \(file.lastPathComponent) unregistered")
         }
-        onProgress?("Gossamer", 100, 100)
+        onProgress?(name, 100, 100)
         return report
     }
 
@@ -1899,7 +1910,8 @@ enum NativeCapturePipeline {
                 onStatus(message)
                 onLog("[native] \(message) at \(work.path)")
                 onSparseSnapshot?(work.appendingPathComponent("sparse/0"), work.appendingPathComponent("images"), true)
-                return try finish(work, kind: "Cached+" + cached.solver, images: cached.imageCount,
+                let solver = cached.solver == "Gossamer" ? PoseBackend.alignmentName : cached.solver
+                return try finish(work, kind: "Cached+" + solver, images: cached.imageCount,
                                   registered: cached.registeredViews,
                                   depths: cached.depthMode == nil ? nil : work.appendingPathComponent("depths"),
                                   mode: cached.depthMode, gravity: cached.hasGravity)
@@ -2062,10 +2074,10 @@ enum NativeCapturePipeline {
                    NativeCoreMLRunner.installedModelURL(for: .gossamer) != nil {
                     c.insert("gossamer", at: 0)
                 } else {
-                    onLog("[native] Gossamer helper or weights unavailable. Using COLMAP.")
+                    onLog("[native] \(PoseBackend.alignmentName) helper or weights unavailable. Using COLMAP.")
                 }
             } else if preprocess.poseBackend == .gossamer {
-                onLog("[native] Gossamer needs 3–256 ordinary stills. Using COLMAP for this capture.")
+                onLog("[native] \(PoseBackend.alignmentName) needs 3–256 ordinary stills. Using COLMAP for this capture.")
             }
             candidates = c
         case .da3, .vggt:
@@ -2085,9 +2097,9 @@ enum NativeCapturePipeline {
                 if cand == "gossamer" {
                     guard let executable = findBundledBinary("instantgs-gossamer"),
                           let model = NativeCoreMLRunner.installedModelURL(for: .gossamer) else {
-                        throw NativePipelineError.message("Gossamer is unavailable")
+                        throw NativePipelineError.message("\(PoseBackend.alignmentName) is unavailable")
                     }
-                    onLog("[native] Starting Gossamer for \(nImgs) staged photos")
+                    onLog("[native] Starting \(PoseBackend.alignmentName) for \(nImgs) staged photos")
                     let maskDir = NativeCoreMLRunner.captureMaskDirectory(in: outDir)
                     let maskPath = explicitMasksDir.trimmingCharacters(in: .whitespacesAndNewlines)
                     let overlap = preprocess.maskBackend == .appleVision && preprocess.autoMaskMode != .off
@@ -2098,7 +2110,7 @@ enum NativeCapturePipeline {
                                                   onStatus: onStatus, onLog: onLog, onProgress: onProgress,
                                                   vision: overlap ? (preprocess, maskDir) : nil)
                     regViews = report.registered
-                    usedTag = "Gossamer"
+                    usedTag = PoseBackend.alignmentName
                     onSparseSnapshot?(workDir.appendingPathComponent("sparse/0"), workDir.appendingPathComponent("images"), false)
                     break
                 } else if cand == "vggtmu-hybrid" {
@@ -2360,10 +2372,11 @@ enum NativeCapturePipeline {
                 if cancelToken.isCancelled { throw error }
                 if cand == "gossamer" && candidates.count > 1 {
                     onStatus("Retrying camera estimation with COLMAP…")
-                    onLog("[native] Gossamer rejected. Falling back to COLMAP with all \(nImgs) photos.")
+                    onLog("[native] \(PoseBackend.alignmentName) rejected. Falling back to COLMAP with all \(nImgs) photos.")
                 }
                 lastErr = error
-                onLog("[native] SfM candidate '\(cand)' failed: \(error.localizedDescription)")
+                let label = cand == "gossamer" ? PoseBackend.alignmentName : cand
+                onLog("[native] SfM candidate '\(label)' failed: \(error.localizedDescription)")
             }
         }
 

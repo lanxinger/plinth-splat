@@ -27,7 +27,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *sourcePath;
 @property (nonatomic, copy) NSString *outputDir;
 @property (nonatomic, assign) uint32_t iterations;
-@property (nonatomic, assign) int32_t resolution;        // -1=auto, 1/2/4/8=downsample
+@property (nonatomic, assign) int32_t resolution;        // -2=preview, -1=auto, 1/2/4/8=downsample
 @property (nonatomic, assign) BOOL evalSplit;
 @property (nonatomic, assign) BOOL progressive;
 @property (nonatomic, assign) BOOL whiteBackground;
@@ -59,6 +59,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) float lambdaOpacityReg;
 @property (nonatomic, assign) uint32_t batchSize;        // 0 = auto/progressive
 @property (nonatomic, assign) uint32_t qualityPreset;    // 0 = Auto, 1 = Fast, 2 = Quality
+@property (nonatomic, assign) uint32_t maxGaussians;    // 0 uses the trainer's default growth limit
 @property (nonatomic, assign) BOOL useSSIM11x11;
 @property (nonatomic, assign) BOOL annealCompactBox;
 @property (nonatomic, assign) float bgNoise;             // < 0 = auto (preset default)
@@ -73,6 +74,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL saveResume;
 @property (nonatomic, assign) uint32_t evalEvery;  // 0 = final evaluation only with evalSplit
 @property (nonatomic, copy, nullable) BOOL (^shouldCancel)(void);  // Worker thread, must not call the engine
+@property (nonatomic, copy, nullable) void (^loadProgress)(NSUInteger loaded, NSUInteger total);
 @end
 
 @interface IGSTrainingSnapshot : NSObject

@@ -30,7 +30,6 @@ struct WorkingSidebarView: View {
                     .foregroundStyle(PlinthDesign.secondaryText)
             }
 
-            // Gossamer-style step checklist
             VStack(alignment: .leading, spacing: 14) {
                 stepRow(
                     title: "Preparing photos & poses",
@@ -43,7 +42,7 @@ struct WorkingSidebarView: View {
                     title: "Loading on Metal 4.1",
                     stepIndex: 1,
                     activeStep: activeStep,
-                    fraction: nil,
+                    fraction: vm.sceneLoadProgress,
                     isPaused: false
                 )
                 stepRow(
@@ -115,7 +114,7 @@ struct WorkingSidebarView: View {
             Spacer()
 
             if vm.hasScene {
-                gossamerNote("Click a photo to view it. Drag to orbit, scroll to pan, pinch to zoom, or fly with WASD / QE (R to reset, Space to pause).")
+                gossamerNote("Drag to orbit, right-drag to pan, or use the wheel or pinch to zoom. Fly with WASD / QE. Double-click, double-tap or press R to reset. Space pauses training.")
             }
 
             VStack(spacing: 8) {

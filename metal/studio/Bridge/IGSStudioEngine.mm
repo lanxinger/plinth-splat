@@ -553,6 +553,13 @@ bool is_image_ext(const std::string& ext) {
            ext == ".tif" || ext == ".tiff" || ext == ".heic" || ext == ".heif" || ext == ".exr";
 }
 
+// AppleDouble metadata on external volumes has the same extension as its photo.
+bool is_photo_path(const fs::path& path) {
+    const auto name = path.filename().string();
+    return !name.empty() && name.front() != '.' && is_image_ext(to_lower(path.extension().string())) &&
+           !igs_metal::is_plinth_sidecar_depth_file(name);
+}
+
 bool tool_available(const char* name) {
     const std::string s(name);
     const std::string cands[] = {
@@ -591,14 +598,7 @@ void collect_preview_images(const fs::path& dir, std::vector<std::string>& out, 
     if (!fs::is_directory(dir) || out.size() >= max_count) return;
     std::vector<fs::path> imgs;
     for (const auto& e : fs::directory_iterator(dir)) {
-        if (!e.is_regular_file()) continue;
-        const std::string fname = e.path().filename().string();
-        if (!fname.empty() && fname[0] == '.') continue;
-        if (igs_metal::is_plinth_sidecar_depth_file(fname)) continue;
-        const std::string ext = to_lower(e.path().extension().string());
-        if (is_image_ext(ext)) {
-            imgs.push_back(e.path());
-        }
+        if (is_photo_path(e.path()) && e.is_regular_file()) imgs.push_back(e.path());
     }
     std::sort(imgs.begin(), imgs.end());
     if (imgs.empty()) return;
@@ -613,14 +613,7 @@ size_t count_images_in(const fs::path& dir) {
     if (!fs::is_directory(dir)) return 0;
     size_t n = 0;
     for (const auto& e : fs::directory_iterator(dir)) {
-        if (!e.is_regular_file()) continue;
-        const std::string fname = e.path().filename().string();
-        if (!fname.empty() && fname[0] == '.') continue;
-        if (igs_metal::is_plinth_sidecar_depth_file(fname)) continue;
-        const std::string ext = to_lower(e.path().extension().string());
-        if (is_image_ext(ext)) {
-            ++n;
-        }
+        if (is_photo_path(e.path()) && e.is_regular_file()) ++n;
     }
     return n;
 }
@@ -2250,6 +2243,11 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     try {
         igs_metal::SceneLoadOptions lo{};
         if (auto stop = config.shouldCancel) lo.should_cancel = [stop] { return stop() == YES; };
+        if (auto progress = config.loadProgress) {
+            lo.on_photo_loaded = [progress](size_t loaded, size_t total) {
+                if (loaded == 1 || loaded == total || loaded % ((total + 99) / 100) == 0) progress(loaded, total);
+            };
+        }
         lo.resolution = config.resolution;
         lo.eval_split = config.evalSplit;
         lo.undistort = config.undistort;
@@ -2307,6 +2305,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         tc.gravity_reg = std::max(0.0f, config.gravityReg);
         tc.lambda_opacity_reg = std::max(0.0f, config.lambdaOpacityReg);
         tc.quality_preset = static_cast<igs_metal::QualityPreset>(std::min<uint32_t>(2u, config.qualityPreset));
+        if (config.maxGaussians > 0) tc.max_gaussians = config.maxGaussians;
         tc.use_ssim_11x11 = config.useSSIM11x11;
         igs_metal::ScheduleOverrides ov{};
         ov.mip_explicit = true;
@@ -2756,46 +2755,28 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     }
 }
 
+- (void)_orbitByRotation:(const igs::Mat3&)rotation {
+    _useActiveTrainPP = false;
+    auto pose = _cam.pose;
+    for (int i = 0; i < 3; ++i) {
+        pose.position[i] = _orbitTarget[i];
+        for (int j = 0; j < 3; ++j)
+            pose.position[i] += rotation[3*i + j] * (_cam.pose.position[j] - _orbitTarget[j]);
+    }
+    pose.rotation = mat3_mul(rotation, pose.rotation);
+    _cam.set_pose(pose);
+}
+
 - (void)orbitDeltaX:(float)dx dy:(float)dy {
     std::lock_guard<std::recursive_mutex> lk(_mu);
-    _useActiveTrainPP = false;
-    const double sens = 0.0055;
-    // Rotate camera position & orientation around _orbitTarget
+    // Rotate around the screen axes so the near side of the model follows
+    // the pointer, even for a rolled capture. Positive screen Y points down.
     const auto& R = _cam.pose.rotation;
-    const auto& p = _cam.pose.position;
-    double rel[3] = {p[0] - _orbitTarget[0], p[1] - _orbitTarget[1], p[2] - _orbitTarget[2]};
-    const double dist = std::max(0.05, std::sqrt(rel[0]*rel[0] + rel[1]*rel[1] + rel[2]*rel[2]));
-
-    // Yaw around world up (_cam.up), pitch around camera right
-    const auto yawR = mat3_from_axis_angle(1, -double(dx) * sens);
-    const double r_yaw[3] = {
-        yawR[0]*rel[0] + yawR[1]*rel[1] + yawR[2]*rel[2],
-        yawR[3]*rel[0] + yawR[4]*rel[1] + yawR[5]*rel[2],
-        yawR[6]*rel[0] + yawR[7]*rel[1] + yawR[8]*rel[2],
-    };
-    const std::array<double, 9> newR_yaw = mat3_mul(yawR, R);
-    // Camera right vector = column 0 of newR_yaw
-    const double ax = newR_yaw[0], ay = newR_yaw[3], az = newR_yaw[6];
-    const double th = double(dy) * sens;
-    const double c = std::cos(th), s = std::sin(th), omc = 1.0 - c;
-    const std::array<double, 9> pitchR = {
-        c + ax*ax*omc,      ax*ay*omc - az*s,   ax*az*omc + ay*s,
-        ay*ax*omc + az*s,   c + ay*ay*omc,      ay*az*omc - ax*s,
-        az*ax*omc - ay*s,   az*ay*omc + ax*s,   c + az*az*omc,
-    };
-    const double r_new[3] = {
-        pitchR[0]*r_yaw[0] + pitchR[1]*r_yaw[1] + pitchR[2]*r_yaw[2],
-        pitchR[3]*r_yaw[0] + pitchR[4]*r_yaw[1] + pitchR[5]*r_yaw[2],
-        pitchR[6]*r_yaw[0] + pitchR[7]*r_yaw[1] + pitchR[8]*r_yaw[2],
-    };
-    const double nlen = std::sqrt(r_new[0]*r_new[0] + r_new[1]*r_new[1] + r_new[2]*r_new[2]);
-    const double sc = (nlen > 1e-6) ? (dist / nlen) : 1.0;
-    _cam.pose.position = {
-        _orbitTarget[0] + r_new[0] * sc,
-        _orbitTarget[1] + r_new[1] * sc,
-        _orbitTarget[2] + r_new[2] * sc,
-    };
-    _cam.pose.rotation = mat3_mul(pitchR, newR_yaw);
+    const igs::Mat3 inverse = {R[0], R[3], R[6], R[1], R[4], R[7], R[2], R[5], R[8]};
+    constexpr double sensitivity = 0.0055;
+    const auto local = mat3_mul(mat3_from_axis_angle(1, dx * sensitivity),
+                                mat3_from_axis_angle(0, -dy * sensitivity));
+    [self _orbitByRotation:mat3_mul(mat3_mul(R, local), inverse)];
 }
 
 - (void)panDeltaX:(float)dx dy:(float)dy {
@@ -2839,7 +2820,8 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
 }
 
 - (void)turntableStepDt:(float)dt {
-    [self orbitDeltaX:dt * 28.0f dy:0.0f];
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    [self _orbitByRotation:mat3_from_axis_angle(1, -double(dt) * 28.0 * 0.0055)];
 }
 
 - (igs::CameraEntry)_activeCameraEntryAtIndex:(size_t)idx {
@@ -2884,8 +2866,15 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
             ? (_model.cameras_extent * double(_edit.cur.scale))
             : _model.cameras_extent;
         _cam.reset(e, scaledExtent);
-        _useActiveTrainPP = true;
+        _cam.level_up(_model.train_cameras);
+        _useActiveTrainPP = !_hasSparsePreview;
         [self _resetOrbitTargetFromExtent];
+        if (_hasSparsePreview) {
+            // Frame the entire reconstruction just as on its first appearance.
+            const double back = std::max(1.0, _model.cameras_extent * 2.2);
+            for (int i = 0; i < 3; ++i)
+                _cam.pose.position[i] = _orbitTarget[i] - _cam.pose.rotation[3*i + 2] * back;
+        }
         _cachedGTTex = nil;
         _cachedGTCamIndex = -1;
         _cachedGTW = 0;
@@ -3588,26 +3577,16 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     std::vector<std::string> allPaths;
     if (inputPaths && inputPaths.count > 0) {
         for (NSString* s in inputPaths) {
-            if (s.length > 0) allPaths.push_back([s UTF8String]);
+            if (s.length > 0 && is_photo_path(s.UTF8String)) allPaths.push_back(s.UTF8String);
         }
     } else {
         fs::path imgDir = fs::is_directory(root / "images") ? (root / "images")
                         : (fs::is_directory(root / "images_2") ? (root / "images_2") : root);
-        if (fs::is_directory(imgDir)) {
-            for (const auto& entry : fs::directory_iterator(imgDir)) {
-                if (!entry.is_regular_file()) continue;
-                const std::string ext = to_lower(entry.path().extension().string());
-                const std::string fn = entry.path().filename().string();
-                if (is_image_ext(ext) && !igs_metal::is_plinth_sidecar_depth_file(fn)) {
-                    allPaths.push_back(entry.path().string());
-                }
+        collect_preview_images(imgDir, allPaths, SIZE_MAX);
+        if (allPaths.empty()) {
+            for (const auto& m : regList) {
+                if (is_photo_path(m.name)) allPaths.push_back((root / "images" / m.name).string());
             }
-            std::sort(allPaths.begin(), allPaths.end());
-        }
-    }
-    if (allPaths.empty() && !regList.empty()) {
-        for (const auto& m : regList) {
-            allPaths.push_back((root / "images" / m.name).string());
         }
     }
 
@@ -3847,21 +3826,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         if (preserveCamera) {
             _camIndex = std::clamp<NSInteger>(_camIndex, 0, static_cast<NSInteger>(_model.train_cameras.size()) - 1);
         } else {
-            _camIndex = 0;
-            _cam.reset(_model.train_cameras[0], _model.cameras_extent);
-            _cam.level_up(_model.train_cameras);
-            _orbitTarget = {meanPos[0], meanPos[1], meanPos[2]};
-            // Pull camera back along its view axis (-forward) from the centroid so all frustums & sparse points are framed.
-            const double fwd[3] = {_cam.pose.rotation[2], _cam.pose.rotation[5], _cam.pose.rotation[8]};
-            const double flen = std::sqrt(fwd[0]*fwd[0] + fwd[1]*fwd[1] + fwd[2]*fwd[2]);
-            const double back = std::max(1.0, _model.cameras_extent * 2.2);
-            if (flen > 1e-4) {
-                _cam.pose.position = {
-                    _orbitTarget[0] - (fwd[0] / flen) * back,
-                    _orbitTarget[1] - (fwd[1] / flen) * back,
-                    _orbitTarget[2] - (fwd[2] / flen) * back,
-                };
-            }
+            [self resetCamera];
         }
         [self _syncAtomics];
         return YES;
