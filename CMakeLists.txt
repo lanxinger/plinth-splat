@@ -551,15 +551,27 @@ if(INSTANTGS_BUILD_STUDIO)
         set(_camera_bin "${CMAKE_CURRENT_BINARY_DIR}/instantgs-gossamer")
         set(_matcher_shader "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/Shaders/DescriptorMatcher.metal")
         set(_blur_shader "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/Shaders/FeatureBlur.metal")
+        set(_sift_shader "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/Shaders/FeatureDescriptors.metal")
+        set(_camera_outputs "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md"
+            "${_matcher_shader}" "${_blur_shader}" "${_sift_shader}")
+        if(INSTANTGS_BUILD_TESTS)
+            # Test the patched loader from the same verified archive used by the helper.
+            set(_loading_test "${CMAKE_CURRENT_BINARY_DIR}/instantgs-gossamer-loading-test")
+            set(_loading_source "${CMAKE_CURRENT_SOURCE_DIR}/metal/tests/test_gossamer_loading.swift")
+            list(APPEND _camera_outputs "${_loading_test}")
+            add_test(NAME instantgs-gossamer-loading-test COMMAND "${_loading_test}")
+        endif()
         add_custom_command(
-            OUTPUT "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md" "${_matcher_shader}" "${_blur_shader}"
-            COMMAND bash "${_camera_dir}/build_camera.sh" "${CMAKE_CURRENT_BINARY_DIR}"
-            DEPENDS "${_camera_dir}/build_camera.sh" "${_camera_dir}/PlinthCamera.swift"
+            OUTPUT ${_camera_outputs}
+            COMMAND bash "${_camera_dir}/build_camera.sh" "${CMAKE_CURRENT_BINARY_DIR}" ${_loading_test}
+            DEPENDS ${_loading_source} "${_camera_dir}/build_camera.sh" "${_camera_dir}/PlinthCamera.swift"
                 "${_camera_dir}/CameraReport.swift" "${_camera_dir}/NOTICE.md"
                 "${_camera_dir}/DescriptorMatcher.swift" "${_camera_dir}/DescriptorMatcher.metal"
                 "${_camera_dir}/CameraSolver.swift" "${_camera_dir}/FeatureBlur.metal"
                 "${_camera_dir}/PreparationMemory.swift" "${_camera_dir}/CameraWork.swift" "${_camera_dir}/PairMatching.swift"
                 "${_camera_dir}/FeatureExtraction.swift" "${_camera_dir}/ColorCalibration.swift"
+                "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-loading.patch"
+                "${_camera_dir}/FeatureDescriptors.metal"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-refinement.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-features.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-work.patch"
@@ -567,7 +579,7 @@ if(INSTANTGS_BUILD_STUDIO)
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-solver.patch"
                 "${CMAKE_CURRENT_SOURCE_DIR}/metal/patches/gossamer-blur.patch"
             COMMENT "Building Gossamer camera helper" VERBATIM)
-        add_custom_target(instantgs-gossamer-helper DEPENDS "${_camera_bin}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/NOTICE.md" "${_matcher_shader}" "${_blur_shader}")
+        add_custom_target(instantgs-gossamer-helper DEPENDS ${_camera_outputs})
         if(INSTANTGS_BUILD_TESTS)
             set(_descriptor_test "${CMAKE_CURRENT_BINARY_DIR}/instantgs-metal-descriptor-test")
             add_custom_command(OUTPUT "${_descriptor_test}"
@@ -589,6 +601,16 @@ if(INSTANTGS_BUILD_STUDIO)
             add_custom_target(instantgs-blur-tests ALL DEPENDS "${_blur_test}")
             add_dependencies(instantgs-blur-tests instantgs-gossamer-helper)
             add_test(NAME instantgs-metal-blur-test COMMAND "${_blur_test}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/Shaders")
+
+            set(_sift_test "${CMAKE_CURRENT_BINARY_DIR}/instantgs-metal-sift-test")
+            add_custom_command(OUTPUT "${_sift_test}"
+                COMMAND xcrun -sdk macosx swiftc -swift-version 6 -parse-as-library -O
+                    "${CMAKE_CURRENT_SOURCE_DIR}/metal/tests/test_feature_descriptors.swift" -o "${_sift_test}"
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/metal/tests/test_feature_descriptors.swift"
+                VERBATIM)
+            add_custom_target(instantgs-sift-tests ALL DEPENDS "${_sift_test}")
+            add_dependencies(instantgs-sift-tests instantgs-gossamer-helper)
+            add_test(NAME instantgs-metal-sift-test COMMAND "${_sift_test}" "${CMAKE_CURRENT_BINARY_DIR}/Gossamer/Shaders")
 
             set(_solver_test "${CMAKE_CURRENT_BINARY_DIR}/instantgs-camera-solver-test")
             add_custom_command(OUTPUT "${_solver_test}"

@@ -14,4 +14,8 @@ Plinth changes PhotoSet.swift, CameraFinder.swift and CameraRefiner.swift to sup
 
 Plinth changes CameraFinder.swift, CameraRefiner.swift and BundleAdjuster.swift to skip unused previews, pack measured observations directly, reuse identical triangulation fits and skip identity rig rotations. ColorMatch.swift uses ColorCalibration.swift to reuse scratch buffers for the exposure equations and solve RGB channels independently when memory permits. CameraWork.swift limits this concurrency.
 
+Plinth adapts the rotated SIFT window from [c299c893](https://github.com/Fabric-Project/Gossamer/commit/c299c8936d62931321e93ef9f4164da4b4957ade) in FeatureDescriptors.metal and the reusable observation rows and color calculations from [4f18cfb2](https://github.com/Fabric-Project/Gossamer/commit/4f18cfb26bf666b045d030138247022509ef9b8f) in BundleAdjuster.swift, CameraRefiner.swift and ColorCalibration.swift. The helper keeps its exact matcher and convergence criteria.
+
+SafeTensors.swift checks tensor sizes and offsets before loading weights, following [d36a3334](https://github.com/Fabric-Project/Gossamer/commit/d36a333489c83cf74925fe2f987510d1afd30789) and [51262af7](https://github.com/Fabric-Project/Gossamer/commit/51262af72266c60fa8ae9d8239563e5ca257cb76). PhotoSet.swift releases temporary objects after each batch. Plinth's Metal trainer adapts the temporary photo storage and read-ahead strategy from [2a5ce29d](https://github.com/Fabric-Project/Gossamer/commit/2a5ce29d85e22cd83c03a1e0a259e1adaf96e4c7) to COLMAP training images and masks.
+
 The optional [VGGT-μ](https://github.com/davnords/VGGT-Mu) weights are distributed separately. They are subject to the [DINOv3 license](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md).

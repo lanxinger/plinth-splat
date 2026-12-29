@@ -950,9 +950,10 @@ struct ConfigureInspectorView: View {
                 .font(PlinthDesign.bodyFont(11))
             Toggle("Native Principal Point (cx, cy)", isOn: $vm.params.nativePrincipalPoint)
                 .font(PlinthDesign.bodyFont(11))
-            Stepper("LRU Cache: \(vm.params.lowVramMB == 0 ? "Off" : "\(vm.params.lowVramMB) MB")",
+            Stepper("Image Cache: \(vm.params.lowVramMB == 0 ? "Auto" : "\(vm.params.lowVramMB) MB")",
                     value: $vm.params.lowVramMB, in: 0...4096, step: 256)
                 .font(PlinthDesign.bodyFont(11))
+                .help("Auto can store prepared photos temporarily on disk for large COLMAP scenes. Set a size to reload full-resolution photos from the originals instead.")
             HStack {
                 Text("Opacity Reg (λ_op)")
                     .font(PlinthDesign.bodyFont(11))

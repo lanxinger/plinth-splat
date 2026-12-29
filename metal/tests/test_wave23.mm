@@ -299,11 +299,14 @@ static bool test_vision_mask_recovery() {
     opts.eval_split = true;
     opts.masks_dir = masks.string();
     opts.recover_vision_masks = true;
-    for (int streaming : {0, 1}) {
-        opts.image_cache_mb = streaming;
-        opts.gpu_image_prep = !streaming;
+    for (int streaming : {0, 1, 2}) {
+        opts.image_cache_mb = streaming == 1 ? 1 : 0;
+        opts.training_image_budget_bytes = streaming == 2 ? 1 : 0;
+        opts.temporary_disk_reserve_bytes = 0;
+        opts.gpu_image_prep = streaming != 1;
         auto scene = load_scene(ctx, root.string(), opts);
         if (scene.train_views.size() != 11 || scene.test_views.size() != 2) return false;
+        if (bool(scene.stored_image_bytes) != (streaming == 2)) return false;
         for (const auto& v : scene.test_views) if (v.skip_silhouette()) return false;
         ViewImageCache cache(1024 * 1024);
         for (const auto& v : scene.train_views) {
@@ -316,6 +319,9 @@ static bool test_vision_mask_recovery() {
             if (bool(v.silhouette_target(h.mask, h.valid_pixels).mask) == repaired) return false;
         }
     }
+    opts.training_image_budget_bytes = 0;
+    opts.image_cache_mb = 1;
+    opts.gpu_image_prep = false;
     // Too few points to localize the subject. A failed automatic mask must
     // never tell the optimizer to fill the entire image with opaque splats.
     std::ofstream(sparse / "points3D.txt") << "1 0 0 0 255 255 255 0\n";
@@ -434,6 +440,40 @@ static bool test_exif_exposure_compensation() {
                   << " (gain=" << scene.test_views[1].exif_exposure_gain << ") hi=" << ohi
                   << " (gain=" << scene.test_views[2].exif_exposure_gain << ")\n";
         return false;
+    }
+
+    // Both streaming paths must reproduce resident JPEGs with EXIF as either
+    // a PPISP prior alone or a correction applied directly to the pixels.
+    const auto sparse = dir / "sparse" / "0";
+    fs::create_directories(sparse);
+    std::ofstream(sparse / "cameras.txt") << "1 PINHOLE 32 32 16 16 15.5 15.5\n";
+    std::ofstream(sparse / "points3D.txt") << "1 0 0 0 255 255 255 0\n";
+    std::ofstream poses(sparse / "images.txt");
+    for (int i = 0; i < 3; ++i) poses << i+1 << " 1 0 0 0 " << i << " 0 4 1 v" << i << ".jpg\n\n";
+    poses.close();
+    igs_metal::SceneLoadOptions opts{};
+    opts.images_dir = ".";
+    opts.masks_dir = "none";
+    auto resident = igs_metal::load_scene(ctx, dir.string(), opts);
+    opts.training_image_budget_bytes = 1;
+    opts.temporary_disk_reserve_bytes = 0;
+    auto stored = igs_metal::load_scene(ctx, dir.string(), opts);
+    opts.image_cache_mb = 1;
+    auto decoded = igs_metal::load_scene(ctx, dir.string(), opts);
+    if (stored.stored_image_bytes != 3 * 3 * 32 * 32 || decoded.stored_image_bytes) return false;
+    for (bool adjust : {false, true}) {
+        for (auto* s : {&resident, &stored, &decoded}) {
+            if (!igs_metal::apply_exif_exposure_normalization(*s, adjust).applied) return false;
+        }
+        igs_metal::ViewImageCache cache(1);
+        for (auto* streamed : {&stored, &decoded}) {
+            for (size_t i = 0; i < 3; ++i) {
+                const auto& expected = resident.train_views[i].image_chw;
+                auto h = cache.acquire_full_res(ctx, streamed->train_views[i]);
+                if (h.mask || h.img->size_bytes() != expected.size_bytes() ||
+                    std::memcmp(h.img->data(), expected.data(), expected.size_bytes()) != 0) return false;
+            }
+        }
     }
     fs::remove_all(dir, ec);
     std::printf("  PASS: EXIF EV100 gains=(%.2f, %.2f, %.2f, test=%.2f) -> matched u8=(%d, %d, %d, %d), near-unit 250->(%d, %d)\n",

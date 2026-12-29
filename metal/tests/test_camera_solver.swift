@@ -275,8 +275,18 @@ struct CameraSolverTests {
         let samples: [(photo: Int, value: Double)] = [
             (2, -1.237), (3, -0.02), (0, -0.5), (1, -0.2), (3, -2.812), (2, -1.237)
         ]
+        var tracks = PlinthColorCalibration.Tracks(tracks: 8, observations: 24)
+        tracks.finishTrack()
+        tracks.append(photo: 1, value: 100)
+        tracks.finishTrack()
+        precondition(tracks.isEmpty)
+        let lengths = [2, 6, 3, 5, 4, 2]
+        for n in lengths {
+            for sample in samples.prefix(n) { tracks.append(photo: sample.photo, value: sample.value) }
+            tracks.finishTrack()
+        }
         for scale in [1.0, 0.15] {
-            for n in [2, 6, 3, 5, 4, 2] {
+            for n in lengths {
                 let list = Array(samples.prefix(n))
                 let values = list.map { $0.value + gains[$0.photo] }
                 let middle = values.sorted()[n / 2]
@@ -286,12 +296,12 @@ struct CameraSolverTests {
                 for (i, w) in zip(list, weights) {
                     target[i.photo] += w * (mean - i.value)
                     expected[i.photo * 4 + i.photo] += w
-                    for (j, v) in zip(list, weights) { expected[i.photo * 4 + j.photo] -= w * v / total }
+                    for (j, v) in zip(list, weights) where j.photo <= i.photo { expected[i.photo * 4 + j.photo] -= w * v / total }
                 }
-                scratch.add(list, gains: gains, scale: scale, matrix: &matrix, rhs: &rhs)
-                checkMatrix(matrix, expected, "Color matrix")
-                checkMatrix(rhs, target, "Color RHS")
             }
+            tracks.accumulate(gains: gains, scale: scale, scratch: &scratch, matrix: &matrix, rhs: &rhs)
+            checkMatrix(matrix, expected, "Color matrix")
+            checkMatrix(rhs, target, "Color RHS")
         }
     }
 

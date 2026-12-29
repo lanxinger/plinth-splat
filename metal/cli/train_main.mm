@@ -400,10 +400,6 @@ int main(int argc, char** argv) {
             }
         }
         if (cfg.color_match && !cfg.use_ppisp) {
-            if (load_opts.image_cache_mb > 0u) {
-                std::cerr << "Warning: --color_match adjusts in-memory images; with --low_vram / --image_cache_mb > 0, "
-                          << "re-decoded full-res images will not receive the color-match LUT.\n";
-            }
             const auto cm = igs_metal::apply_linear_color_match(scene);
             if (cm.applied) {
                 std::printf("  ColorMatch: matched %zu tracks (gain range %.3fx..%.3fx)\n",
@@ -415,6 +411,9 @@ int main(int argc, char** argv) {
         }
         const auto t_loaded = std::chrono::steady_clock::now();
         const uint32_t init_P = static_cast<uint32_t>(scene.points_xyz.size() / 3u);
+        igs_metal::ViewImageCache img_cache;
+        if (load_opts.image_cache_mb) img_cache.set_max_bytes(load_opts.image_cache_mb * 1024ull * 1024ull);
+        const size_t cache_mb = (load_opts.image_cache_mb || scene.stored_image_bytes) ? img_cache.max_bytes() >> 20 : 0;
         std::printf("Loaded %s scene: %zu train, %zu test, %u pts, extent=%.3f "
                     "(preset=%s, ssim=%s, cbm=%.2f->%.2f, bg_noise=%.2f, densify_until=%u, "
                     "masked=%zu, transparent_background=%s, depths=%zu, gravity=%zu, undistorted=%zu, progressive=%s, fp16_sh=%s, "
@@ -432,7 +431,7 @@ int main(int argc, char** argv) {
                     cfg.use_ppisp ? "on" : "off",
                     cfg.use_2dgs ? "on" : "off", cfg.lambda_normal,
                     cfg.use_mip_splatting ? "on" : "off", cfg.filter_2d_var,
-                    cfg.async_pipeline ? "on" : "off", load_opts.image_cache_mb);
+                    cfg.async_pipeline ? "on" : "off", cache_mb);
         if (!scene.train_views.empty()) {
             std::printf("  Base resolution (view 0): %ux%u (half %ux%u, quarter %ux%u)\n",
                         scene.train_views[0].width, scene.train_views[0].height,
@@ -443,10 +442,6 @@ int main(int argc, char** argv) {
         if (scene.train_views.empty() || (resume_path.empty() && init_P == 0u)) {
             throw std::runtime_error("Scene must have at least 1 init point and 1 training view");
         }
-
-        igs_metal::ViewImageCache img_cache(
-            load_opts.image_cache_mb > 0 ? (load_opts.image_cache_mb * 1024ull * 1024ull)
-                                         : (384ull * 1024ull * 1024ull));
 
         // Lazy per-view structure tensor cache (0=full, 1=half, 2=quarter).
         std::array<std::vector<igs_metal::MetalBuffer>, 3> st_maps;
@@ -826,6 +821,7 @@ int main(int argc, char** argv) {
                     bg_iter[k] = std::clamp(bg[k] + bg_jitter(rng) * cfg.bg_noise, 0.0f, 1.0f);
                 }
             }
+            if (lvl == 0 && iter < cfg.iterations) img_cache.prefetch_next_batch(scene, rng, B);
             const auto res = trainer.train_batch_step_ex(
                 batch_cams, batch_targets, batch_w, batch_h, bg_iter, loss_cfg, ac, opts);
 

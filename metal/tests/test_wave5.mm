@@ -871,7 +871,56 @@ void test_8_low_vram_lru_parity(MetalContext& ctx) {
     check(std::memcmp(h1.img->data(), s_ref.train_views[1].image_chw.data(), h1.img->size_bytes()) == 0,
           "pinned handle h1 img corrupted");
 
+    // Cross the automatic memory budget after two views. Previously loaded
+    // images must move too, but the held-out view should stay in memory.
+    SceneLoadOptions automatic{};
+    automatic.eval_split = true;
+    automatic.training_image_budget_bytes = 2ull << 20;
+    automatic.temporary_disk_reserve_bytes = UINT64_MAX;
+    auto no_space = load_scene(ctx, dir, automatic);
+    check(!no_space.stored_image_bytes && no_space.train_views.back().image_chw.valid(), "disk reserve fallback");
+    automatic.temporary_disk_reserve_bytes = 0;
+    auto stored = load_scene(ctx, dir, automatic);
+    check(stored.stored_image_bytes == (3ull << 20), "unexpected prepared image file size");
+    check(stored.test_views.size() == 1 && stored.test_views[0].image_chw.valid() &&
+          !stored.test_views[0].stored_image, "held-out view was moved");
+    automatic.image_cache_mb = 1;
+    auto explicit_lru = load_scene(ctx, dir, automatic);
+    check(!explicit_lru.stored_image_bytes && !explicit_lru.train_views[0].image_chw.valid(),
+          "explicit cache should still re-decode");
+    // Remove the input fixture before any reads. An accidental re-decode would fail.
     fs::remove_all(dir);
+    cache.clear();
+    std::mt19937 rng(42);
+    const auto before = rng;
+    cache.prefetch_next_batch(stored, rng, 3);
+    check(rng == before, "read-ahead changed view sampling");
+    for (size_t i : {2, 0, 1, 0, 2}) {
+        const auto& v = stored.train_views[i];
+        const auto& ref = s_ref.train_views[i + 1];
+        check(v.stored_image && !v.image_chw.valid() && !v.mask_chw.valid(), "full-size pixels still resident");
+        auto h = cache.acquire_full_res(ctx, v);
+        check(h.mask && h.valid_pixels == ref.valid_pixels, "stored mask validity mismatch");
+        auto equal = [](const MetalBuffer& a, const MetalBuffer& b) {
+            return a.valid() && a.size_bytes() == b.size_bytes() && std::memcmp(a.data(), b.data(), a.size_bytes()) == 0;
+        };
+        check(equal(*h.img, ref.image_chw) && equal(*h.mask, ref.mask_chw), "stored full-size pixels differ");
+        check(equal(v.image_chw_half, ref.image_chw_half) && equal(v.image_chw_quarter, ref.image_chw_quarter),
+              "stored view mips differ");
+    }
+    // PPISP uses the exposure as an initial parameter. Avoid also applying it
+    // to the disk image. A separate ColorMatch lookup still applies exactly once.
+    auto& v = stored.train_views.front();
+    v.exif_exposure_gain = 2.0f;
+    v.has_color_match_lut = true;
+    for (auto& lut : v.color_match_lut) for (int i = 0; i < 256; ++i) lut[i] = 255 - i;
+    cache.clear();
+    auto adjusted = cache.acquire_full_res(ctx, v);
+    const auto* original = s_ref.train_views[1].image_chw.data_as<uint8_t>();
+    const auto* actual = adjusted.img->data_as<uint8_t>();
+    for (size_t i = 0; i < adjusted.img->size_bytes(); ++i) {
+        if (actual[i] != 255 - original[i]) check(false, "stored color or EXIF gain applied incorrectly");
+    }
     std::printf("  [PASS] Test 8 (Low-VRAM LRU + pinned handles)   entries=%zu  bytes=%zu\n",
                 cache.entry_count(), cache.used_bytes());
 }

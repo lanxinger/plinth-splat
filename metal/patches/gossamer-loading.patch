@@ -1,0 +1,53 @@
+--- a/Photos/PhotoSet.swift
++++ b/Photos/PhotoSet.swift
+@@ -40,13 +40,16 @@
+         let atOnce = atOnce
+         for start in stride(from: 0, to: photos.count, by: atOnce) {
+-            let batch = Array(photos[start..<min(start + atOnce, photos.count)])
+-            let decoded = try decode(batch)
+-            let images = try processor.process(zip(batch, decoded).map { i, photo in
+-                let r = request(i)
+-                guard let cut = self.infos[i].cut, case .crop(let origin, let size) = r.view else { return (photo, r.view, r.width, r.height) }
+-                let scale = SIMD2(Float(r.width), Float(r.height)) / size
+-                return (photo, .side(cut.side, focal: cut.focal * scale, center: (cut.center - origin) * scale, lens: lens(i) ?? cut.fisheye), r.width, r.height)
+-            })
+-            try body(Array(zip(batch, images)))
++            // Completed Metal work can otherwise retain the pixels of every batch.
++            try autoreleasepool {
++                let batch = Array(photos[start..<min(start + atOnce, photos.count)])
++                let decoded = try decode(batch)
++                let images = try processor.process(zip(batch, decoded).map { i, photo in
++                    let r = request(i)
++                    guard let cut = self.infos[i].cut, case .crop(let origin, let size) = r.view else { return (photo, r.view, r.width, r.height) }
++                    let scale = SIMD2(Float(r.width), Float(r.height)) / size
++                    return (photo, .side(cut.side, focal: cut.focal * scale, center: (cut.center - origin) * scale, lens: lens(i) ?? cut.fisheye), r.width, r.height)
++                })
++                try body(Array(zip(batch, images)))
++            }
+         }
+     }
+--- a/VGGT/SafeTensors.swift
++++ b/VGGT/SafeTensors.swift
+@@ -29,5 +29,6 @@
+             guard let value = value as? [String: Any], let type = value["dtype"] as? String, let shape = value["shape"] as? [Int],
+                   let offsets = value["data_offsets"] as? [Int], offsets.count == 2, offsets[0] >= 0, offsets[0] <= offsets[1],
+-                  start + offsets[1] <= data.count
++                  offsets[1] <= data.count - start,
++                  Self.validSize(type, shape, bytes: offsets[1] - offsets[0])
+             else { throw GossamerError.model("\(url.path): \(name) is damaged or the file is incomplete") }
+             entries[name] = Entry(type: type, shape: shape, range: start + offsets[0]..<start + offsets[1])
+@@ -36,3 +37,14 @@
+     }
+
++    // Validate before the whole-file Metal path can bypass withFloats.
++    private static func validSize(_ type: String, _ shape: [Int], bytes: Int) -> Bool {
++        guard type == "F16" || type == "F32" else { return false }
++        var needed = type == "F16" ? 2 : 4
++        for dimension in shape {
++            guard dimension > 0, dimension <= bytes / needed else { return false }
++            needed *= dimension
++        }
++        return bytes == needed
++    }
++
+     var names: [String] { entries.keys.sorted() }

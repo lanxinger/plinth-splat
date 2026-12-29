@@ -433,6 +433,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
                 bg_iter[k] = std::clamp(bg_[k] + bg_jitter(rng_) * cfg_.bg_noise, 0.0f, 1.0f);
             }
         }
+        if (lvl == 0 && iter < cfg_.iterations) img_cache_.prefetch_next_batch(scene_, rng_, B);
         const auto res = trainer_->train_batch_step_ex(
             batch_cams, batch_targets, batch_w, batch_h, bg_iter, loss_cfg_, ac, opts);
         last_loss_ = res.loss;

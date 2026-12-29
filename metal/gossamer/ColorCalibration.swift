@@ -46,6 +46,46 @@ enum PlinthColorCalibration {
         }
     }
 
+    typealias Sample = (photo: Int, value: Double)
+
+    /// One contiguous allocation per channel, grouped by the original tracks.
+    struct Tracks {
+        private var samples: [Sample] = []
+        private var ends: [Int] = []
+
+        init(tracks: Int, observations: Int) {
+            samples.reserveCapacity(observations)
+            ends.reserveCapacity(tracks)
+        }
+
+        var isEmpty: Bool { ends.isEmpty }
+
+        mutating func append(photo: Int, value: Double) {
+            samples.append((photo, value))
+        }
+
+        mutating func finishTrack() {
+            let start = ends.last ?? 0
+            if samples.count - start >= 2 {
+                ends.append(samples.count)
+            } else if samples.count > start {
+                samples.removeLast()
+            }
+        }
+
+        func accumulate(gains: [Double], scale: Double, scratch: inout Scratch,
+                        matrix: inout [Double], rhs: inout [Double]) {
+            samples.withUnsafeBufferPointer { buffer in
+                var start = 0
+                for end in ends {
+                    scratch.add(UnsafeBufferPointer(rebasing: buffer[start..<end]), gains: gains,
+                                scale: scale, matrix: &matrix, rhs: &rhs)
+                    start = end
+                }
+            }
+        }
+    }
+
     /// One scratch set per channel. Preserve the upper median, observation order
     /// and scalar sums of the original robust exposure fit.
     struct Scratch {
@@ -53,7 +93,7 @@ enum PlinthColorCalibration {
         private var sorted: [Double] = []
         private var weights: [Double] = []
 
-        mutating func add(_ samples: [(photo: Int, value: Double)], gains: [Double], scale: Double,
+        mutating func add(_ samples: UnsafeBufferPointer<Sample>, gains: [Double], scale: Double,
                           matrix: inout [Double], rhs: inout [Double]) {
             values.removeAll(keepingCapacity: true)
             sorted.removeAll(keepingCapacity: true)
@@ -77,7 +117,11 @@ enum PlinthColorCalibration {
                 rhs[i.photo] += w * (mean - i.value)
                 let row = i.photo * gains.count
                 matrix[row + i.photo] += w
-                for (j, v) in zip(samples, weights) { matrix[row + j.photo] -= w * v / total }
+                // solveSymmetric reads only the lower triangle. Equal indices can
+                // occur more than once for the different faces of a single lens.
+                for (j, v) in zip(samples, weights) where j.photo <= i.photo {
+                    matrix[row + j.photo] -= w * v / total
+                }
             }
         }
     }
