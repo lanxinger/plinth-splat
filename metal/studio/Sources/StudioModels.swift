@@ -131,7 +131,7 @@ enum TrainingPreset: String, CaseIterable, Identifiable {
 
     var defaultResolution: Int {
         switch self {
-        case .quick: return 2
+        case .quick: return TrainingParams.previewResolution
         case .standard: return -1
         case .highQuality: return 1
         }
@@ -139,7 +139,7 @@ enum TrainingPreset: String, CaseIterable, Identifiable {
 
     var badge: String {
         switch self {
-        case .quick: return "3K · Half res"
+        case .quick: return "3K · Preview"
         case .standard: return "15K · Auto res"
         case .highQuality: return "30K · Full res"
         }
@@ -147,7 +147,7 @@ enum TrainingPreset: String, CaseIterable, Identifiable {
 
     var summary: String {
         switch self {
-        case .quick: return "3,000 iterations at half resolution for fast previews and pose checks."
+        case .quick: return "3,000 iterations at up to half size, with a 1,600 px long edge and a 500K splat growth limit."
         case .standard: return "15,000 iterations at balanced resolution with Mip-Splatting, 11×11 SSIM, and BilaGrid."
         case .highQuality: return "30,000 iterations at full native resolution for maximum detail."
         }
@@ -235,6 +235,9 @@ enum BiRefNetPreset: String, CaseIterable, Identifiable {
 }
 
 enum PoseBackend: String, CaseIterable, Identifiable {
+    // Keep the stored backend ID compatible with existing preferences and helpers.
+    static let alignmentName = "Metal Alignment"
+
     case auto = "auto"
     case colmapSparse = "colmap-sparse"
     case gossamer = "gossamer"
@@ -248,8 +251,8 @@ enum PoseBackend: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .auto: return "Auto (Gossamer / COLMAP)"
-        case .gossamer: return "Gossamer (COLMAP fallback)"
+        case .auto: return "Auto (\(Self.alignmentName) / COLMAP)"
+        case .gossamer: return "\(Self.alignmentName) (COLMAP fallback)"
         case .colmapSparse: return "Built-in Metal SfM (ColmapSparse)"
         case .vggtmuHybrid: return "VGGT-μ Rough → Exact (SIFT + BA)"
         case .colmapMetal: return "COLMAP-Metal (Global SfM)"
@@ -388,9 +391,10 @@ struct PreprocessOptions {
 }
 
 struct TrainingParams {
+    static let previewResolution = -2
     var preset: TrainingPreset = .standard
     var iterations: Int = 15_000
-    var resolution: Int = -1   // -1=auto, 1, 2, 4, 8
+    var resolution: Int = -1   // -2=preview, -1=auto, 1, 2, 4, 8
     var maxSHDegree: Int = 3
     var evalSplit: Bool = false
     var progressive: Bool = true
@@ -437,12 +441,21 @@ struct TrainingParams {
     var saveResume: Bool = false
     var outputDir: String = ""
 
+    // Auto at 3K uses the quality schedule. Bound its growth for previews,
+    // preserving the input points and any explicit training overrides.
+    var maxGaussians: UInt32 {
+        guard preset == .quick, resolution == Self.previewResolution,
+              iterations <= preset.defaultIterations, qualityPreset == 0,
+              !useMCMC, resumePath.isEmpty else { return 0 }
+        return 500_000
+    }
+
     mutating func apply(_ preset: TrainingPreset) {
         self.preset = preset
+        iterations = preset.defaultIterations
+        resolution = preset.defaultResolution
         switch preset {
         case .quick:
-            iterations = 3000
-            resolution = 2
             qualityPreset = 0
             progressive = true
             useMipSplatting = true
@@ -457,8 +470,6 @@ struct TrainingParams {
             lambdaDistort = 0.0
             lambdaOpacityReg = 0.0
         case .standard:
-            iterations = 15_000
-            resolution = -1
             qualityPreset = 2
             progressive = true
             useMipSplatting = true
@@ -474,8 +485,6 @@ struct TrainingParams {
             lambdaDistort = 0.0
             lambdaOpacityReg = 0.0
         case .highQuality:
-            iterations = 30_000
-            resolution = 1
             qualityPreset = 2
             progressive = true
             useMipSplatting = true
@@ -686,6 +695,7 @@ struct SavedStudioPreferences: Codable {
     var preset: String
     var iterations: Int
     var resolution: Int
+    var usesPresetResolution: Bool?
     var maxSHDegree: Int
     var evalSplit: Bool
     var progressive: Bool

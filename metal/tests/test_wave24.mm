@@ -72,6 +72,7 @@ static bool test_colmap_diagnostics() {
     // img5 unregistered no_detail, img6 unregistered no_overlap.
     for (int i = 0; i < 7; ++i) {
         write_test_jpeg(root / "images" / ("img" + std::to_string(i) + ".jpg"), 64, 48, i % 3);
+        std::ofstream(root / "images" / ("._img" + std::to_string(i) + ".jpg")) << "AppleDouble";
     }
 
     // Write cameras.txt
@@ -123,8 +124,18 @@ static bool test_colmap_diagnostics() {
                        sharpnessByName:sharp
                   minFeatureDistByName:minDist];
 
-    if (diags.count != 7) {
-        std::cerr << "  Expected 7 diagnostics, got " << diags.count << "\n";
+    NSString* path = [NSString stringWithUTF8String:root.c_str()];
+    IGSProbeResult* probe = [IGSStudioEngine probeInputAtPath:path];
+    if (diags.count != 7 || probe.viewCount != 7 ||
+        ![probe.previewImagePaths isEqualToArray:[diags valueForKey:@"imagePath"]]) {
+        std::cerr << "  Expected the same 7 photos in previews and diagnostics, got " << diags.count << "\n";
+        return false;
+    }
+    NSArray* selected = @[ [path stringByAppendingPathComponent:@"images/._img0.jpg"], probe.previewImagePaths[0] ];
+    auto explicitDiags = [IGSStudioEngine inspectColmapDiagnosticsAtPath:path inputImagePaths:selected
+                                                       sharpnessByName:nil minFeatureDistByName:nil];
+    if (explicitDiags.count != 1 || ![explicitDiags[0].fileName isEqualToString:@"img0.jpg"]) {
+        std::cerr << "  Explicit diagnostics included a hidden sidecar\n";
         return false;
     }
     int used = 0, few = 0, exp = 0, nd = 0, no = 0;
@@ -209,6 +220,37 @@ static bool test_sparse_preview_overlays_and_pick() {
     if (!foundAny) {
         std::cerr << "  Expected at least one pickable camera in viewport\n";
         return false;
+    }
+
+    // The cameras' mean is (0,0,-3). Track a single point on the near
+    // side of that pivot in the actual Metal output (positive Y is down).
+    std::ofstream(root / "sparse/0/points3D.txt") << "1 0 0 -3.8 255 255 255 0.3 1 0\n";
+    if (![eng loadSparsePreviewAtColmapDir:[NSString stringWithUTF8String:root.c_str()] error:&err]) return false;
+    auto point = [&]() -> std::pair<int, int> {
+        id<MTLCommandBuffer> frame = [eng.commandQueue commandBuffer];
+        if (![eng renderOverlaysToCommandBuffer:frame texture:tex width:W height:H
+                                clearBackground:YES showCameras:NO showSparsePoints:YES selectedCamera:-1])
+            return {-1, -1};
+        [frame commit];
+        [frame waitUntilCompleted];
+        [tex getBytes:bgra.data() bytesPerRow:W*4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        for (int i = 0; i < int(W * H); ++i)
+            if (bgra[4*i + 2] > 100) return {i % int(W), i / int(W)};
+        return {-1, -1};
+    };
+    const auto home = point();
+    for (int sign : {-1, 1}) {
+        [eng orbitDeltaX:sign * 30 dy:sign * 30];
+        const auto drag = point();
+        [eng panDeltaX:15 dy:-10];
+        [eng zoomDelta:1];
+        [eng resetCamera];
+        if (home.first < 0 || drag.first < 0 || sign * (drag.first - home.first) <= 0 ||
+            sign * (drag.second - home.second) <= 0 || point() != home) {
+            std::cerr << "  Orbit or reset failed: home " << home.first << "," << home.second
+                      << " drag " << sign << " -> " << drag.first << "," << drag.second << "\n";
+            return false;
+        }
     }
     std::error_code ec;
     fs::remove_all(root, ec);

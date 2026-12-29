@@ -219,7 +219,10 @@ final class StudioViewModel: ObservableObject {
     @Published var metricsHistory: [MetricSample] = []
     @Published var evalCurveHistory: [EvalCurveSample] = []
     private var lastRecordedEvalIter: UInt32 = 0
-    @Published var isLoadingScene: Bool = false
+    @Published var isLoadingScene: Bool = false {
+        didSet { if !isLoadingScene { sceneLoadProgress = nil } }
+    }
+    @Published var sceneLoadProgress: Double?
     @Published var isRunningTraining: Bool = false {
         didSet { updateWorkSleepAssertion() }
     }
@@ -516,7 +519,11 @@ final class StudioViewModel: ObservableObject {
         if let m = CaptureMode(rawValue: p.captureMode) { captureMode = m }
         if let pr = TrainingPreset(rawValue: p.preset) { params.preset = pr }
         params.iterations = max(500, min(30_000, p.iterations))
-        params.resolution = p.resolution
+        // Only migrate the old Quick 3K default. A later manual choice of
+        // Half must survive a relaunch, as must custom schedules and sizes.
+        let legacyQuick = params.preset == .quick && p.iterations == 3_000 &&
+            p.qualityPreset == 0 && p.resolution == 2 && !p.useMCMC
+        params.resolution = (p.usesPresetResolution ?? legacyQuick) ? params.preset.defaultResolution : p.resolution
         params.maxSHDegree = max(0, min(3, p.maxSHDegree))
         params.evalSplit = p.evalSplit
         params.progressive = p.progressive
@@ -635,6 +642,7 @@ final class StudioViewModel: ObservableObject {
             preset: params.preset.rawValue,
             iterations: params.iterations,
             resolution: params.resolution,
+            usesPresetResolution: params.resolution == params.preset.defaultResolution,
             maxSHDegree: params.maxSHDegree,
             evalSplit: params.evalSplit,
             progressive: params.progressive,
@@ -815,7 +823,7 @@ final class StudioViewModel: ObservableObject {
 
     func selectPhoto(_ index: Int?) {
         selectedPhotoIndex = index
-        guard index != nil, hasScene else {
+        guard index != nil, hasScene, !isLoadingScene else {
             bumpViewport()
             return
         }
@@ -828,7 +836,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     func pickCameraAt(px: Float, py: Float, width: UInt32, height: UInt32, radius: Float) {
-        guard hasScene, snapshot.cameraCount > 0 else { return }
+        guard hasScene, !isLoadingScene, snapshot.cameraCount > 0 else { return }
         let camIdx = engine.pickCamera(atScreenX: px, y: py, width: width, height: height, radiusPx: radius)
         guard camIdx >= 0 else { return }
         if let diagIdx = photoDiagnostics.firstIndex(where: { $0.cameraIndex == camIdx }) {
@@ -909,7 +917,8 @@ final class StudioViewModel: ObservableObject {
 
     func resetCameraOverview() {
         selectedPhotoIndex = nil
-        if hasScene {
+        turntable = false
+        if hasScene && !isLoadingScene {
             engine.resetCamera()
             snapshot = engine.currentSnapshot()
             bumpViewport()
@@ -2361,7 +2370,7 @@ final class StudioViewModel: ObservableObject {
                 : (isVideo
                     ? "Extracting frames & estimating camera poses…"
                     : "Estimating camera poses natively…")
-            log(.info, "Starting native zero-Python pipeline (\(opts.poseBackend.rawValue))…")
+            log(.info, "Starting native preparation with \(opts.poseBackend.title)…")
 
             workerQueue.async { [weak self] in
                 guard let self else { return }
@@ -2420,6 +2429,10 @@ final class StudioViewModel: ObservableObject {
                             }
                         }
                     )
+                    // This probe reads EXIF and validates the whole reconstruction.
+                    // Keep the I/O on the preparation worker, including for cached solves.
+                    let preparedProbe = token.isCancelled || prep.needsPythonNeuralFallback
+                        ? nil : IGSStudioEngine.probeInput(atPath: prep.datasetDir.path)
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.finishNativePreparation(token)
@@ -2447,7 +2460,7 @@ final class StudioViewModel: ObservableObject {
                         self.preparedDatasetURL = prep.datasetDir
                         self.preparedAlignmentSignature = alignSigSnapshot
                         self.selectedURL = prep.datasetDir
-                        self.probe = IGSStudioEngine.probeInput(atPath: prep.datasetDir.path)
+                        self.probe = preparedProbe
                         if let depURL = prep.depthsDir {
                             self.preprocessedDepthsDir = depURL.path
                             self.params.depthsDir = depURL.path
@@ -2567,7 +2580,7 @@ final class StudioViewModel: ObservableObject {
             args += ["--masks", trimmedMasksDir]
         }
 
-        log(.info, "Launching pose estimation (\(preprocess.poseBackend.rawValue)) via capture_to_splat.py --prepare-only...")
+        log(.info, "Launching pose estimation (\(preprocess.poseBackend.title)) via capture_to_splat.py --prepare-only...")
         workerQueue.async { [weak self] in
             guard let proc = self?.launchInProcessGroup(executable: py, arguments: args) else { return }
             let pipe = Pipe()
@@ -2608,6 +2621,16 @@ final class StudioViewModel: ObservableObject {
                 proc.waitUntilExit()
                 pipe.fileHandleForReading.readabilityHandler = nil
                 let rc = proc.terminationStatus
+                let prepared: ([String: Any], URL, IGSProbeResult)? = {
+                    guard rc == 0 else { return nil }
+                    let jsonURL = preparedJsonPath.isEmpty
+                        ? URL(fileURLWithPath: outDir).appendingPathComponent("_prepared_dataset.json")
+                        : URL(fileURLWithPath: preparedJsonPath)
+                    guard let data = try? Data(contentsOf: jsonURL),
+                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let path = obj["dataset_dir"] as? String else { return nil }
+                    return (obj, URL(fileURLWithPath: path), IGSStudioEngine.probeInput(atPath: path))
+                }()
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     let wasCancelled = self.preprocessCancelled
@@ -2624,19 +2647,12 @@ final class StudioViewModel: ObservableObject {
                         self.statusMessage = "Pose estimation cancelled"
                         self.lastError = nil
                     } else if rc == 0 {
-                        let jsonURL = preparedJsonPath.isEmpty
-                            ? URL(fileURLWithPath: outDir).appendingPathComponent("_prepared_dataset.json")
-                            : URL(fileURLWithPath: preparedJsonPath)
-                        guard let data = try? Data(contentsOf: jsonURL),
-                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                              let dsPath = obj["dataset_dir"] as? String else {
+                        guard let (obj, dsURL, newProbe) = prepared else {
                             self.lastError = "Pose preparation finished but _prepared_dataset.json was missing."
                             self.stage = .configure
                             self.log(.error, self.lastError!)
                             return
                         }
-                        let dsURL = URL(fileURLWithPath: dsPath)
-                        let newProbe = IGSStudioEngine.probeInput(atPath: dsPath)
                         self.preparedDatasetURL = dsURL
                         self.preparedAlignmentSignature = alignSigSnapshot
                         self.selectedURL = dsURL
@@ -2829,12 +2845,23 @@ final class StudioViewModel: ObservableObject {
         trainingCancelToken = token
         let cfg = IGSTrainConfig()
         cfg.shouldCancel = { token.isCancelled }
+        cfg.loadProgress = { [weak self] loaded, total in
+            Task { @MainActor [weak self] in
+                guard let self, self.isLoadingScene, startEpoch == self.trainingSessionEpoch else { return }
+                self.sceneLoadProgress = Double(loaded) / Double(total)
+                self.statusMessage = loaded == total ? "Initializing training…" : "Loading photos on Metal · \(loaded) of \(total)"
+            }
+        }
         cfg.sourcePath = src.path
         cfg.outputDir = params.outputDir.isEmpty ? (probe?.recommendedOutputDir ?? src.path + "_instantgs") : params.outputDir
         trainingOutputDir = cfg.outputDir
         autosavedURL = nil
         cfg.iterations = UInt32(max(100, params.iterations))
         cfg.resolution = Int32(params.resolution)
+        cfg.maxGaussians = params.maxGaussians
+        if cfg.maxGaussians > 0 {
+            log(.info, "Quick preview · up to 1,600 px on the longer edge · splat growth stops at \(cfg.maxGaussians.formatted())")
+        }
         cfg.maxSHDegree = UInt32(min(3, max(0, params.maxSHDegree)))
         cfg.evalSplit = params.evalSplit
         cfg.progressive = params.progressive
@@ -3195,7 +3222,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     func toggleFP16() {
-        guard !snapshot.isLiveTraining else { return }
+        guard !isLoadingScene, !snapshot.isLiveTraining else { return }
         let next = !compactFP16
         compactFP16 = next
         engine.setCompactFP16(next)
@@ -3817,6 +3844,7 @@ final class StudioViewModel: ObservableObject {
                     cfg.outputDir = outURL.appendingPathComponent("model").path
                     cfg.iterations = UInt32(tp.iterations)
                     cfg.resolution = Int32(tp.resolution)
+                    cfg.maxGaussians = tp.maxGaussians
                     cfg.evalSplit = tp.evalSplit
                     cfg.progressive = tp.progressive
                     cfg.useMipSplatting = tp.useMipSplatting

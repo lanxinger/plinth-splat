@@ -28,7 +28,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         switch self {
         case .biRefNet: return "BiRefNet CoreML"
         case .da3Depth: return "Depth Anything 3 CoreML"
-        case .gossamer: return "Gossamer Cameras"
+        case .gossamer: return PoseBackend.alignmentName
         case .vggtmu: return "VGGT-μ Rough Cameras"
         }
     }
@@ -40,7 +40,7 @@ enum CoreMLModelKind: String, CaseIterable, Identifiable {
         case .da3Depth:
             return "Zero-LiDAR monocular depth supervision for regular photos and video (504px, Apache-2.0)."
         case .gossamer:
-            return "VGGT-μ weights for Gossamer’s Metal camera solver. Fast uses this for 16–256 ordinary photos. Built with DINOv3."
+            return "VGGT-μ camera weights for the Fast preset on 16–256 ordinary photos. Built with DINOv3."
         case .vggtmu:
             return "Hybrid rough → exact cameras up to 256 photos (100 keyframes + Vision/SfM; MIT + Meta DINOv3 License)."
         }

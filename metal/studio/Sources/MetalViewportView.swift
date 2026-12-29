@@ -128,7 +128,7 @@ struct MetalViewportView: View {
                     }
                     .buttonStyle(PlinthToolbarButtonStyle())
                     .labelStyle(.iconOnly)
-                    .help("Reset camera view (⌘0)")
+                    .help("Reset camera view (double-click, double-tap, R or ⌘0)")
 
                     Button("Snapshot", systemImage: "camera") {
                         vm.saveSnapshotPNG()
@@ -138,6 +138,7 @@ struct MetalViewportView: View {
                     .disabled(vm.isSparsePreviewOnly)
                     .help("Save 1080p PNG snapshot (⇧⌘S)")
                 }
+                .disabled(vm.isLoadingScene)
                 .padding(6)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: PlinthDesign.cornerRadius, style: .continuous).strokeBorder(PlinthDesign.separator.opacity(0.5), lineWidth: 0.75))
@@ -155,7 +156,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
         view.vm = vm
         view.colorPixelFormat = .bgra8Unorm
         view.framebufferOnly = false
-        view.isPaused = false
+        view.isPaused = vm.isLoadingScene
         view.enableSetNeedsDisplay = false
         view.preferredFramesPerSecond = 60
         view.clearColor = MTLClearColor(red: 14.0 / 255.0, green: 19.0 / 255.0, blue: 20.0 / 255.0, alpha: 1.0)
@@ -165,6 +166,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
 
     func updateNSView(_ nsView: InteractiveMTKView, context: Context) {
         nsView.vm = vm
+        if nsView.isPaused != vm.isLoadingScene { nsView.isPaused = vm.isLoadingScene }
         context.coordinator.vm = vm
     }
 
@@ -226,7 +228,8 @@ struct MetalViewportRepresentable: NSViewRepresentable {
         }
 
         func draw(in view: MTKView) {
-            guard let vm, let drawable = view.currentDrawable else { return }
+            // Keep the last frame on screen while the loader owns the engine lock.
+            guard let vm, !vm.isLoadingScene, let drawable = view.currentDrawable else { return }
             let now = CACurrentMediaTime()
             let dt = Float(min(0.1, max(0.0, now - lastTick)))
             lastTick = now
@@ -259,7 +262,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
             // Sparse COLMAP preview mode (3D camera frustums + sparse points before training starts).
             if vm.isSparsePreviewOnly {
                 guard let cb = vm.engine.commandQueue.makeCommandBuffer() else { return }
-                vm.engine.renderOverlays(
+                guard vm.engine.renderOverlays(
                     to: cb,
                     texture: dstTex,
                     width: UInt32(w),
@@ -268,7 +271,7 @@ struct MetalViewportRepresentable: NSViewRepresentable {
                     showCameras: vm.showCameras,
                     showSparsePoints: true,
                     selectedCamera: vm.selectedCameraIndexForOverlay
-                )
+                ) else { return }
                 cb.present(drawable)
                 cb.commit()
                 return
@@ -445,9 +448,14 @@ final class InteractiveMTKView: MTKView {
 
     override func mouseUp(with event: NSEvent) {
         defer { mouseDownPoint = nil }
-        guard let vm, let start = mouseDownPoint, vm.showCameras, vm.snapshot.cameraCount > 0 else { return }
+        guard let vm, !vm.isLoadingScene, let start = mouseDownPoint else { return }
         let p = convert(event.locationInWindow, from: nil)
         guard hypot(p.x - start.x, p.y - start.y) <= 3.5 else { return }
+        if event.clickCount == 2 {
+            resetView()
+            return
+        }
+        guard vm.showCameras, vm.snapshot.cameraCount > 0 else { return }
         let scale = Float(window?.backingScaleFactor ?? 2.0)
         let pw = UInt32(max(1, Int((bounds.width * CGFloat(scale)).rounded())))
         let ph = UInt32(max(1, Int((bounds.height * CGFloat(scale)).rounded())))
@@ -456,8 +464,17 @@ final class InteractiveMTKView: MTKView {
         vm.pickCameraAt(px: px, py: py, width: pw, height: ph, radius: 14.0 * scale)
     }
 
+    override func smartMagnify(with event: NSEvent) {
+        resetView()
+    }
+
+    private func resetView() {
+        heldKeys.removeAll()
+        vm?.resetCameraOverview()
+    }
+
     override func mouseDragged(with event: NSEvent) {
-        guard let vm else { return }
+        guard let vm, !vm.isLoadingScene else { return }
         let p = convert(event.locationInWindow, from: nil)
         if let start = mouseDownPoint, hypot(p.x - start.x, p.y - start.y) > 3.5 {
             mouseDownPoint = nil
@@ -479,7 +496,7 @@ final class InteractiveMTKView: MTKView {
     }
 
     override func otherMouseDragged(with event: NSEvent) {
-        guard let vm else { return }
+        guard let vm, !vm.isLoadingScene else { return }
         let p = convert(event.locationInWindow, from: nil)
         vm.engine.panDeltaX(Float(p.x - lastMouse.x), dy: Float(lastMouse.y - p.y))
         lastMouse = p
@@ -492,7 +509,7 @@ final class InteractiveMTKView: MTKView {
     }
 
     override func rightMouseDragged(with event: NSEvent) {
-        guard let vm else { return }
+        guard let vm, !vm.isLoadingScene else { return }
         let p = convert(event.locationInWindow, from: nil)
         vm.engine.panDeltaX(Float(p.x - lastMouse.x), dy: Float(lastMouse.y - p.y))
         lastMouse = p
@@ -500,7 +517,7 @@ final class InteractiveMTKView: MTKView {
     }
 
     override func scrollWheel(with event: NSEvent) {
-        guard let vm else { return }
+        guard let vm, !vm.isLoadingScene else { return }
         if event.hasPreciseScrollingDeltas {
             vm.engine.panDeltaX(Float(event.scrollingDeltaX), dy: Float(event.scrollingDeltaY))
         } else {
@@ -510,7 +527,7 @@ final class InteractiveMTKView: MTKView {
     }
 
     override func magnify(with event: NSEvent) {
-        guard let vm else { return }
+        guard let vm, !vm.isLoadingScene else { return }
         vm.engine.zoomDelta(Float(event.magnification) * 8.0)
         vm.bumpViewport()
     }
@@ -527,7 +544,7 @@ final class InteractiveMTKView: MTKView {
         guard let vm else { return }
         switch event.charactersIgnoringModifiers?.lowercased() {
         case "r":
-            vm.resetCameraOverview()
+            resetView()
         case "[":
             vm.stepPhoto(-1)
         case "]":

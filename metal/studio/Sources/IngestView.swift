@@ -296,7 +296,7 @@ struct PhotoArea: View {
                                 }
                                 .buttonStyle(.plain)
                                 .id(idx)
-                                .help(diag.map { "\($0.fileName) — \($0.statusTitle)" } ?? URL(fileURLWithPath: path).lastPathComponent)
+                                .help(diag.map { "\($0.fileName) — \($0.statusTitle)" } ?? URL(fileURLWithPath: path, isDirectory: false).lastPathComponent)
                             }
                         }
                     }
@@ -372,7 +372,7 @@ struct PhotoCard: View {
                 maskPreviewMode: vm.maskPreviewMode,
                 masksRevision: vm.masksRevision
             )
-            .id("\(path)|\(vm.maskPreviewMode.rawValue)|\(vm.masksRevision)")
+            .id(path)
 
             if !masksDir.isEmpty {
                 PlinthSegmentedPicker(
@@ -558,7 +558,7 @@ struct FastThumbnailTile: View {
     var aspectRatio: CGFloat? = 4 / 3
 
     @State private var image: CGImage?
-    @State private var loadedKey: String = ""
+    @State private var displayedPath: String?
 
     private static let queue: OperationQueue = {
         let q = OperationQueue()
@@ -592,10 +592,6 @@ struct FastThumbnailTile: View {
             let maxPx = longestSide
             let mode = maskPreviewMode
             let rev = masksRevision
-            let key = "\(p)|\(md)|\(maxPx)|\(mode.rawValue)|\(rev)"
-            if loadedKey != key {
-                image = nil
-            }
             let loaded = await withCheckedContinuation { (cont: CheckedContinuation<CGImage?, Never>) in
                 Self.queue.addOperation {
                     if md.isEmpty || mode == .photo {
@@ -621,14 +617,15 @@ struct FastThumbnailTile: View {
                 }
             }
             guard !Task.isCancelled else { return }
-            loadedKey = key
+            displayedPath = p
             image = loaded
         }
     }
 
     @ViewBuilder
     private var renderedImage: some View {
-        if let image {
+        // Keep this photo visible while a new mask or preview mode is loading.
+        if displayedPath == path, let image {
             Image(decorative: image, scale: 1)
                 .resizable()
                 .aspectRatio(contentMode: contentMode)

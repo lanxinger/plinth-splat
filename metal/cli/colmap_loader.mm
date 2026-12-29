@@ -1,6 +1,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#include <dispatch/dispatch.h>
 #include <compression.h>
 #include <fcntl.h>
 #include <sys/mount.h>
@@ -1681,7 +1682,13 @@ void compute_target_dims(uint32_t raw_w, uint32_t raw_h, int resolution_arg, boo
     req_w = raw_w;
     req_h = raw_h;
     if (keep_native) return;
-    if (resolution_arg == 2 || resolution_arg == 4 || resolution_arg == 8) {
+    if (resolution_arg == -2) {
+        // Studio preview never exceeds half size, even for small inputs. Bound
+        // the longer edge so portrait and landscape captures cost the same.
+        const double scale = std::max(2.0, double(std::max(raw_w, raw_h)) / 1600.0);
+        req_w = std::max(1u, static_cast<uint32_t>(raw_w / scale));
+        req_h = std::max(1u, static_cast<uint32_t>(raw_h / scale));
+    } else if (resolution_arg == 2 || resolution_arg == 4 || resolution_arg == 8) {
         req_w = std::max(1u, raw_w / static_cast<uint32_t>(resolution_arg));
         req_h = std::max(1u, raw_h / static_cast<uint32_t>(resolution_arg));
     } else if (resolution_arg > 1) {
@@ -1708,21 +1715,15 @@ bool has_offcenter_principal_point(uint32_t raw_w, uint32_t raw_h, double raw_cx
 }
 
 void resample_rgb_and_mask_masked(
-    const uint8_t* src_rgb_chw,
+    const uint8_t* src_rgba,
     const uint8_t* src_mask,
     uint32_t sw, uint32_t sh,
     uint32_t dw, uint32_t dh,
     std::vector<uint8_t>& out_rgb_chw,
     std::vector<uint8_t>& out_mask) {
-    const size_t s_plane = static_cast<size_t>(sw) * sh;
     const size_t d_plane = static_cast<size_t>(dw) * dh;
     out_rgb_chw.assign(d_plane * 3u, 0u);
     out_mask.assign(d_plane, 0u);
-
-    uint32_t src_valid = 0u;
-    for (size_t i = 0; i < s_plane; ++i) {
-        if (src_mask[i] != 0u) ++src_valid;
-    }
 
     const bool area_x = (dw <= sw);
     const bool area_y = (dh <= sh);
@@ -1750,9 +1751,7 @@ void resample_rgb_and_mask_masked(
     };
 
     std::vector<float> valid_frac(d_plane, 0.0f);
-    uint32_t dst_valid = 0u;
-
-    for (uint32_t dy = 0; dy < dh; ++dy) {
+    auto resize_row = [&](uint32_t dy) {
         uint32_t y0 = 0, y1 = 0;
         double wy_lin0 = 0.0, wy_lin1 = 0.0, sy0 = 0.0, sy1 = 0.0;
         compute_taps(dy, sh, scale_y, area_y, y0, y1, wy_lin0, wy_lin1, sy0, sy1);
@@ -1781,9 +1780,9 @@ void resample_rgb_and_mask_masked(
                     const size_t sp = row + sx;
                     if (src_mask[sp] != 0u) {
                         valid_w += w;
-                        sum_c[0] += w * double(src_rgb_chw[sp]);
-                        sum_c[1] += w * double(src_rgb_chw[s_plane + sp]);
-                        sum_c[2] += w * double(src_rgb_chw[2u * s_plane + sp]);
+                        sum_c[0] += w * double(src_rgba[4u * sp]);
+                        sum_c[1] += w * double(src_rgba[4u * sp + 1u]);
+                        sum_c[2] += w * double(src_rgba[4u * sp + 2u]);
                     }
                 }
             }
@@ -1796,16 +1795,20 @@ void resample_rgb_and_mask_masked(
                 }
                 const double frac = (total_w > 0.0) ? (valid_w / total_w) : 0.0;
                 valid_frac[dp] = static_cast<float>(frac);
-                if (frac > 0.5) {
-                    out_mask[dp] = 255u;
-                    ++dst_valid;
-                }
+                if (frac > 0.5) out_mask[dp] = 255u;
             }
         }
+    };
+    // Each row owns disjoint output pixels. Keep the same tap order and
+    // mask-before-resize rule so background colors cannot bleed into the subject.
+    if (size_t(sw) * sh >= 1u << 20) {
+        dispatch_apply(dh, DISPATCH_APPLY_AUTO, ^(size_t y) { resize_row(uint32_t(y)); });
+    } else {
+        for (uint32_t dy = 0; dy < dh; ++dy) resize_row(dy);
     }
 
     // Preserve non-empty thin masks if majority thresholding wiped every pixel.
-    if (dst_valid == 0u && src_valid > 0u) {
+    if (std::none_of(out_mask.begin(), out_mask.end(), [](uint8_t v) { return v != 0; })) {
         for (size_t dp = 0; dp < d_plane; ++dp) {
             if (valid_frac[dp] > 0.0f) out_mask[dp] = 255u;
         }
@@ -2080,11 +2083,11 @@ void decode_raw_view(
             return;
         }
 
-        std::vector<uint8_t> dec_rgb_chw(dec_plane * 3u, 0u);
+        // Work in the decoded layout until after resizing. A separate native
+        // planar RGB copy alone costs about 140 MiB for a 48 MP photo.
         std::vector<uint8_t> dec_mask_u8;
-        if (has_input_mask) {
-            dec_mask_u8.assign(dec_plane, 255u);
-        }
+        if (!mask_path.empty()) read_mask(dec_w, dec_h, dec_mask_u8);
+        else if (use_alpha_mask) dec_mask_u8.assign(dec_plane, 255u);
 
         if (use_alpha_mask) {
             for (size_t i = 0; i < dec_plane; ++i) {
@@ -2099,40 +2102,28 @@ void decode_raw_view(
                     g = std::min(255u, (g * 255u + (a >> 1u)) / a);
                     b = std::min(255u, (b * 255u + (a >> 1u)) / a);
                 }
-                dec_rgb_chw[i] = static_cast<uint8_t>(r);
-                dec_rgb_chw[dec_plane + i] = static_cast<uint8_t>(g);
-                dec_rgb_chw[2u * dec_plane + i] = static_cast<uint8_t>(b);
-                dec_mask_u8[i] = (a > 127u) ? 255u : 0u;
-            }
-        } else {
-            for (size_t i = 0; i < dec_plane; ++i) {
-                dec_rgb_chw[i] = rgba[4u * i + 0u];
-                dec_rgb_chw[dec_plane + i] = rgba[4u * i + 1u];
-                dec_rgb_chw[2u * dec_plane + i] = rgba[4u * i + 2u];
+                rgba[4u * i] = static_cast<uint8_t>(r);
+                rgba[4u * i + 1u] = static_cast<uint8_t>(g);
+                rgba[4u * i + 2u] = static_cast<uint8_t>(b);
+                if (a <= 127u) dec_mask_u8[i] = 0u;
             }
         }
 
-        if (!mask_path.empty()) {
-            std::vector<uint8_t> ext_gray;
-            read_mask(dec_w, dec_h, ext_gray);
-            for (size_t i = 0; i < dec_plane; ++i) {
-                const bool ok = (ext_gray[i] > 127u);
-                dec_mask_u8[i] = (dec_mask_u8[i] != 0u && ok) ? 255u : 0u;
-            }
-        }
-
-        if (has_input_mask && invert_mask) {
-            for (size_t i = 0; i < dec_plane; ++i) dec_mask_u8[i] = (dec_mask_u8[i] != 0u) ? 0u : 255u;
-        }
+        for (auto& m : dec_mask_u8) m = ((m > 127u) != invert_mask) ? 255u : 0u;
 
         const size_t plane = static_cast<size_t>(W) * H;
         std::vector<uint8_t> rgb_chw;
         std::vector<uint8_t> mask_u8;
         if (mask_before_resize) {
-            resample_rgb_and_mask_masked(dec_rgb_chw.data(), dec_mask_u8.data(),
+            resample_rgb_and_mask_masked(rgba.data(), dec_mask_u8.data(),
                                          dec_w, dec_h, W, H, rgb_chw, mask_u8);
         } else {
-            rgb_chw = std::move(dec_rgb_chw);
+            rgb_chw.resize(plane * 3u);
+            for (size_t i = 0; i < plane; ++i) {
+                rgb_chw[i] = rgba[4u * i];
+                rgb_chw[plane + i] = rgba[4u * i + 1u];
+                rgb_chw[2u * plane + i] = rgba[4u * i + 2u];
+            }
             mask_u8 = std::move(dec_mask_u8);
         }
 
@@ -2675,6 +2666,7 @@ ColmapScene load_colmap_impl(
                 storage.added(train_views);
             }
         }
+        if (opts.on_photo_loaded) opts.on_photo_loaded(i + 1, raw_imgs.size());
     }
 
     if (!recover || !rig_map.empty()) {

@@ -124,7 +124,7 @@ struct ReadySidebarView: View {
 
         Spacer()
 
-        gossamerNote("Click a photo to view it. Drag to orbit, scroll to pan, pinch to zoom, or fly with WASD / QE (R to reset).")
+        gossamerNote("Drag to orbit, right-drag to pan, or use the wheel or pinch to zoom. Fly with WASD / QE. Double-click, double-tap or press R to reset.")
 
         VStack(spacing: 8) {
             Button("Export…") {

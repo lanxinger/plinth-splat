@@ -825,6 +825,28 @@ bool test_gpu_image_prep_parity_and_speed() {
     const double cpu_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
     (void)sg; (void)sc;
 
+    // Preview halves smaller photos and limits the long edge in either
+    // orientation. Exercise the masked area filter on large alpha inputs.
+    og.resolution = -2;
+    const auto small = igs_metal::load_scene(ctx, root.string(), og);
+    if (small.train_views.front().width != BW/2 || small.train_views.front().height != BH/2) return false;
+    og.alpha_masks = true;
+    og.undistort = false;
+    for (bool portrait : {false, true}) {
+        const int w = portrait ? 900 : 3600, h = portrait ? 3600 : 900;
+        if (!write_png_rgba(root / "images/big.png", w, h, true)) return false;
+        std::ofstream(root / "sparse/0/cameras.txt")
+            << "1 PINHOLE " << w << " " << h << " 2000 2000 " << (w-1)*0.5 << " " << (h-1)*0.5 << "\n";
+        const auto preview = igs_metal::load_scene(ctx, root.string(), og);
+        const auto& v = preview.train_views.front();
+        if (v.width != (portrait ? 400u : 1600u) || v.height != (portrait ? 1600u : 400u) ||
+            !v.has_mask || v.mask_chw.data_as<uint8_t>()[0] ||
+            !v.mask_chw.data_as<uint8_t>()[v.width * (v.height/2) + v.width/2]) {
+            std::cerr << "  FAIL: incorrect preview size or alpha coverage\n";
+            return false;
+        }
+    }
+
     fs::remove_all(root, ec);
     std::printf("  PASS: all 6 camera models + masks + depth match CPU (<=1 RGB, >=99.9%% mask, <=1e-4 depth)\n");
     std::printf("  1600x1200 OPENCV full load+undistort+mips: GPU=%.2f ms vs CPU=%.2f ms (%.2fx)\n",

@@ -20,6 +20,7 @@ struct PreparationTests {
         try testVisionInputs()
         try testMatchRows()
         try testGossamer()
+        try testAlignmentLog()
         try testFisheyeConsensus()
         try testCameraReuse()
         testDepthPercentile()
@@ -361,6 +362,37 @@ struct PreparationTests {
         } catch { precondition(error.localizedDescription.contains("cancelled")) }
     }
 
+    static func testAlignmentLog() throws {
+        precondition(PoseBackend(rawValue: "gossamer") == .gossamer)
+        precondition(CoreMLModelKind.gossamer.displayName == "Metal Alignment")
+        for status in [0, 1] {
+            var log: [String] = []
+            var progress: [Int] = []
+            let warning = "Failed to import MPS module"
+            let script = """
+                echo '\(warning)' >&2
+                echo 'GOSSAMER_PROGRESS 45'
+                echo 'GOSSAMER_POINTS cached 123'
+                echo '[Gossamer] 15 cameras'
+                echo '  \(warning)  ' >&2
+                echo '\(warning) with details' >&2
+                printf 'GOSSAMER_ERROR GPU failed' >&2
+                exit \(status)
+                """
+            do {
+                try NativeCapturePipeline.runAlignmentHelper(executable: URL(fileURLWithPath: "/bin/sh"),
+                    arguments: ["-c", script], cancelToken: NativePipelineCancelToken(),
+                    onLog: { log.append($0) }, progress: { progress.append($0) })
+                precondition(status == 0)
+            } catch {
+                precondition(status == 1 && error.localizedDescription == "Metal Alignment exited with status 1")
+            }
+            precondition(progress == [45])
+            precondition(log == ["ALIGNMENT_POINTS cached 123", "[Metal Alignment] 15 cameras",
+                                 "\(warning) with details", "ALIGNMENT_ERROR GPU failed"] + (status == 0 ? [] : [warning]))
+        }
+    }
+
     static func testGossamer() throws {
         var p = PreprocessOptions()
         func uses(_ n: Int, ordered: Bool = false, wide: Bool = false) -> Bool {
@@ -635,6 +667,22 @@ struct PreparationTests {
     }
 
     static func testPresets() {
+        var training = TrainingParams()
+        training.apply(.quick)
+        precondition(training.iterations == 3000 && training.resolution == -2 && training.maxGaussians == 500_000)
+        training.resolution = 2
+        precondition(training.maxGaussians == 0)
+        training.apply(.quick)
+        training.qualityPreset = 2
+        precondition(training.maxGaussians == 0)
+        training.apply(.quick)
+        training.useMCMC = true
+        precondition(training.maxGaussians == 0)
+        training.apply(.standard)
+        precondition(training.resolution == -1 && training.iterations == 15_000 && training.maxGaussians == 0)
+        training.apply(.highQuality)
+        precondition(training.resolution == 1 && training.iterations == 30_000 && training.maxGaussians == 0)
+
         var options = PreprocessOptions()
         precondition(options.imagePreparationPreset == .fast)
         precondition(options.limitVisionPairs && options.limitSIFTFeatures)

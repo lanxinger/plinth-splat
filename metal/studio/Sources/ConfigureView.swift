@@ -321,10 +321,11 @@ struct ConfigureInspectorView: View {
 
     private var imageSizeNote: String {
         switch vm.params.resolution {
-        case 4: return "Fastest preview at quarter resolution."
+        case TrainingParams.previewResolution: return "Up to half size, with the longer edge capped at 1,600 px."
+        case 4: return "Quarter resolution on each axis."
         case 2: return "Balanced speed and detail at half resolution."
         case 1: return "Full native resolution for sharpest results."
-        default: return "Caps longest side at 1600 px automatically."
+        default: return "Caps image width at 1,600 px automatically."
         }
     }
 
@@ -395,6 +396,7 @@ struct ConfigureInspectorView: View {
         let iterStr = vm.params.iterations.formatted()
         let resLabel: String = {
             switch vm.params.resolution {
+            case TrainingParams.previewResolution: return "preview size"
             case 4: return "quarter res"
             case 2: return "half res"
             case 1: return "full res"
@@ -407,7 +409,8 @@ struct ConfigureInspectorView: View {
         let needsAlign = (vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true) && !vm.hasReusableAlignment && !supplied
         let est = estimatedTimeRange(needsAlign: needsAlign)
         let prefix = isCustomized ? "Custom" : vm.params.preset.title
-        return "\(prefix): \(iterStr) iterations at \(resLabel) · \(est)."
+        let limit = vm.params.maxGaussians > 0 ? " · \(vm.params.maxGaussians.formatted()) splat growth limit" : ""
+        return "\(prefix) · \(iterStr) iterations at \(resLabel)\(limit) · \(est)."
     }
 
     private func estimatedTimeRange(needsAlign: Bool) -> String {
@@ -446,10 +449,11 @@ struct ConfigureInspectorView: View {
             gossamerChoice(
                 "Image Size",
                 $vm.params.resolution,
-                [4, 2, 1, -1],
+                [TrainingParams.previewResolution, 4, 2, 1, -1],
                 imageSizeNote
             ) { r in
                 switch r {
+                case TrainingParams.previewResolution: return "Preview"
                 case 4: return "Quarter"
                 case 2: return "Half"
                 case 1: return "Full"
@@ -531,13 +535,13 @@ struct ConfigureInspectorView: View {
                     Toggle("Reuse existing cameras", isOn: $vm.preprocess.reuseReconstruction)
                     gossamerNote("Use a matching reconstruction or a previous solve from this output folder. Turn off to estimate the cameras again.")
                 }
-                gossamerNote("Fast tries Gossamer on 16–256 ordinary photos when its weights are installed. Otherwise it uses COLMAP. Video, turntables and wide-lens rigs keep their dedicated workflows.")
+                gossamerNote("Fast tries \(PoseBackend.alignmentName) on 16–256 ordinary photos when its weights are installed. Otherwise it uses COLMAP. Video, turntables and wide-lens rigs keep their dedicated workflows.")
             }
 
             if vm.preprocess.poseBackend == .gossamer ||
                 (vm.preprocess.poseBackend == .auto && vm.preprocess.imagePreparationPreset == .fast && vm.probe?.isUnposedImages == true) {
                 modelDownloadControl(for: .gossamer)
-                gossamerNote("COLMAP retries automatically if Gossamer fails or the geometry is weak. Coverage requires all photos below 16, all but one for 16–19, and at least 95% for larger sets. A higher minimum always applies.")
+                gossamerNote("COLMAP retries automatically if alignment fails or the geometry is weak. Coverage requires all photos below 16, all but one for 16–19, and at least 95% for larger sets. A higher minimum always applies.")
             }
 
             if vm.preprocess.poseBackend == .vggtmuHybrid {

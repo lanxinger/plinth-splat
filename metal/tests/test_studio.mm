@@ -117,7 +117,14 @@ void test_holdout_and_cancellation(IGSStudioEngine* eng, const fs::path& root) {
 
     error = nil;
     remaining = 100;
+    __block NSUInteger loadedPhotos = 0;
+    cfg.loadProgress = ^(NSUInteger loaded, NSUInteger total) {
+        check(total == 10 && loaded > loadedPhotos && loaded <= total, "Loading progress must advance");
+        loadedPhotos = loaded;
+    };
     check([eng startTrainingWithConfig:cfg error:&error], "Start holdout test");
+    check(loadedPhotos == 10, "Report all loaded photos including holdouts");
+    cfg.loadProgress = nil;
     auto photos = [eng currentViewDiagnostics];
     check(photos.count == 10 && eng.trainViewImagePaths.count == 8, "Include test views only in diagnostics");
     NSInteger camera = 0;

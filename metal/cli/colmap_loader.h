@@ -103,7 +103,7 @@ struct SceneLoadOptions {
     std::string masks_dir;              // "" = auto-detect source_path/masks or mask_path; "none" = disable
     std::string depths_dir;             // "" = auto-detect transforms depth_file_path or source_path/depths; "none" = disable
     float depth_scale = 0.0f;           // 0 = auto (uint16: mm->m or JSON scale; float: meters)
-    int resolution = -1;
+    int resolution = -1; // -2: half size capped at 1600 on the longer edge, -1: auto
     bool eval_split = false;
     bool undistort = true;
     bool native_principal_point = false;  // Keep off-center (cx, cy) natively in projection instead of remapping pinhole images
@@ -116,6 +116,7 @@ struct SceneLoadOptions {
     std::function<bool()> should_cancel;  // Checked between image decodes in Studio.
     uint64_t training_image_budget_bytes = 0;  // 0 = one eighth of physical memory for COLMAP photos.
     uint64_t temporary_disk_reserve_bytes = 10'000'000'000;
+    std::function<void(size_t, size_t)> on_photo_loaded;
 };
 
 struct ColmapScene {
