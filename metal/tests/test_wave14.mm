@@ -493,6 +493,67 @@ void test_resume_rejects_earlier_target_and_wrong_scene(MetalContext& ctx) {
         sess.save_checkpoint(out_dir.string());
     }
 
+    const fs::path iteration = out_dir / "point_cloud/iteration_20";
+    const fs::path ply = iteration / "point_cloud.ply";
+    const fs::path opt = iteration / "optimizer.bin";
+    const fs::path extra = iteration / "notes.txt";
+    std::ofstream(extra) << "preserve";
+    auto bytes = [](const fs::path& path) {
+        std::ifstream f(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), {});
+    };
+    const auto old_ply = bytes(ply), old_opt = bytes(opt);
+    check(old_ply.find("comment igs_checkpoint ") != std::string::npos, "PLY missing checkpoint ID");
+
+    // A failed save must not tear the previous pair or delete unrelated files.
+    {
+        auto sc = load_scene(ctx, (tmp / "ds_a").string(), lo);
+        MetalRasterizer rast(ctx);
+        LiveTrainSession sess(ctx, rast, std::move(sc), cfg, true, true, false, false, 0, "", true, 0);
+        sess.step(20);
+        fs::rename(out_dir / "cameras.json", tmp / "saved.json");
+        fs::create_directory(out_dir / "cameras.json");
+        bool rejected = false;
+        try { sess.save_checkpoint(out_dir.string()); } catch (const std::exception&) { rejected = true; }
+        check(rejected && bytes(ply) == old_ply && bytes(opt) == old_opt, "Failed save changed prior checkpoint");
+        fs::remove(out_dir / "cameras.json");
+        fs::rename(tmp / "saved.json", out_dir / "cameras.json");
+
+        // Even a second save at the same step, count and view signature has a new pair ID.
+        sess.save_checkpoint(out_dir.string());
+        check(bytes(ply) != old_ply && bytes(opt) != old_opt, "Checkpoint identity was reused");
+        fs::rename(opt, tmp / "matching.bin");
+        std::ofstream(opt, std::ios::binary) << old_opt;
+        bool mismatched = false;
+        try {
+            auto next = cfg;
+            next.iterations++;
+            auto other = load_scene(ctx, (tmp / "ds_a").string(), lo);
+            MetalRasterizer r(ctx);
+            LiveTrainSession resume(ctx, r, std::move(other), next, true, true, false, false, 0, out_dir.string());
+        } catch (const std::exception& e) {
+            mismatched = std::string(e.what()).find("mismatched optimizer") != std::string::npos;
+        }
+        check(mismatched, "Accepted same-scene optimizer from another checkpoint");
+        fs::rename(tmp / "matching.bin", opt);
+    }
+
+    {
+        auto next = cfg;
+        next.iterations++;
+        auto split = lo;
+        split.eval_split = true;
+        auto sc = load_scene(ctx, (tmp / "ds_a").string(), split);
+        MetalRasterizer rast(ctx);
+        bool identified_split = false;
+        try {
+            LiveTrainSession sess(ctx, rast, std::move(sc), next, true, true, true, false, 0, out_dir.string());
+        } catch (const std::exception& e) {
+            identified_split = std::string(e.what()).find("Disable --eval") != std::string::npos;
+        }
+        check(identified_split, "Resume did not identify an inconsistent evaluation split");
+    }
+
     // Earlier target must throw.
     bool threw_target = false;
     try {
@@ -519,6 +580,15 @@ void test_resume_rejects_earlier_target_and_wrong_scene(MetalContext& ctx) {
     }
     check(threw_scene, "Expected exception when resuming checkpoint on mismatched dataset");
 
+    {
+        auto sc = load_scene(ctx, (tmp / "ds_a").string(), lo);
+        MetalRasterizer rast(ctx);
+        LiveTrainSession sess(ctx, rast, std::move(sc), cfg, true, true, false, false, 0, "", false, 0);
+        sess.step(20);
+        sess.save_checkpoint(out_dir.string());
+        check(fs::is_regular_file(ply) && !fs::exists(opt), "PLY-only save left a stale optimizer");
+        check(bytes(extra) == "preserve", "Save replaced unrelated iteration files");
+    }
     std::printf("  OK  earlier-target and mismatched-dataset resumes rejected\n");
     fs::remove_all(tmp);
 }

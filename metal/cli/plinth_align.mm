@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 
 #include "metal/cli/plinth_align.h"
+#include "metal/cli/colmap_distortion.h"
 
 #include <algorithm>
 #include <array>
@@ -9,10 +10,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <limits>
 #include <sstream>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -176,7 +175,9 @@ int32_t camera_model_id_from_name(const std::string& name) {
     if (name == "OPENCV") return 4;
     if (name == "OPENCV_FISHEYE") return 5;
     if (name == "FULL_OPENCV") return 6;
-    return 2;
+    if (name == "SIMPLE_RADIAL_FISHEYE") return 8;
+    if (name == "RADIAL_FISHEYE") return 9;
+    return -1;
 }
 
 size_t camera_param_count(int32_t model_id) {
@@ -192,7 +193,7 @@ size_t camera_param_count(int32_t model_id) {
         case 8: return 4;
         case 9: return 5;
         case 10: return 12;
-        default: return 4;
+        default: return 0;
     }
 }
 
@@ -256,6 +257,7 @@ bool read_cameras_any(const fs::path& model_dir, std::unordered_map<int32_t, Cam
             if (!f.read(reinterpret_cast<char*>(&w), 8)) return false;
             if (!f.read(reinterpret_cast<char*>(&h), 8)) return false;
             const size_t np = camera_param_count(mid);
+            if (!np) return false;
             std::vector<double> ps(np, 0.0);
             if (!f.read(reinterpret_cast<char*>(ps.data()), static_cast<std::streamsize>(np * sizeof(double)))) return false;
             out[cid] = CamRec{mid, w, h, std::move(ps)};
@@ -337,23 +339,36 @@ bool read_images_any(const fs::path& model_dir, bool& is_bin, std::vector<ImgRec
     return false;
 }
 
-void extract_observed_point_ids(const ImgRec& r, bool is_bin, std::unordered_set<uint64_t>& out) {
-    out.clear();
+struct Observation {
+    Vec3 point;
+    double u, v;
+};
+
+std::vector<Observation> read_observations(
+    const ImgRec& r, bool is_bin, const std::unordered_map<uint64_t, Vec3>& points) {
+    std::vector<Observation> out;
+    const auto append = [&](int64_t id, double u, double v) {
+        if (id < 0 || !std::isfinite(u) || !std::isfinite(v)) return;
+        auto it = points.find(static_cast<uint64_t>(id));
+        if (it != points.end()) out.push_back({it->second, u, v});
+    };
     if (is_bin) {
         const size_t n = r.pts_blob.size() / 24u;
         for (size_t i = 0; i < n; ++i) {
-            uint64_t pid = 0;
-            std::memcpy(&pid, r.pts_blob.data() + i * 24u + 16u, 8);
-            if (pid != std::numeric_limits<uint64_t>::max()) out.insert(pid);
+            const auto* p = r.pts_blob.data() + i * 24u;
+            double xy[2];
+            int64_t pid;
+            std::memcpy(xy, p, sizeof(xy));
+            std::memcpy(&pid, p + 16, sizeof(pid));
+            append(pid, xy[0], xy[1]);
         }
     } else if (!r.pts_line.empty()) {
         std::istringstream iss(r.pts_line);
         double x = 0.0, y = 0.0;
         int64_t pid = -1;
-        while (iss >> x >> y >> pid) {
-            if (pid >= 0) out.insert(static_cast<uint64_t>(pid));
-        }
+        while (iss >> x >> y >> pid) append(pid, x, y);
     }
+    return out;
 }
 
 bool read_points3d_any(const fs::path& model_dir, bool& is_bin, bool& exists, std::vector<Pt3DRec>& out) {
@@ -686,13 +701,11 @@ PlinthAlignResult align_colmap_with_plinth_meta(
             std::vector<size_t> sampled;
             for (size_t i = 0; i < metric_idx.size() && sampled.size() < 48u; i += step) sampled.push_back(metric_idx[i]);
 
-            std::vector<std::unordered_set<uint64_t>> obs_sets(sampled.size());
+            std::vector<std::vector<Observation>> tracks;
             bool use_tracks = false;
-            for (size_t s = 0; s < sampled.size(); ++s) {
-                extract_observed_point_ids(images[sampled[s]], img_is_bin, obs_sets[s]);
-                for (uint64_t pid : obs_sets[s]) {
-                    if (pt_by_id.count(pid)) { use_tracks = true; break; }
-                }
+            for (size_t idx : sampled) {
+                tracks.push_back(read_observations(images[idx], img_is_bin, pt_by_id));
+                if (!tracks.back().empty()) use_tracks = true;
             }
 
             std::vector<double> ratios;
@@ -701,12 +714,7 @@ PlinthAlignResult align_colmap_with_plinth_meta(
                 auto cit = cams.find(rec.camera_id);
                 if (cit == cams.end()) continue;
                 const auto& cam = cit->second;
-                if (cam.params.size() < 3) continue;
-                const bool two_focal = (cam.model_id == 1 || cam.model_id == 4 || cam.model_id == 5 || cam.model_id == 6);
-                const double fx = cam.params[0];
-                const double fy = two_focal ? cam.params[1] : cam.params[0];
-                const double cx = two_focal ? cam.params[2] : cam.params[1];
-                const double cy = two_focal ? cam.params[3] : cam.params[2];
+                if (!cam.width || !cam.height || (use_tracks && tracks[s].empty())) continue;
 
                 NSDictionary* entry = lookup_entry(rec.name);
                 NSString* dn = entry[@"depth_name"];
@@ -714,25 +722,22 @@ PlinthAlignResult align_colmap_with_plinth_meta(
                 uint32_t dw = 0, dh = 0;
                 std::vector<float> depth;
                 if (!read_npy_f32_2d(dep_dir / dname, dw, dh, depth)) continue;
-                const double sx = double(dw) / double(std::max<uint64_t>(1, cam.width));
-                const double sy = double(dh) / double(std::max<uint64_t>(1, cam.height));
+                const double sx = double(dw) / double(cam.width);
+                const double sy = double(dh) / double(cam.height);
                 const Mat3 R_wc = quat_wxyz_to_mat3(rec.qw, rec.qx, rec.qy, rec.qz);
 
-                auto sample_pt = [&](const Vec3& pw, std::unordered_map<uint64_t, std::pair<double, double>>& zbuf) {
-                    const Vec3 pc = mat3_vec(R_wc, pw);
-                    const double zc = pc[2] + rec.tz;
-                    if (zc <= 0.05) return;
-                    const double xc = pc[0] + rec.tx;
-                    const double yc = pc[1] + rec.ty;
-                    const int px = static_cast<int>((fx * xc / zc + cx) * sx);
-                    const int py = static_cast<int>((fy * yc / zc + cy) * sy);
-                    if (px < 0 || py < 0 || px >= static_cast<int>(dw) || py >= static_cast<int>(dh)) return;
-                    const float d_m = depth[size_t(py) * dw + size_t(px)];
+                std::unordered_map<size_t, std::pair<double, double>> zbuf;
+                auto sample = [&](double u, double v, double zc) {
+                    // COLMAP coordinates start at the outer pixel edge (first center at 0.5).
+                    u *= sx;
+                    v *= sy;
+                    if (!(u >= 0 && u < dw && v >= 0 && v < dh && zc > 0.05 && std::isfinite(zc))) return;
+                    const size_t key = size_t(v) * dw + size_t(u);
+                    const float d_m = depth[key];
                     if (!std::isfinite(d_m) || d_m <= 0.05f || d_m >= 50.0f) return;
                     if (use_tracks) {
                         ratios.push_back(double(d_m) / zc);
                     } else {
-                        const uint64_t key = (uint64_t(py) << 32) | uint32_t(px);
                         auto it = zbuf.find(key);
                         if (it == zbuf.end() || zc < it->second.first) {
                             zbuf[key] = {zc, double(d_m) / zc};
@@ -740,14 +745,29 @@ PlinthAlignResult align_colmap_with_plinth_meta(
                     }
                 };
 
-                std::unordered_map<uint64_t, std::pair<double, double>> zbuf;
                 if (use_tracks) {
-                    for (uint64_t pid : obs_sets[s]) {
-                        auto pit = pt_by_id.find(pid);
-                        if (pit != pt_by_id.end()) sample_pt(pit->second, zbuf);
+                    // Measurements already include lens distortion and reprojection residuals.
+                    for (const auto& obs : tracks[s]) {
+                        sample(obs.u, obs.v, mat3_vec(R_wc, obs.point)[2] + rec.tz);
                     }
                 } else {
-                    for (const auto& pt : pts3d) sample_pt(Vec3{pt.x, pt.y, pt.z}, zbuf);
+                    // Only project camera models supported by the training loader.
+                    const auto mid = cam.model_id;
+                    if (mid < 0 || mid == 7 || mid > 9 || cam.params.size() != camera_param_count(mid)) continue;
+                    const bool two_focal = mid == 1 || mid == 4 || mid == 5 || mid == 6;
+                    const size_t principal = two_focal ? 2 : 1;
+                    const double fx = cam.params[0], fy = two_focal ? cam.params[1] : fx;
+                    const double cx = cam.params[principal], cy = cam.params[principal + 1];
+                    std::array<double, 8> distortion{};
+                    std::copy(cam.params.begin() + principal + 2, cam.params.end(), distortion.begin());
+                    for (const auto& pt : pts3d) {
+                        const Vec3 pc = mat3_vec(R_wc, Vec3{pt.x, pt.y, pt.z});
+                        const double z = pc[2] + rec.tz;
+                        if (!(z > 0.05)) continue;
+                        double xd, yd;
+                        distort_normalized(mid, distortion, (pc[0] + rec.tx) / z, (pc[1] + rec.ty) / z, xd, yd);
+                        sample(fx * xd + cx, fy * yd + cy, z);
+                    }
                     for (const auto& kv : zbuf) ratios.push_back(kv.second.second);
                 }
             }

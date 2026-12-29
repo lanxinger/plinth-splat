@@ -85,6 +85,7 @@ add_library(instantgs_metal STATIC
     metal/training/metal_structure_tensor.mm
     metal/training/metal_densification.mm
     metal/training/live_train_session.mm
+    metal/training/checkpoint.mm
     metal/training/ppisp_state.mm
     metal/cli/colmap_loader.mm
     metal/cli/heic_capture.mm
@@ -296,18 +297,6 @@ if(INSTANTGS_BUILD_TESTS)
         "-framework CoreVideo"
     )
 
-    # Wave 20 verification executable (ColmapSparse built-in Metal SfM + desktop colmap-metal global_mapper).
-    add_executable(instantgs-metal-wave20-test
-        metal/tests/test_wave20.mm
-    )
-    target_compile_options(instantgs-metal-wave20-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
-    target_link_libraries(instantgs-metal-wave20-test PRIVATE
-        instantgs_metal
-        "-framework ImageIO"
-        "-framework CoreGraphics"
-        "-framework UniformTypeIdentifiers"
-    )
-
     foreach(_t
         instantgs-metal-test
         instantgs-metal-sh4-test
@@ -327,7 +316,6 @@ if(INSTANTGS_BUILD_TESTS)
         instantgs-metal-wave16-test
         instantgs-metal-wave17-test
         instantgs-metal-wave19-test
-        instantgs-metal-wave20-test
     )
         add_test(NAME "${_t}" COMMAND "${_t}" WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     endforeach()
@@ -456,6 +444,24 @@ if(INSTANTGS_BUILD_CLI)
             "-framework UniformTypeIdentifiers"
         )
         target_link_libraries(instantgs-sfm-metal PRIVATE ${_sfm_libraries})
+        if(INSTANTGS_BUILD_TESTS)
+            # Wave 20 verification executable (ColmapSparse built-in Metal SfM + desktop colmap-metal global_mapper).
+            add_executable(instantgs-metal-wave20-test
+                metal/tests/test_wave20.mm
+            )
+            target_compile_options(instantgs-metal-wave20-test PRIVATE -O3 -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+            target_link_libraries(instantgs-metal-wave20-test PRIVATE
+                instantgs_metal
+                "-framework ImageIO"
+                "-framework CoreGraphics"
+                "-framework UniformTypeIdentifiers"
+            )
+            add_dependencies(instantgs-metal-wave20-test instantgs-sfm-metal)
+            add_test(NAME instantgs-metal-wave20-test
+                COMMAND instantgs-metal-wave20-test "$<TARGET_FILE:instantgs-sfm-metal>"
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+            set_tests_properties(instantgs-metal-wave20-test PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
         if(INSTANTGS_BUILD_TESTS AND TARGET instantgs_colmap_bridge)
             add_executable(instantgs-sfm-matching-test metal/tests/test_sfm_matching.mm)
             target_compile_options(instantgs-sfm-matching-test PRIVATE -fobjc-arc)

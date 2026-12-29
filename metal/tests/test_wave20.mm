@@ -69,7 +69,7 @@ int run_cmd(const std::string& cmd) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     @autoreleasepool {
         const fs::path tmp = fs::temp_directory_path() / "instantgs_wave20_test";
         std::error_code ec;
@@ -77,16 +77,21 @@ int main() {
         fs::create_directories(tmp, ec);
 
         try {
-            const fs::path sfm_bin = fs::current_path() / "build" / "instantgs-sfm-metal";
-            const fs::path py_bin = fs::current_path() / "build" / "venv" / "bin" / "python";
+            const fs::path sfm_bin = argc > 1 ? fs::path(argv[1])
+                : fs::absolute(argv[0]).parent_path() / "instantgs-sfm-metal";
+            const auto venv_python = fs::current_path() / "build" / "venv" / "bin" / "python";
+            const fs::path py_bin = fs::is_regular_file(venv_python) ? venv_python : fs::path("python3");
             const fs::path c2s = fs::current_path() / "metal" / "scripts" / "capture_to_splat.py";
-            const fs::path colmap_metal_bin = "/Users/markus/GIT/colmap-metal/build-mac/mvs-ON/src/colmap/exe/colmap";
+            const char* colmap_env = std::getenv("COLMAP_BIN");
+            const fs::path colmap_metal_bin = colmap_env ? colmap_env : "";
 
             const auto truck_imgs = collect_truck_images(12);
-            check(fs::is_regular_file(sfm_bin), "build/instantgs-sfm-metal must be built");
+            check(fs::is_regular_file(sfm_bin), "Missing SfM executable: " + sfm_bin.string());
+            setenv("INSTANTGS_SFM_METAL_BIN", sfm_bin.c_str(), 1);
             if (truck_imgs.size() < 12) {
                 std::printf("SKIP: build/datasets/truck/images not available (%zu found)\n", truck_imgs.size());
-                return 0;
+                fs::remove_all(tmp, ec);
+                return 77;
             }
 
             // Copy 12 real sequential truck images into a clean unposed directory.
@@ -157,13 +162,13 @@ int main() {
 
             // --- Test 3: Desktop colmap-metal CLI (Metal SIFT + global_mapper) ---
             std::printf("[3/4] Testing desktop colmap-metal CLI (global_mapper)...\n");
-            if (fs::is_regular_file(colmap_metal_bin)) {
+            if (!colmap_metal_bin.empty()) {
+                check(fs::is_regular_file(colmap_metal_bin), "COLMAP_BIN is not a file");
                 const fs::path cm_out = tmp / "c2s_cm_out";
                 const auto t1 = std::chrono::steady_clock::now();
                 const std::string cmd3 = "\"" + py_bin.string() + "\" \"" + c2s.string() + "\" \"" +
                                          img_dir.string() + "\" -o \"" + cm_out.string() +
-                                         "\" --prepare-only --pose-backend colmap-metal --colmap-bin \"" +
-                                         colmap_metal_bin.string() + "\" --mono-depth off --camera-model SIMPLE_RADIAL";
+                                         "\" --prepare-only --pose-backend colmap-metal --mono-depth off --camera-model SIMPLE_RADIAL";
                 check(run_cmd(cmd3) == 0, "capture_to_splat colmap-metal failed");
                 const double cm_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
                 NSData* cmjd = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:(cm_out / "_prepared_dataset.json").c_str()]];
@@ -171,10 +176,12 @@ int main() {
                 const std::string kind = [cmjo[@"capture_kind"] UTF8String];
                 std::printf("  PASS: %s registered %ld/12 views in %.2fs (vs ColmapSparse %.2fs)\n",
                             kind.c_str(), (long)[cmjo[@"registered_views"] integerValue], cm_s, cs_s);
-                check(kind.find("COLMAP-Metal-Global") != std::string::npos, "expected COLMAP-Metal-Global backend");
+                // Some desktop builds do not advertise Metal in the version banner.
+                check(kind.find("COLMAP-Metal-Global") != std::string::npos ||
+                      kind.find("COLMAP-Global") != std::string::npos, "expected desktop global_mapper backend");
                 check([cmjo[@"registered_views"] integerValue] >= 10, "expected >= 10/12 views from global_mapper");
             } else {
-                std::printf("  SKIP: local colmap-metal binary not found\n");
+                std::printf("  SKIP: set COLMAP_BIN to exercise the optional desktop global_mapper\n");
             }
 
             // --- Test 4: CLI help & error guards ---

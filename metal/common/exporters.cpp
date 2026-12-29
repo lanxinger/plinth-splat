@@ -538,7 +538,7 @@ float ply_read_as_float(const uint8_t* ptr, const std::string& t) {
 
 }  // namespace
 
-void export_ply(const std::string& path, const ExportGaussianData& d) {
+void export_ply(const std::string& path, const ExportGaussianData& d, const std::string& checkpoint_id) {
     const uint32_t P = d.count;
     const auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent);
@@ -552,8 +552,9 @@ void export_ply(const std::string& path, const ExportGaussianData& d) {
     const uint32_t rest_vals = 3u * sh_dim;
 
     f << "ply\n"
-      << "format binary_little_endian 1.0\n"
-      << "element vertex " << P << "\n"
+      << "format binary_little_endian 1.0\n";
+    if (!checkpoint_id.empty()) f << "comment igs_checkpoint " << checkpoint_id << "\n";
+    f << "element vertex " << P << "\n"
       << "property float x\nproperty float y\nproperty float z\n"
       << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
     for (uint32_t i = 0; i < rest_vals; ++i) f << "property float f_rest_" << i << "\n";
@@ -576,10 +577,13 @@ void export_ply(const std::string& path, const ExportGaussianData& d) {
         f.write(reinterpret_cast<const char*>(d.scales_raw + 3u * i), 3u * sizeof(float));
         f.write(reinterpret_cast<const char*>(d.rotations + 4u * i), 4u * sizeof(float));
     }
+    f.close();
     if (!f) throw std::runtime_error("Failed while writing PLY: " + path);
 }
 
-void load_ply_gaussians(const std::string& path, OwnedGaussianData& out) {
+void load_ply_gaussians(const std::string& path, OwnedGaussianData& out,
+                        std::string* checkpoint_id) {
+    if (checkpoint_id) checkpoint_id->clear();
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("Failed to open PLY for reading: " + path);
 
@@ -607,6 +611,12 @@ void load_ply_gaussians(const std::string& path, OwnedGaussianData& out) {
             iss >> fmt;
             binary_le = (fmt == "binary_little_endian");
             if (!binary_le) throw std::runtime_error("Only binary_little_endian PLY supported: " + path);
+        } else if (kw == "comment" && checkpoint_id) {
+            std::string key;
+            if (iss >> key && key == "igs_checkpoint") {
+                if (!checkpoint_id->empty() || !(iss >> *checkpoint_id))
+                    throw std::runtime_error("Invalid PLY checkpoint identifier: " + path);
+            }
         } else if (kw == "element") {
             PlyElem elem;
             iss >> elem.name >> elem.count;
@@ -852,7 +862,7 @@ bool resolve_resume_checkpoint(
         out_ply_path = p.string();
         out_iteration = parse_iteration_from_path(p.parent_path());
         const fs::path opt = p.parent_path() / "optimizer.bin";
-        if (fs::is_regular_file(opt)) out_optimizer_path = opt.string();
+        if (p.filename() == "point_cloud.ply" && fs::is_regular_file(opt)) out_optimizer_path = opt.string();
         return true;
     }
     if (!fs::is_directory(p)) return false;

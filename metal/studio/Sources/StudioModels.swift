@@ -544,6 +544,14 @@ struct ExportJobSelection {
     var exportMP4: Bool = false
     var mp4Resolution: Int = 720
     var mp4Seconds: Int = 4
+
+    // Include files that can be replaced or invalidated even if a different
+    // iteration was last saved here, or resume saving has been turned off.
+    static func checkpointTargets(in folder: URL, iteration: UInt32) -> [URL] {
+        let step = folder.appendingPathComponent("point_cloud/iteration_\(iteration)", isDirectory: true)
+        return ["config.json", "cameras.json", "input.ply"].map { folder.appendingPathComponent($0) }
+            + ["point_cloud.ply", "optimizer.bin"].map { step.appendingPathComponent($0) }
+    }
 }
 
 struct BatchQueueItem: Identifiable {

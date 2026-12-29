@@ -226,6 +226,13 @@ void MetalRasterizer::set_sh_degree(uint32_t deg) {
     if (deg > IGS_SH_MAX_DEGREE || igs_sh_dim(deg) > sh_stride_) {
         throw std::invalid_argument("SH degree exceeds the allocated coefficient layout");
     }
+    // A degree-zero scene uploaded without higher bands has only a dummy binding.
+    // Allocate zero coefficients if its caller subsequently enables a higher band.
+    if (deg > 0 && count_ && !sh_rest_is_float_ && !sh_rest_q_.valid()) {
+        const size_t bytes = whole_exponent_blocks(count_) * igs_sh_rows(sh_stride_);
+        sh_rest_q_.resize(ctx_.mtl_device(), bytes);
+        std::memset(sh_rest_q_.data(), 0, bytes);
+    }
     sh_degree_ = deg;
 }
 
@@ -241,6 +248,7 @@ void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
     }
     flush_pending_texture();
     ++forward_generation_;
+    ++scene_generation_;
     count_ = scene.count;
     sh_degree_ = scene.sh_degree;
     sh_stride_ = stride;
@@ -307,9 +315,14 @@ void MetalRasterizer::upload_gaussians(const GaussianScene& scene) {
     } else {
         sh_rest_is_float_ = false;
         sh_rest_f_ = MetalBuffer{};
-        // Allocate dummy zero buffer so shader bindings are always valid.
-        sh_rest_q_.resize(dev, packed_bytes);
-        std::memset(sh_rest_q_.data(), 0, packed_bytes);
+        // Degree-zero shaders never read the higher bands. Dispatch already
+        // binds the DC or compact geometry buffer when no packed buffer exists.
+        if (sh_degree_ == 0) {
+            sh_rest_q_ = MetalBuffer{};
+        } else {
+            sh_rest_q_.resize(dev, packed_bytes);
+            std::memset(sh_rest_q_.data(), 0, packed_bytes);
+        }
     }
 
     projected_.reserve(dev, P * sizeof(Mean2DConicOpacity));
@@ -346,6 +359,7 @@ void MetalRasterizer::bind_external_gaussians(
     sh_stride_ = stride;
     compact_box_mult_ = compact_box_mult;
     if (count == 0u) {
+        ++scene_generation_;
         count_ = 0u;
         has_filter_3d_ = false;
         sh_rest_f_ = MetalBuffer{};
@@ -366,6 +380,8 @@ void MetalRasterizer::bind_external_gaussians(
         && (opacities_.byte_offset() == opacities.byte_offset)
         && (sh_dc_.mtl_buffer() == reinterpret_cast<void*>(sh_dc.mtl_buffer_ptr))
         && (sh_dc_.byte_offset() == sh_dc.byte_offset);
+    const bool same_rest = sh_rest_f_.mtl_buffer() == reinterpret_cast<void*>(sh_rest_f.mtl_buffer_ptr)
+        && sh_rest_f_.byte_offset() == sh_rest_f.byte_offset;
 
     void* dev = ctx_.mtl_device();
     const size_t P = static_cast<size_t>(count);
@@ -398,6 +414,7 @@ void MetalRasterizer::bind_external_gaussians(
         if (sh_rest_q_.data()) std::memset(sh_rest_q_.data(), 0, min_bytes);
     }
 
+    if (!same_scene || !same_rest) ++scene_generation_;
     if (same_scene) {
         count_ = count;
         last_sorted_vals_ = nullptr;
@@ -2729,6 +2746,11 @@ void MetalRasterizer::switch_to_quantized_sh_rest() {
 }
 
 void MetalRasterizer::switch_to_float_sh_rest() {
+    if (!sh_rest_f_.valid() && sh_rest_q_.valid() && count_ > 0) {
+        std::vector<float> decoded;
+        decode_sh_rest(sh_rest_q_.data_as<int8_t>(), sh_rest_q_.size_bytes(), count_, decoded);
+        sh_rest_f_.upload(ctx_.mtl_device(), decoded.data(), decoded.size() * sizeof(float));
+    }
     if (sh_rest_f_.valid()) {
         sh_rest_is_float_ = true;
     }

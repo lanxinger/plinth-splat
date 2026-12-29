@@ -7,6 +7,7 @@
 #include "metal/runtime/metal_context.h"
 #include "metal/training/camera_pose_optimizer.h"
 #include "metal/training/metal_densification.h"
+#include "metal/training/checkpoint.h"
 #include "metal/training/metal_knn.h"
 #include "metal/training/metal_structure_tensor.h"
 #include "metal/training/metal_trainer.h"
@@ -138,7 +139,8 @@ int main(int argc, char** argv) {
                 return argv[i];
             };
             if (a == "-h" || a == "--help") {
-                std::cout << kUsage << "\n";
+                std::cout << kUsage << "\n"
+                          << "--max_gaussians and --mcmc_cap limit growth. Larger initial and resumed clouds are preserved.\n";
                 return 0;
             } else if (a == "-s" || a == "--source_path") {
                 source_path = next();
@@ -453,7 +455,7 @@ int main(int argc, char** argv) {
             igs_metal::compute_structure_tensor_map(ctx, img_buf, vw, vh, st_maps[lvl][vi], mask_buf);
         };
 
-        std::string res_ply, res_opt;
+        std::string res_ply, res_opt, checkpoint_id;
         uint32_t res_iter = 0u;
         float res_cbm = cfg.compact_box_mult;
         uint32_t res_sh = 0u;
@@ -462,7 +464,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("Could not locate point_cloud.ply in --resume path: " + resume_path);
             }
             igs_metal::OwnedGaussianData loaded;
-            igs_metal::load_ply_gaussians(res_ply, loaded);
+            igs_metal::load_ply_gaussians(res_ply, loaded, &checkpoint_id);
             if (loaded.count == 0u) {
                 throw std::runtime_error("Resume PLY contains 0 Gaussians: " + res_ply);
             }
@@ -510,6 +512,14 @@ int main(int argc, char** argv) {
             gs.sh_dc = dc.data();
             gs.sh_rest_f = rest.data();
             rast.upload_gaussians(gs);
+        }
+
+        const uint32_t growth_limit = cfg.use_mcmc ? cfg.mcmc_cap : cfg.max_gaussians;
+        if (rast.gaussian_count() > growth_limit) {
+            std::fprintf(stderr,
+                         "Keeping all %u starting Gaussians. %s %u limits growth only. "
+                         "The final count may exceed this limit.\n",
+                         rast.gaussian_count(), cfg.use_mcmc ? "--mcmc_cap" : "--max_gaussians", growth_limit);
         }
 
         igs_metal::MetalTrainer trainer(ctx, rast);
@@ -571,7 +581,8 @@ int main(int argc, char** argv) {
             // Restore moments, raw unbaked scales/opacities (IGSR), and refined camera poses (IGSP)
             // BEFORE building all_train_cams, calling recompute_3d_filter(), or initializing pose_opt.
             if (!res_opt.empty()) {
-                loaded_opt = trainer.load_optimizer_state(res_opt, &res_cbm, &res_sh, &scene.train_views, &scene.train_views);
+                loaded_opt = trainer.load_optimizer_state(res_opt, &res_cbm, &res_sh, &scene.train_views, &scene.train_views,
+                                                          checkpoint_id, load_opts.eval_split);
                 if (!loaded_opt) {
                     throw std::runtime_error("Corrupt, truncated, or mismatched optimizer checkpoint: " + res_opt);
                 }
@@ -618,7 +629,7 @@ int main(int argc, char** argv) {
 
         const auto t_init = std::chrono::steady_clock::now();
         std::mt19937 rng(42u + res_iter * 2654435761u);
-        std::uniform_int_distribution<size_t> view_dist(0, scene.train_views.size() - 1);
+        igs_metal::TrainingViewSampler sampler(cfg.use_mcmc);
         std::uniform_real_distribution<float> bg_jitter(-1.0f, 1.0f);
 
         uint32_t quarter_end = 0u, half_end = 0u;
@@ -742,10 +753,10 @@ int main(int argc, char** argv) {
 
             igs_metal::BatchOptions opts{};
             const bool use_depth_iter = (cfg.lambda_depth > 0.0f && scene.depth_view_count > 0u);
-            const bool record_freq = (iter <= cfg.densify_until_iter && iter % cfg.freq_stats_interval == 0);
+            const bool record_freq = (!cfg.use_mcmc && iter <= cfg.densify_until_iter && iter % cfg.freq_stats_interval == 0);
             if (record_freq) trainer.flush_async();
             for (uint32_t b = 0; b < B; ++b) {
-                const size_t vi = view_dist(rng);
+                const size_t vi = sampler.next(rng, scene.train_views.size(), lvl);
                 const auto& v = scene.train_views[vi];
                 batch_ids.push_back(vi);
                 view_ids_u32.push_back(static_cast<uint32_t>(vi));
@@ -824,7 +835,7 @@ int main(int argc, char** argv) {
                     bg_iter[k] = std::clamp(bg[k] + bg_jitter(rng) * cfg.bg_noise, 0.0f, 1.0f);
                 }
             }
-            if (lvl == 0 && iter < cfg.iterations) img_cache.prefetch_next_batch(scene, rng, B);
+            if (lvl == 0 && iter < cfg.iterations) img_cache.prefetch_next_batch(scene, rng, B, sampler);
             const auto res = trainer.train_batch_step_ex(
                 batch_cams, batch_targets, batch_w, batch_h, bg_iter, loss_cfg, ac, opts);
 
@@ -862,7 +873,7 @@ int main(int argc, char** argv) {
             if (cfg.use_mcmc) {
                 if (in_density && iter % cfg.mcmc_interval == 0) {
                     trainer.flush_async();
-                    const auto ds = density.run_mcmc_step(cfg, iter * 7919u + 13u);
+                    const auto ds = density.run_mcmc_step(cfg, iter * 7919u + 13u, &scene);
                     if (ds.cloned) { density.reorder_morton(); topology_changed = true; }
                 }
                 if (iter <= cfg.densify_until_iter && cfg.mcmc_noise_lr > 0.0f) {
@@ -977,15 +988,14 @@ int main(int argc, char** argv) {
             }
         }
 
-        igs_metal::save_instantgs_metadata(model_path, scene, rast.compact_box_mult(), cfg.white_background, load_opts.eval_split);
+        igs_metal::save_training_checkpoint(model_path, cfg.iterations, trainer, scene, cfg,
+                                            rast.compact_box_mult(), load_opts.eval_split, save_resume);
         const std::string iter_dir = model_path + "/point_cloud/iteration_" + std::to_string(cfg.iterations);
         const std::string ply_out = iter_dir + "/point_cloud.ply";
-        trainer.export_ply(ply_out);
         const double ply_mb = double(std::filesystem::file_size(ply_out)) / (1024.0 * 1024.0);
         std::printf("Saved checkpoint to %s (%.2f MB)\n", ply_out.c_str(), ply_mb);
         if (save_resume) {
             const std::string opt_out = iter_dir + "/optimizer.bin";
-            trainer.save_optimizer_state(opt_out, (cfg.opt_poses || cfg.opt_pp) ? &scene.train_views : nullptr, &scene.train_views);
             const double opt_mb = double(std::filesystem::file_size(opt_out)) / (1024.0 * 1024.0);
             std::printf("Saved optimizer state to %s (%.2f MB)\n", opt_out.c_str(), opt_mb);
         }
@@ -995,52 +1005,7 @@ int main(int argc, char** argv) {
         if (use_decimated && (!export_splat_path.empty() || !export_spz_path.empty() || !export_sog_path.empty())) {
             const auto t_d0 = std::chrono::steady_clock::now();
             const uint32_t P = rast.gaussian_count();
-            const bool has_f3d = rast.has_filter_3d();
-            const bool is_2dgs = rast.is_2dgs();
-            std::vector<float> sc_baked, op_baked;
-            if (has_f3d || is_2dgs) {
-                const float* sc_raw = rast.scales_raw_buf().data_as<float>();
-                const float* op_raw = rast.opacities_buf().data_as<float>();
-                const float* f3d = has_f3d ? rast.filter_3d_var_buf().data_as<float>() : nullptr;
-                sc_baked.resize(size_t(P) * 3u);
-                if (has_f3d) op_baked.resize(P);
-                for (uint32_t i = 0; i < P; ++i) {
-                    const float s3d_sq = has_f3d ? std::max(f3d[i], 0.0f) : 0.0f;
-                    float c3d = 1.0f;
-                    const uint32_t n_axes = is_2dgs ? 2u : 3u;
-                    for (uint32_t k = 0; k < n_axes; ++k) {
-                        const float sr = std::exp(sc_raw[3u * i + k]);
-                        if (has_f3d && s3d_sq > 0.0f) {
-                            const float se = std::sqrt(sr * sr + s3d_sq);
-                            sc_baked[3u * i + k] = std::log(std::max(se, 1.0e-12f));
-                            c3d *= (sr / se);
-                        } else {
-                            sc_baked[3u * i + k] = sc_raw[3u * i + k];
-                        }
-                    }
-                    if (is_2dgs) {
-                        sc_baked[3u * i + 2u] = std::min(
-                            -12.0f, std::min(sc_baked[3u * i + 0u], sc_baked[3u * i + 1u]) - 6.0f);
-                    }
-                    if (has_f3d) {
-                        const float sig = 1.0f / (1.0f + std::exp(-op_raw[i]));
-                        const float sig_b = std::clamp(sig * c3d, 1.0e-6f, 1.0f - 1.0e-6f);
-                        op_baked[i] = std::log(sig_b / (1.0f - sig_b));
-                    }
-                }
-            }
-            igs_metal::ExportGaussianData src{};
-            src.count = P;
-            src.sh_degree = rast.sh_degree();
-            src.means3D = rast.means3D_buf().data_as<float>();
-            src.scales_raw = sc_baked.empty() ? rast.scales_raw_buf().data_as<float>() : sc_baked.data();
-            src.rotations = rast.rotations_buf().data_as<float>();
-            src.opacities = op_baked.empty() ? rast.opacities_buf().data_as<float>() : op_baked.data();
-            src.sh_dc = rast.sh_dc_buf().data_as<float>();
-            std::vector<float> rest_snapshot;
-            src.sh_rest_f = rast.export_sh_rest(rest_snapshot);
-            src.model = cfg.use_2dgs ? "2dgs" : (cfg.use_mip_splatting ? "antialiased" : "");
-            igs_metal::decimate_gaussians(src, decimate_count, decimated_data, &ctx);
+            trainer.decimate_for_export(decimate_count, decimated_data);
             size_t over_unity = 0;
             for (float a : decimated_data.opacity_linear) {
                 if (a > 1.0f) ++over_unity;
@@ -1057,7 +1022,7 @@ int main(int argc, char** argv) {
             decimated_view.model = decimated_data.model;
             const double d_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_d0).count();
             std::printf("Decimated Gaussians: %u -> %u (over-unity A>1: %zu) in %.2fs\n",
-                        src.count, decimated_data.count, over_unity, d_s);
+                        P, decimated_data.count, over_unity, d_s);
         }
 
         if (!export_splat_path.empty()) {

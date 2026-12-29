@@ -206,6 +206,35 @@ void test_1_bilagrid_fd_and_vignetting(MetalContext& ctx) {
                 cos_pix, cos_grid, l0, lf);
 }
 
+void test_normal_loss_scale_invariance(MetalContext& ctx) {
+    constexpr uint32_t W = 37, H = 25, N = W*H;
+    std::vector<float> normals(3*N), depth(N), trans(N, .05f);
+    std::fill_n(normals.data(), N, .6f);
+    std::fill_n(normals.data() + 2*N, N, -.8f);
+    // Exclude one row of zero-length normals from both the loss and its divisor.
+    for (uint32_t x = 0; x < W; ++x) normals[W+x] = normals[2*N+W+x] = 0.f;
+    constexpr uint32_t valid = (W-2)*(H-3);
+    MetalBuffer n, d, t, gn, gd;
+    n.upload(ctx.mtl_device(), normals.data(), normals.size()*sizeof(float));
+    t.upload(ctx.mtl_device(), trans.data(), trans.size()*sizeof(float));
+    MetalRasterizer rast(ctx);
+    MetalTrainer tr(ctx, rast);
+    CameraParams cam{};
+    for (float focal : {1000.f, 2000.f}) {
+        cam.tan_fovx = W / (2.f * focal);
+        cam.tan_fovy = H / (2.f * focal);
+        for (float z : {.4f, .6f, 1.2f}) {
+            std::fill(depth.begin(), depth.end(), z);
+            d.upload(ctx.mtl_device(), depth.data(), depth.size()*sizeof(float));
+            const float loss = tr.compute_normal_consistency_loss(n, d, t, cam, W, H, 1.f, gn, gd);
+            check(std::abs(loss - .2f) < 1e-4f, "normal loss changed with depth or focal length");
+            check(std::abs(gn.data_as<float>()[N/2]*valid - .48f) < 1e-4f,
+                  "normal gradient vanished or was divided by the wrong count");
+            check(gn.data_as<float>()[W+1] == 0.f, "invalid normal received a gradient");
+        }
+    }
+}
+
 // --- Test 2: 2DGS (scales.z grad == 0) + rotated normal convention + Depth-Normal Consistency FD ---
 void test_2_2dgs_and_normal_consistency_fd(MetalContext& ctx) {
     // 2a. Explicit 45-degree Y-rotation check: covariance normal is row 2 of R = (R0.z, R1.z, R2.z).
@@ -1128,6 +1157,7 @@ int main() {
         std::printf("InstantGS Metal 4.1 Wave 8 Test Suite on %s\n\n", ctx.device_name().c_str());
         test_1_bilagrid_fd_and_vignetting(ctx);
         test_2_2dgs_and_normal_consistency_fd(ctx);
+        test_normal_loss_scale_invariance(ctx);
         test_3_tsdf_mesh_and_usdz(ctx);
         test_4_temporal_gbuffer_motion(ctx);
         test_5_2dgs_export_parity(ctx);

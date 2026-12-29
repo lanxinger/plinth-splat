@@ -399,15 +399,27 @@ enum NativeCapturePipeline {
 
     private static func validateOwnedOrEmptyDir(_ workDir: URL) throws {
         let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: workDir.path, isDirectory: &isDir) else { return }
-        if !isDir.boolValue {
+        guard fm.fileExists(atPath: workDir.path) else { return }
+        let attributes = try fm.attributesOfItem(atPath: workDir.path)
+        guard attributes[.type] as? FileAttributeType == .typeDirectory else {
             throw NativePipelineError.message("Refusing to overwrite unowned existing path \(workDir.path). Choose a fresh output directory.")
         }
         let marker = workDir.appendingPathComponent(sfmWorkMarker)
-        if fm.fileExists(atPath: marker.path) { return }
-        if let items = try? fm.contentsOfDirectory(atPath: workDir.path), !items.isEmpty {
+        if let attrs = try? fm.attributesOfItem(atPath: marker.path),
+           attrs[.type] as? FileAttributeType == .typeRegular { return }
+        if !(try fm.contentsOfDirectory(atPath: workDir.path)).isEmpty {
             throw NativePipelineError.message("Refusing to overwrite unowned existing directory \(workDir.path). Choose a fresh output directory.")
+        }
+    }
+
+    private static func publishStagedWork(_ staged: URL, to workDir: URL) throws {
+        let fm = FileManager.default
+        try Data("instantgs\n".utf8).write(to: staged.appendingPathComponent(sfmWorkMarker))
+        try validateOwnedOrEmptyDir(workDir)
+        if fm.fileExists(atPath: workDir.path) {
+            _ = try fm.replaceItemAt(workDir, withItemAt: staged, options: .usingNewMetadataOnly)
+        } else {
+            try fm.moveItem(at: staged, to: workDir)
         }
     }
 
@@ -425,11 +437,13 @@ enum NativeCapturePipeline {
         guard maxFrames >= 2 else { throw NativePipelineError.message("Video requires at least two frames") }
         let fm = FileManager.default
         let workDir = outDir.appendingPathComponent("video_work", isDirectory: true)
-        let imgDir = workDir.appendingPathComponent("images", isDirectory: true)
         if pathsOverlap(workDir, videoURL) {
             throw NativePipelineError.message("Output staging directory \(workDir.path) overlaps input video \(videoURL.path). Choose an output directory outside the input.")
         }
-        if fm.fileExists(atPath: imgDir.path) { try? fm.removeItem(at: imgDir) }
+        try validateOwnedOrEmptyDir(workDir)
+        let stageDir = outDir.appendingPathComponent(".video_work_stage_\(UUID().uuidString)", isDirectory: true)
+        let imgDir = stageDir.appendingPathComponent("images", isDirectory: true)
+        defer { try? fm.removeItem(at: stageDir) }
         try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
 
         let asset = AVURLAsset(url: videoURL)
@@ -718,6 +732,8 @@ enum NativeCapturePipeline {
             let reason = decodeFailure.map { " " + $0 } ?? ""
             throw NativePipelineError.message("\(videoURL.lastPathComponent) yielded fewer than 2 frames (\(saved)).\(reason)")
         }
+        guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
+        try publishStagedWork(stageDir, to: workDir)
         return (workDir, saved)
     }
 
@@ -762,7 +778,6 @@ enum NativeCapturePipeline {
         var sharpnessByName: [String: Double] = [:]
         do {
             try fm.createDirectory(at: imgDir, withIntermediateDirectories: true)
-            try Data("instantgs\n".utf8).write(to: stageDir.appendingPathComponent(sfmWorkMarker))
 
             if blurFilter && discovered.count >= 8 {
                 onStatus("Filtering blurry photos…")
@@ -846,11 +861,8 @@ enum NativeCapturePipeline {
                 }
             }
 
-            try validateOwnedOrEmptyDir(workDir)
-            if fm.fileExists(atPath: workDir.path) {
-                try fm.removeItem(at: workDir)
-            }
-            try fm.moveItem(at: stageDir, to: workDir)
+            guard !cancelToken.isCancelled else { throw NativePipelineError.message("Cancelled") }
+            try publishStagedWork(stageDir, to: workDir)
             return (workDir, discovered.count, sharpnessByName)
         } catch {
             try? fm.removeItem(at: stageDir)

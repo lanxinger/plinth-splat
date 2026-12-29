@@ -199,7 +199,8 @@ def _validate_owned_or_empty_dir(work_dir: Path) -> None:
         raise ValueError(
             f"Refusing to delete unowned existing path {work_dir}. Choose a fresh output directory."
         )
-    if (work_dir / _SFM_WORK_MARKER).is_file():
+    marker = work_dir / _SFM_WORK_MARKER
+    if marker.is_file() and not marker.is_symlink():
         return
     if any(work_dir.iterdir()):
         raise ValueError(
@@ -207,50 +208,72 @@ def _validate_owned_or_empty_dir(work_dir: Path) -> None:
         )
 
 
+def _publish_staged_work(stage: Path, work_dir: Path) -> None:
+    """Replace only owned (or empty) staging, preserving the previous run on failure."""
+    (stage / _SFM_WORK_MARKER).write_text("instantgs\n")
+    _validate_owned_or_empty_dir(work_dir)
+    if not work_dir.exists():
+        stage.rename(work_dir)
+        return
+    backup_dir = Path(tempfile.mkdtemp(prefix=f".{work_dir.name}_previous_", dir=work_dir.parent))
+    previous = backup_dir / "previous"
+    try:
+        work_dir.rename(previous)
+        stage.rename(work_dir)
+    except BaseException:
+        # Keep the backup if rollback itself failed.
+        if previous.exists():
+            previous.rename(work_dir)
+        backup_dir.rmdir()
+        raise
+    shutil.rmtree(backup_dir)
+
+
+def _select_sharp_frames(
+    frames: list[Path], limit: int, scores: Optional[dict[Path, float]] = None,
+) -> list[Path]:
+    """Keep the sharpest image in each non-overlapping temporal bin."""
+    n = len(frames)
+    if n <= limit:
+        return frames
+    sharpness = scores.__getitem__ if scores is not None else frame_sharpness_laplacian
+    return [
+        max(frames[b * n // limit : (b + 1) * n // limit], key=sharpness)
+        for b in range(limit)
+    ]
+
+
 def extract_sharp_video_frames(video_path: Path, out_dir: Path, fps: float = 2.0, max_frames: int = 150) -> Path:
     """Extracts candidate frames with ffmpeg and keeps the sharpest frame per temporal bin."""
-    ffmpeg = find_ffmpeg()
-    raw_dir = out_dir / "_video_raw_frames"
     work_dir = out_dir / "video_frames"
-    img_dir = work_dir / "images"
-    if _paths_overlap(video_path, raw_dir) or _paths_overlap(video_path, work_dir):
+    if _paths_overlap(video_path, work_dir):
         raise ValueError(
             f"Output staging directory under {out_dir} overlaps input video {video_path}. "
             "Choose an output directory outside the input."
         )
-    for d in (raw_dir, img_dir):
-        if d.exists():
-            shutil.rmtree(d)
-        d.mkdir(parents=True, exist_ok=True)
-
-    cmd = [
-        ffmpeg, "-y", "-loglevel", "error",
-        "-i", str(video_path),
-        "-vf", f"fps={max(0.1, float(fps)):.4f}",
-        "-q:v", "2",
-        str(raw_dir / "frame_%05d.jpg"),
-    ]
-    subprocess.check_call(cmd)
-    raw_frames = sorted(raw_dir.glob("frame_*.jpg"))
-    if not raw_frames:
-        raise RuntimeError(f"ffmpeg extracted zero frames from {video_path}")
-
-    max_f = max(1, int(max_frames))
-    if len(raw_frames) <= max_f:
-        selected = raw_frames
-    else:
-        selected = []
-        n = len(raw_frames)
-        for b in range(max_f):
-            lo = (b * n) // max_f
-            hi = max(lo + 1, ((b + 1) * n) // max_f)
-            best = max(raw_frames[lo:hi], key=frame_sharpness_laplacian)
-            selected.append(best)
-
-    for idx, src_f in enumerate(selected):
-        shutil.move(str(src_f), str(img_dir / f"frame_{idx:05d}.jpg"))
-    shutil.rmtree(raw_dir, ignore_errors=True)
-    print(f"[capture_to_splat] Extracted {len(selected)} sharp frames (from {len(raw_frames)} candidates) -> {img_dir}")
+    _validate_owned_or_empty_dir(work_dir)
+    ffmpeg = find_ffmpeg()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".video_frames_stage_", dir=out_dir) as tmp:
+        raw_dir = Path(tmp)
+        stage = raw_dir / "selected"
+        img_dir = stage / "images"
+        img_dir.mkdir(parents=True)
+        subprocess.check_call([
+            ffmpeg, "-y", "-loglevel", "error",
+            "-i", str(video_path),
+            "-vf", f"fps={max(0.1, float(fps)):.4f}",
+            "-q:v", "2",
+            str(raw_dir / "frame_%05d.jpg"),
+        ])
+        raw_frames = sorted(raw_dir.glob("frame_*.jpg"))
+        if not raw_frames:
+            raise RuntimeError(f"ffmpeg extracted zero frames from {video_path}")
+        selected = _select_sharp_frames(raw_frames, max(1, int(max_frames)))
+        for idx, src_f in enumerate(selected):
+            src_f.rename(img_dir / f"frame_{idx:05d}.jpg")
+        _publish_staged_work(stage, work_dir)
+    print(f"[capture_to_splat] Extracted {len(selected)} sharp frames (from {len(raw_frames)} candidates) -> {work_dir / 'images'}")
     return work_dir
 
 
@@ -350,7 +373,6 @@ def prepare_unposed_images(
     img_dir = stage_dir / "images"
     dep_dir = stage_dir / "depths"
     try:
-        (stage_dir / _SFM_WORK_MARKER).write_text("instantgs\n")
         img_dir.mkdir(parents=True, exist_ok=True)
 
         # First stage/convert so sharpness scoring works even for HEIC/HEIF.
@@ -433,18 +455,15 @@ def prepare_unposed_images(
                 except Exception:
                     pass
 
+        scores = None
         if blur_filter and len(staged) > 4:
-            scores = [frame_sharpness_laplacian(p) for p in staged]
-            sorted_scores = sorted(scores)
-            median = sorted_scores[len(sorted_scores) // 2]
+            scores = {p: frame_sharpness_laplacian(p) for p in staged}
+            median = sorted(scores.values())[len(staged) // 2]
             thresh = 0.35 * median
-            kept = [p for p, sc in zip(staged, scores) if sc >= thresh]
+            keep_set = {p for p, sc in scores.items() if sc >= thresh}
             min_keep = max(2, len(staged) // 2)
-            if len(kept) < min_keep:
-                order = sorted(range(len(staged)), key=lambda i: scores[i], reverse=True)[:min_keep]
-                keep_set = {staged[i] for i in order}
-            else:
-                keep_set = set(kept)
+            if len(keep_set) < min_keep:
+                keep_set = set(sorted(staged, key=scores.__getitem__, reverse=True)[:min_keep])
             dropped = 0
             for p in staged:
                 if p not in keep_set:
@@ -457,13 +476,7 @@ def prepare_unposed_images(
 
         max_f = int(max_frames)
         if max_f > 0 and len(staged) > max_f:
-            selected: list[Path] = []
-            n = len(staged)
-            for b in range(max_f):
-                lo = (b * n) // max_f
-                hi = max(lo + 1, ((b + 1) * n) // max_f)
-                best = max(staged[lo:hi], key=frame_sharpness_laplacian)
-                selected.append(best)
+            selected = _select_sharp_frames(staged, max_f, scores)
             keep_set = set(selected)
             for p in staged:
                 if p not in keep_set:
@@ -471,11 +484,7 @@ def prepare_unposed_images(
                     (dep_dir / f"{p.stem}.npy").unlink(missing_ok=True)
             staged = selected
 
-        # Re-validate right before swap so we never clobber an unowned dir.
-        _validate_owned_or_empty_dir(work_dir)
-        if work_dir.exists():
-            shutil.rmtree(work_dir)
-        stage_dir.rename(work_dir)
+        _publish_staged_work(stage_dir, work_dir)
     except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
@@ -541,6 +550,7 @@ _COLMAP_CAPS_CACHE: dict[str, dict[str, bool]] = {}
 
 
 def find_sfm_metal_binary(explicit: Optional[str] = None) -> Optional[Path]:
+    explicit = explicit or os.environ.get("INSTANTGS_SFM_METAL_BIN")
     if explicit:
         p = Path(explicit)
         if p.is_file() and os.access(p, os.X_OK):
@@ -831,17 +841,12 @@ def _create_masked_sfm_images(
             continue
         with Image.open(img_p) as im:
             raw_exif = im.getexif()
-            orig_orient = raw_exif.get(274, 1) if raw_exif else 1
             raw_rgb = im.convert("RGB")
             w, h = raw_rgb.size
             with Image.open(mp) as mim:
                 m_gray = mim.convert("L")
                 if m_gray.size != (w, h):
-                    # If mask matches transposed dimensions, align cleanly.
-                    if orig_orient in (5, 6, 7, 8) and m_gray.size == (h, w):
-                        m_gray = m_gray.resize((w, h), resample=Image.NEAREST)
-                    else:
-                        m_gray = m_gray.resize((w, h), resample=Image.NEAREST)
+                    m_gray = m_gray.resize((w, h), resample=Image.NEAREST)
                 if invert_masks:
                     m_gray = ImageOps.invert(m_gray)
                 # Erode 2 px + box feather 2 px to suppress false mask-contour SIFT keypoints.
@@ -866,7 +871,7 @@ def _restore_unmasked_colmap_sparse_images(
     name_map_path: Path,
 ) -> None:
     """Restores original unmasked RGB images over ColmapSparse's published 000001.jpg outputs."""
-    from PIL import Image, ImageOps
+    from PIL import Image
 
     if not name_map_path.is_file():
         return
@@ -890,7 +895,9 @@ def _restore_unmasked_colmap_sparse_images(
             if same_size and both_jpeg and orient in (None, 1):
                 shutil.copy2(src_p, pub_p)
                 continue
-            rgb = ImageOps.exif_transpose(sim).convert("RGB")
+            # ColmapSparse calibrates the raw raster. Do not rotate or mirror it
+            # after solving, even when the source carries an EXIF orientation.
+            rgb = sim.convert("RGB")
             if rgb.size != (pub_w, pub_h):
                 rgb = rgb.resize((pub_w, pub_h), resample=Image.LANCZOS)
             save_kwargs: dict[str, object] = {}
@@ -1223,7 +1230,7 @@ def _mat3_vec(A: list[list[float]], v: list[float]) -> list[float]:
 
 
 def _colmap_cam_num_params(model_id: int) -> int:
-    return {0: 3, 1: 4, 2: 4, 3: 5, 4: 8, 5: 8, 6: 12, 8: 4, 9: 5}.get(model_id, 4)
+    return {0: 3, 1: 4, 2: 4, 3: 5, 4: 8, 5: 8, 6: 12, 7: 5, 8: 4, 9: 5, 10: 12}.get(model_id, 0)
 
 
 def _colmap_cam_name_to_id(name: str) -> int:
@@ -1231,7 +1238,7 @@ def _colmap_cam_name_to_id(name: str) -> int:
         "SIMPLE_PINHOLE": 0, "PINHOLE": 1, "SIMPLE_RADIAL": 2, "RADIAL": 3,
         "OPENCV": 4, "OPENCV_FISHEYE": 5, "FULL_OPENCV": 6,
         "SIMPLE_RADIAL_FISHEYE": 8, "RADIAL_FISHEYE": 9,
-    }.get(name, 1)
+    }.get(name, -1)
 
 
 def _read_colmap_cameras_any(model_dir: Path) -> dict[int, tuple[int, int, int, list[float]]]:
@@ -1244,6 +1251,8 @@ def _read_colmap_cameras_any(model_dir: Path) -> dict[int, tuple[int, int, int, 
             for _ in range(count):
                 cid, mid, w, h = struct.unpack("<iiQQ", f.read(24))
                 np_cnt = _colmap_cam_num_params(mid)
+                if not np_cnt:
+                    raise ValueError(f"Unknown binary COLMAP camera model {mid}")
                 params = list(struct.unpack(f"<{np_cnt}d", f.read(8 * np_cnt)))
                 cams[cid] = (mid, w, h, params)
         return cams
@@ -1342,24 +1351,52 @@ def _write_ply_vertices(path: Path, header_lines: list[str], fmt: str, dtype, ar
             f.write(trailing)
 
 
-def _extract_observed_point_ids(rec, is_bin: bool) -> set[int]:
-    """Extracts valid POINT3D_IDs (>= 0) observed in a COLMAP image record."""
+def _read_observations(rec, is_bin: bool, pt_by_id: dict):
+    """Keep each measured image location paired with its reconstructed point."""
     import struct
-    obs: set[int] = set()
     if is_bin:
-        blob = rec[10]
-        n = len(blob) // 24
-        for k in range(n):
-            pid = struct.unpack_from("<q", blob, k * 24 + 16)[0]
-            if pid >= 0:
-                obs.add(int(pid))
+        observations = struct.iter_unpack("<ddq", rec[10])
     else:
-        tokens = rec[10].split()
-        for k in range(2, len(tokens), 3):
-            pid = int(tokens[k])
-            if pid >= 0:
-                obs.add(pid)
-    return obs
+        tokens = iter(rec[10].split())
+        observations = ((float(x), float(y), int(pid)) for x, y, pid in zip(tokens, tokens, tokens))
+    return [
+        (*pt_by_id[pid], u, v) for u, v, pid in observations
+        if pid >= 0 and pid in pt_by_id and math.isfinite(u) and math.isfinite(v)
+    ]
+
+
+def _project_colmap_pixels(mid: int, params: list[float], x, y):
+    """Project untracked normalized rays onto the original, distorted COLMAP raster."""
+    import numpy as np
+
+    if mid not in (0, 1, 2, 3, 4, 5, 6, 8, 9) or len(params) != _colmap_cam_num_params(mid):
+        return None
+    if mid in (1, 4, 5, 6):
+        fx, fy, cx, cy, *dist = params
+    else:
+        fx, cx, cy, *dist = params
+        fy = fx
+    if mid in (5, 8, 9):
+        r = np.hypot(x, y)
+        theta = np.arctan(r)
+        theta2 = theta * theta
+        poly = 0.0
+        for k in reversed(dist):
+            poly = (poly + k) * theta2
+        scale = np.divide(theta * (1.0 + poly), r, out=np.ones_like(r), where=r > 1e-8)
+        x, y = x * scale, y * scale
+    elif dist:
+        k1, k2, p1, p2, k3, k4, k5, k6 = dist + [0.0] * (8 - len(dist))
+        r2 = x * x + y * y
+        scale = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+        if mid == 6:
+            denom = 1.0 + r2 * (k4 + r2 * (k5 + r2 * k6))
+            scale = np.divide(scale, denom, out=np.full_like(scale, np.nan), where=np.abs(denom) >= 1e-6)
+        x, y = (
+            x * scale + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x),
+            y * scale + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y,
+        )
+    return fx * x + cx, fy * y + cy
 
 
 def align_colmap_with_plinth_meta(
@@ -1586,53 +1623,52 @@ def align_colmap_with_plinth_meta(
             step = max(1, len(metric_recs) // 48)
             sampled = metric_recs[::step][:48]
             # Check whether COLMAP POINT3D_ID observation tracks are present for occlusion-safe matching.
-            obs_sets = [
-                _extract_observed_point_ids(rec, is_bin) if pt_by_id else set()
+            tracks = [
+                _read_observations(rec, is_bin, pt_by_id) if pt_by_id else []
                 for rec, _, _ in sampled
             ]
-            use_tracks = bool(pt_by_id) and any(
-                any(pid in pt_by_id for pid in oset) for oset in obs_sets
-            )
+            use_tracks = any(tracks)
             ratios: list[float] = []
-            for (rec, dpath, entry), oset in zip(sampled, obs_sets):
+            for (rec, dpath, entry), observations in zip(sampled, tracks):
                 cam = cams.get(rec[8])
-                if not cam:
+                if not cam or not cam[1] or not cam[2]:
                     continue
                 if use_tracks:
-                    obs_pts = [pt_by_id[pid] for pid in oset if pid in pt_by_id]
-                    if not obs_pts:
+                    if not observations:
                         continue
-                    xyz_arr = np.asarray(obs_pts, dtype=np.float64)
+                    observed = np.asarray(observations, dtype=np.float64)
+                    xyz_arr = observed[:, :3]
                 else:
                     xyz_arr = full_xyz
                 mid, cw, ch, cparams = cam
-                two_focal = mid in (1, 4, 5, 6)
-                fx = cparams[0]
-                fy = cparams[1] if two_focal else cparams[0]
-                cx = cparams[2] if two_focal else cparams[1]
-                cy = cparams[3] if two_focal else cparams[2]
                 depth = np.load(dpath)
                 if depth.ndim != 2:
                     continue
                 dh, dw = depth.shape
-                sx = float(dw) / float(max(1, cw))
-                sy = float(dh) / float(max(1, ch))
+                sx = dw / cw
+                sy = dh / ch
                 R_wc = np.asarray(_quat_wxyz_to_mat3(rec[1], rec[2], rec[3], rec[4]), dtype=np.float64)
                 t_wc = np.asarray([rec[5], rec[6], rec[7]], dtype=np.float64)
                 pc = xyz_arr @ R_wc.T + t_wc
                 zc = pc[:, 2]
-                mask = zc > 0.05
+                mask = (zc > 0.05) & np.isfinite(zc)
                 if not np.any(mask):
                     continue
-                pc_v = pc[mask]
                 zc_v = zc[mask]
-                u = np.rint((fx * (pc_v[:, 0] / zc_v) + cx) * sx).astype(np.int32)
-                v = np.rint((fy * (pc_v[:, 1] / zc_v) + cy) * sy).astype(np.int32)
+                if use_tracks:
+                    u, v = observed[mask, 3:].T
+                else:
+                    projected = _project_colmap_pixels(mid, cparams, pc[mask, 0] / zc_v, pc[mask, 1] / zc_v)
+                    if projected is None:
+                        continue
+                    u, v = projected
+                # COLMAP's first pixel center is (0.5, 0.5). Scale from the outer corner.
+                u, v = u * sx, v * sy
                 inb = (u >= 1) & (u < dw - 1) & (v >= 1) & (v < dh - 1)
                 if not np.any(inb):
                     continue
-                u = u[inb]
-                v = v[inb]
+                u = u[inb].astype(np.intp)
+                v = v[inb].astype(np.intp)
                 zc_v = zc_v[inb]
                 if use_tracks:
                     for ui, vi, zi in zip(u.tolist(), v.tolist(), zc_v.tolist()):

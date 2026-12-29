@@ -14,6 +14,8 @@
 
 #import "metal/studio/Bridge/IGSStudioEngine.h"
 #include "metal/common/exporters.h"
+#include "metal/rasterizer/metal_rasterizer.h"
+#include "viewer/camera.h"
 
 namespace fs = std::filesystem;
 
@@ -34,6 +36,82 @@ void verify_texture_has_signal(id<MTLTexture> tex, const std::string& label) {
     std::printf("[Studio Test] %s texture: %zu/%lu non-black pixels\n",
                 label.c_str(), nonzero, static_cast<unsigned long>(w * h));
     check(nonzero > (w * h) / 20u, label + " render must contain visible scene pixels");
+}
+
+void test_reopened_projection(IGSStudioEngine* eng, const fs::path& root) {
+    const auto step = root / "point_cloud/iteration_1";
+    fs::create_directories(step);
+    std::ofstream(root / "config.json") << R"({"eval":false,"compact_box_mult":0.25})";
+    std::ofstream(root / "cameras.json") << R"([
+        {"id":0,"img_name":"a","width":128,"height":128,"position":[0,0,0],
+         "rotation":[[1,0,0],[0,1,0],[0,0,1]],"fx":128,"fy":128,"cx":95.5,"cy":47.5},
+        {"id":1,"img_name":"b","width":128,"height":128,"position":[0,0,0],
+         "rotation":[[1,0,0],[0,1,0],[0,0,1]],"fx":128,"fy":128}
+    ])";
+    const float xyz[] = {0, 0, 2}, sc[] = {-3, -3, -3}, q[] = {1, 0, 0, 0}, dc[] = {0, 0, 0}, op = 3;
+    const auto ply = step / "point_cloud.ply";
+    igs_metal::export_ply(ply.string(), {1, 0, xyz, sc, q, &op, dc, nullptr, {}});
+    check(igs::load_ply(ply.string(), igs::PlySHStorage::OmitUnusedBands).f_rest.empty(),
+          "A Metal SH0 scene should not allocate unused higher bands");
+    {
+        igs_metal::MetalContext ctx("build/instantgs_metal.metallib");
+        igs_metal::MetalRasterizer rast(ctx);
+        rast.upload_gaussians({1, 0, .25f, xyz, sc, q, &op, dc});
+        check(rast.sh_rest_q_bytes() == 0, "SH0 inference must omit packed higher bands");
+        rast.set_sh_degree(3);
+        std::vector<float> bands;
+        rast.export_sh_rest(bands, true);
+        check(bands == std::vector<float>(45, 0.f), "Enabling higher bands must initialize them to zero");
+    }
+    const auto model = igs::load_model_folder(root.string());
+    int w, h;
+    const auto cam = igs::camera_from_entry(model.train_cameras.front(), w, h);
+    const auto resized = igs::camera_of(igs::pose_of_entry(model.train_cameras.front()), 256, 256);
+    check(cam.projection[8] == .5f && cam.projection[9] == -.25f &&
+          resized.projection[8] == .5f && resized.projection[9] == -.25f, "Viewer principal point lost on resize");
+    NSError* error = nil;
+    check([eng loadTrainedSceneAtPath:[NSString stringWithUTF8String:root.c_str()] error:&error],
+          "Open synthetic SH0 checkpoint");
+    MTLTextureDescriptor* desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                  width:128 height:128 mipmapped:NO];
+    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> tex = [eng.device newTextureWithDescriptor:desc];
+    for (int i = 0; i < 2; ++i) {
+        [eng jumpToCameraIndex:i];
+        check([eng renderToTexture:tex width:128 height:128 renderMode:0 splatScale:1 frameMs:nullptr error:&error],
+              "Render saved camera");
+        std::vector<uint8_t> pixels(128 * 128 * 4);
+        [tex getBytes:pixels.data() bytesPerRow:128 * 4 fromRegion:MTLRegionMake2D(0, 0, 128, 128) mipmapLevel:0];
+        double x = 0, y = 0, sum = 0;
+        for (int p = 0; p < 128 * 128; ++p) {
+            double value = pixels[4 * p];
+            sum += value;
+            x += value * (p % 128);
+            y += value * (p / 128);
+        }
+        check(sum > 0 && std::abs(x / sum - (i ? 63.5 : 95.5)) < .1 && std::abs(y / sum - (i ? 63.5 : 47.5)) < .1,
+              "Reopened Studio camera must use the recorded principal point or default to center");
+    }
+    std::printf("[Studio Test] Off-center and legacy checkpoint projection OK\n");
+}
+
+void test_export_snapshot(IGSStudioEngine* eng, const fs::path& root) {
+    NSError* error = nil;
+    IGSExportSnapshot* full = [eng prepareExportWithDecimateCount:0 error:&error];
+    IGSExportSnapshot* reduced = [eng prepareExportWithDecimateCount:1 error:&error];
+    check(full && reduced, "Prepare two export resolutions");
+    // The snapshots must remain usable independently of later edits to the live scene.
+    [eng cropBoxMinX:-2 minY:-2 minZ:-2 maxX:2 maxY:2 maxZ:2 keepInside:NO];
+    check(eng.sceneBounds.aliveCount == 0, "Remove both test points");
+    auto path = [&](const char* name) { return [NSString stringWithUTF8String:(root / name).c_str()]; };
+    auto a = [eng exportSOGToPath:path("test.sog") paletteSize:0 snapshot:reduced error:&error];
+    auto b = [eng exportSPZToPath:path("test.spz") fractionalBits:12 snapshot:reduced error:&error];
+    auto c = [eng exportSplatToPath:path("test.splat") snapshot:reduced error:&error];
+    auto d = [eng exportSplatToPath:path("full.splat") snapshot:full error:&error];
+    check(a.gaussianCount == 1 && b.gaussianCount == 1 && c.fileSizeBytes == 32 && d.fileSizeBytes == 64,
+          "Prepared exports must retain the original scene revision and target");
+    [eng undoEdit];
+    std::printf("[Studio Test] Immutable export snapshots OK\n");
 }
 
 void test_compare_projection(IGSStudioEngine* eng, const fs::path& root) {
@@ -174,8 +252,7 @@ int main() {
         try {
             // Standalone synthetic checks (run even when build/datasets/playroom is absent)
             {
-                const std::string synthDir = "/tmp/igs_studio_synth_test";
-                fs::remove_all(synthDir);
+                const std::string synthDir = (fs::temp_directory_path() / NSUUID.UUID.UUIDString.UTF8String).string();
                 fs::create_directories(synthDir);
 
                 // Dotted directory name must not be truncated at the last dot
@@ -268,6 +345,7 @@ int main() {
                 check([sEng sceneBounds].aliveCount == 2, "Undo after inverted box crop must restore both splats");
                 std::printf("[Studio Test] Inverted box crop normalization OK\n");
 
+                test_export_snapshot(sEng, synthDir);
                 NSString* spzPath = [NSString stringWithUTF8String:(synthDir + "/mini.spz").c_str()];
                 IGSExportResult* spz = [sEng exportSPZToPath:spzPath fractionalBits:12 decimateCount:0 error:&sErr];
                 check([spz.summary isEqualToString:@"SPZ v4"] && spz.gaussianCount == 2, "SPZ v4 export summary");
@@ -296,6 +374,7 @@ int main() {
                 check(loaded.sh_rest_f.size() == 72 && loaded.sh_rest_f.back() == 0.5f,
                       "SH4 term lost during Studio rotation or SPZ export");
 
+                test_reopened_projection(sEng, fs::path(synthDir) / "checkpoint");
                 test_compare_projection(sEng, fs::path(synthDir) / "compare");
                 test_holdout_and_cancellation(sEng, fs::path(synthDir) / "compare");
                 fs::remove_all(synthDir);
@@ -309,8 +388,7 @@ int main() {
                 return 0;
             }
 
-            const std::string outDir = "/tmp/igs_studio_test";
-            fs::remove_all(outDir);
+            const std::string outDir = (fs::temp_directory_path() / NSUUID.UUID.UUIDString.UTF8String).string();
             fs::create_directories(outDir);
 
             // 1. Initialize engine

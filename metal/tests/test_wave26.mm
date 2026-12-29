@@ -740,6 +740,26 @@ void test_ppisp_train_and_bake(MetalContext& ctx, const fs::path& tmp) {
               std::fabs(rast2.sh_rest_f_buf().data_as<float>()[15] - (-0.045f)) < 1.0e-6f,
               "Resumed sh_rest_f was not restored to unbaked raw value");
     }
+    // One unmerged and two merged points with identical raw colors must all
+    // receive the same PPISP look as the full-resolution PLY.
+    {
+        const float xyz3[] = {-.1f, 0, 3, 0, 0, 3, .1f, 0, 3};
+        const float q3[] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+        std::vector<float> sc3(9, .5f), op3(3, 5.f), dc3(9, raw_dc_before), rest3(3*45, 0.f);
+        for (int i = 0; i < 3; ++i) rest3[i*45] = .123f;
+        rast.upload_gaussians({3, 1, .25f, xyz3, sc3.data(), q3, op3.data(), dc3.data(), nullptr, 0, rest3.data()});
+        OwnedGaussianData compact;
+        trainer.decimate_for_export(2u, compact);
+        check(compact.count == 2 && compact.sh_degree == 1, "PPISP decimation layout");
+        check(std::abs(loaded.sh_dc[0] - raw_dc_before) > 1e-4f, "PPISP test requires nonidentity colors");
+        look.bake_gaussian_sh(dc3.data(), rest3.data(), 15u, 3u);
+        for (uint32_t i = 0; i < compact.count; ++i) {
+            check(std::abs(compact.sh_dc.at(3*i) - loaded.sh_dc[0]) < 1e-5f, "decimation skipped PPISP DC bake");
+            check(std::abs(compact.sh_rest_f.at(45*i) - rest3[0]) < 1e-5f, "decimation skipped PPISP SH bake");
+        }
+        check(rast.sh_dc_buf().data_as<float>()[0] == raw_dc_before &&
+              rast.sh_rest_f_buf().data_as<float>()[0] == .123f, "decimation modified training colors");
+    }
     std::printf("  OK (loss %.4f -> %.4f, exp0=%.3f, exp7=%.3f)\n", loss_first, loss_last, exp0, exp7);
 }
 

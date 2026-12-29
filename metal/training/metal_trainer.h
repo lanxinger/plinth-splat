@@ -14,6 +14,8 @@
 
 namespace igs_metal {
 
+struct OwnedGaussianData;
+
 enum class DepthMode : uint32_t {
     Inv = 0,
     Metric = 1,
@@ -124,13 +126,17 @@ public:
     void save_optimizer_state(
         const std::string& path,
         const std::vector<ColmapView>* opt_poses_views = nullptr,
-        const std::vector<ColmapView>* scene_views = nullptr) const;
+        const std::vector<ColmapView>* scene_views = nullptr,
+        const std::string& checkpoint_id = {},
+        bool eval_split = false) const;
     bool load_optimizer_state(
         const std::string& path,
         float* out_compact_box_mult = nullptr,
         uint32_t* out_sh_degree = nullptr,
         std::vector<ColmapView>* out_opt_poses_views = nullptr,
-        const std::vector<ColmapView>* scene_views = nullptr);
+        const std::vector<ColmapView>* scene_views = nullptr,
+        const std::string& checkpoint_id = {},
+        bool eval_split = false);
 
     // Wave 5: Per-camera 3x4 affine color compensation.
     void init_appearance(uint32_t num_views);
@@ -356,7 +362,8 @@ public:
     MetalBuffer& m_sh_rest_buf() { return m_sh_rest_; }
     MetalBuffer& v_sh_rest_buf() { return v_sh_rest_; }
 
-    void export_ply(const std::string& path) const;
+    void export_ply(const std::string& path, const std::string& checkpoint_id = {}) const;
+    void decimate_for_export(uint32_t target_count, OwnedGaussianData& out) const;
     void export_splat(const std::string& path) const;
     void export_spz(const std::string& path, uint8_t fractional_bits = 12) const;
     void export_sog(const std::string& path, uint32_t sh_palette_size = 0) const;
@@ -408,6 +415,7 @@ private:
     };
 
     void flush_async_impl(bool allow_replay) const;
+    bool optimizer_matches_scene() const;
     uint32_t replay_indirect_b1_sync(const PendingIndirectStep& st, double& out_ms);
 
     void encode_bilagrid_forward(void* encoder, uint32_t view_idx, uint32_t width, uint32_t height,
@@ -443,6 +451,7 @@ private:
     MetalRasterizer& rast_;
     // Wave 6/7: Step counter (mutable only to roll back Adam step on rare indirect overflow).
     mutable uint32_t step_ = 0;
+    uint64_t optimizer_scene_generation_ = 0;
     bool fp16_sh_moments_ = true;
 
     MetalBuffer pred_chw_;

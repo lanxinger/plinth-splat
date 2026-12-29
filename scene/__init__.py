@@ -42,8 +42,8 @@ class Scene:
             print("Loading Training Cameras")
         else:
             splits = [split for split, load in ((train, load_train_cameras), (test, load_test_cameras)) if load]
-            names = [os.path.basename(meta.image_path) for split in splits for meta in split.metadata()]
-            prefetch.decode(os.path.join(args.source_path, args.images), names)
+            # Prefetch keys must match the paths used by CameraSet.load, including subdirectories.
+            prefetch.decode("", [meta.image_path for split in splits for meta in split.metadata()])
             gaussians.load_ply(point_cloud_path(self.model_path, load_iteration))
         if load_train_cameras:
             train.load(prefetch, schedule)

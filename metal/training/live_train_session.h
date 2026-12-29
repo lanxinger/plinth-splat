@@ -104,7 +104,7 @@ private:
     CameraPoseOptimizer pose_opt_;
     std::array<std::vector<MetalBuffer>, 3> st_maps_;
     std::mt19937 rng_;
-    std::uniform_int_distribution<size_t> view_dist_;
+    TrainingViewSampler sampler_;
 
     uint32_t iter_ = 0;
     int last_lvl_ = 0;

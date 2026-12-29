@@ -39,7 +39,9 @@ struct PlyGaussians {
 
 // Throws std::runtime_error naming what is missing or malformed. iteration -1 takes the newest saved one.
 ModelFolder load_model_folder(const std::string& model_dir, int iteration = -1);
-PlyGaussians load_ply(const std::string& path);
+// The CUDA path expects padded higher bands even at degree zero. Metal can omit them entirely.
+enum class PlySHStorage { Padded, OmitUnusedBands };
+PlyGaussians load_ply(const std::string& path, PlySHStorage storage = PlySHStorage::Padded);
 
 struct Point {
     float xyz[3], rgb[3];

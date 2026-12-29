@@ -138,6 +138,18 @@ double entry_tan_fovy(const CameraEntry& e) {
     return std::tan(fov / 2.0);
 }
 
+std::array<float, 2> entry_principal_offset(const CameraEntry& e) {
+    if (!e.has_pp || e.width <= 0 || e.height <= 0) return {};
+    return {float((e.cx - 0.5 * (e.width - 1)) / e.width),
+            float((e.cy - 0.5 * (e.height - 1)) / e.height)};
+}
+
+static void set_principal_offset(IgsCamera& cam, const std::array<float, 2>& offset) {
+    // Transposed projection: P[0][2] and P[1][2] translate normalized device coordinates.
+    cam.projection[8] = 2.f * offset[0];
+    cam.projection[9] = 2.f * offset[1];
+}
+
 IgsCamera camera_from_entry(const CameraEntry& e, int& width, int& height) {
     width = e.width;
     height = e.height;
@@ -146,7 +158,9 @@ IgsCamera camera_from_entry(const CameraEntry& e, int& width, int& height) {
         width = (int)(e.width / scale);
         height = (int)(e.height / scale);
     }
-    return camera_from_pose(e.rotation, e.position, entry_tan_fovx(e), entry_tan_fovy(e));
+    auto cam = camera_from_pose(e.rotation, e.position, entry_tan_fovx(e), entry_tan_fovy(e));
+    set_principal_offset(cam, entry_principal_offset(e));
+    return cam;
 }
 
 Pose pose_of_entry(const CameraEntry& e) {
@@ -155,6 +169,7 @@ Pose pose_of_entry(const CameraEntry& e) {
     p.position = e.position;
     p.tan_fovy = entry_tan_fovy(e);
     p.tan_fovx = entry_tan_fovx(e);
+    p.principal_offset = entry_principal_offset(e);
     (void)camera_from_entry(e, p.native_w, p.native_h);
     return p;
 }
@@ -220,7 +235,9 @@ void FreeCamera::scale_speed(double wheel_steps) {
 
 IgsCamera camera_of(const Pose& p, int width, int height) {
     const bool native = p.tan_fovx > 0 && width == p.native_w && height == p.native_h;
-    return camera_from_pose(p.rotation, p.position, native ? p.tan_fovx : p.tan_fovy * width / height, p.tan_fovy);
+    auto cam = camera_from_pose(p.rotation, p.position, native ? p.tan_fovx : p.tan_fovy * width / height, p.tan_fovy);
+    set_principal_offset(cam, p.principal_offset);
+    return cam;
 }
 
 void FollowCamera::build(const std::vector<CameraEntry>& cameras, double extent) {
@@ -234,6 +251,7 @@ void FollowCamera::build(const std::vector<CameraEntry>& cameras, double extent)
         orthonormalize(p.rotation);
         p.position = e.position;
         p.tan_fovy = entry_tan_fovy(e);
+        p.principal_offset = exact_keys_.back().principal_offset;
         keys_.push_back(p);
     }
     const size_t n = keys_.size();
@@ -333,6 +351,8 @@ Pose FollowCamera::at(double u) const {
     }
     out.rotation = mat_of(slerp(quat_of(keys_[i1].rotation), quat_of(keys_[i2].rotation), t));
     out.tan_fovy = keys_[i1].tan_fovy + t * (keys_[i2].tan_fovy - keys_[i1].tan_fovy);
+    for (size_t k = 0; k < 2; ++k)
+        out.principal_offset[k] = float((1 - t) * keys_[i1].principal_offset[k] + t * keys_[i2].principal_offset[k]);
     return out;
 }
 

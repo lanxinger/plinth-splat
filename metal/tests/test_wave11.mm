@@ -473,6 +473,41 @@ void test_2_depth_distortion_loss(MetalContext& ctx) {
     }
 }
 
+void test_mcmc_camera_passes() {
+    constexpr size_t n = 7;
+    std::mt19937 rng(101), reference(101);
+    TrainingViewSampler standard;
+    std::uniform_int_distribution<size_t> draw(0, n - 1);
+    for (int i = 0; i < 50; ++i) {
+        check(standard.next(rng, n, 0) == draw(reference), "Standard camera sampling changed");
+    }
+
+    TrainingViewSampler sampler(true);
+    for (int level : {2, 1, 0}) {
+        // Change resolution mid-pass. Even the first pass at the next level
+        // must cover all cameras exactly once.
+        for (int pass = 0; pass < 2; ++pass) {
+            std::array<bool, n> seen{};
+            for (size_t i = 0; i < n; ++i) {
+                const auto id = sampler.next(rng, n, level);
+                check(id < n && !seen[id], "Missing or repeated camera in MCMC pass");
+                seen[id] = true;
+            }
+        }
+        for (size_t i = 0; i < n - 1; ++i) sampler.next(rng, n, level);
+    }
+
+    // First preview crosses the shuffle boundary. The second stays within a pass.
+    for (int i = 0; i < 2; ++i) {
+        const auto before = rng;
+        std::vector<size_t> ids;
+        sampler.preview_full_res(rng, n, 3, [&](size_t id) { ids.push_back(id); });
+        check(rng == before && ids.size() == 3, "Read-ahead consumed the training RNG");
+        for (size_t id : ids) check(id == sampler.next(rng, n, 0), "Read-ahead picked a different camera");
+    }
+    check(sampler.next(rng, 1, 0) == 0 && sampler.next(rng, 1, 0) == 0, "Single-view MCMC pass failed");
+}
+
 // --- Test 3: Gradient-weighted 3DGS-MCMC sampling ---
 void test_3_grad_weighted_mcmc(MetalContext& ctx) {
     const uint32_t P = 400u;
@@ -745,6 +780,7 @@ int main() {
             std::printf("Running Wave 11 tests on %s\n", ctx.device_name().c_str());
             test_1_photo_projected_uv_baking(ctx);
             test_2_depth_distortion_loss(ctx);
+            test_mcmc_camera_passes();
             test_3_grad_weighted_mcmc(ctx);
             test_4_da3_disparity_loader(ctx);
             std::printf("ALL WAVE 11 TESTS PASSED\n");

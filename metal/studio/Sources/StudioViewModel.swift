@@ -3367,11 +3367,9 @@ final class StudioViewModel: ObservableObject {
         if sel.exportSplat { targets.append(("SPLAT", baseDir.appendingPathComponent("\(base).splat").path)) }
         if sel.exportPLY {
             if snapshot.isLiveTraining {
-                let ckpt = baseDir
-                    .appendingPathComponent("point_cloud")
-                    .appendingPathComponent("iteration_\(snapshot.iteration)")
-                    .appendingPathComponent("point_cloud.ply").path
-                targets.append(("PLY Checkpoint", ckpt))
+                for file in ExportJobSelection.checkpointTargets(in: baseDir, iteration: snapshot.iteration) {
+                    targets.append(("PLY Checkpoint", file.path))
+                }
             } else {
                 targets.append(("PLY", baseDir.appendingPathComponent("\(base).ply").path))
             }
@@ -3476,25 +3474,35 @@ final class StudioViewModel: ObservableObject {
         workerQueue.async { [weak self] in
             var jobs: [(String, () throws -> IGSExportResult)] = []
             let dec = UInt32(max(0, sel.decimateTarget))
+            // These formats share one immutable revision and decimation target.
+            // Keep the snapshot within this batch, including any preparation error.
+            var prepared: Result<IGSExportSnapshot, Error>?
+            func splats() throws -> IGSExportSnapshot {
+                if let prepared { return try prepared.get() }
+                let result = Result { try eng.prepareExport(decimateCount: dec) }
+                prepared = result
+                return try result.get()
+            }
 
             if sel.exportSOG {
                 let p = baseDir.appendingPathComponent("\(base).sog").path
                 jobs.append(("SOG v3", {
-                    try eng.exportSOG(toPath: p, paletteSize: UInt32(max(0, sel.sogPaletteSize)), decimateCount: dec)
+                    try eng.exportSOG(toPath: p, paletteSize: UInt32(max(0, sel.sogPaletteSize)), snapshot: splats())
                 }))
             }
             if sel.exportSPZ {
                 let p = baseDir.appendingPathComponent("\(base).spz").path
                 jobs.append((IGSStudioEngine.spzExportLabel, {
-                    try eng.exportSPZ(toPath: p, fractionalBits: UInt8(sel.spzFractionalBits), decimateCount: dec)
+                    try eng.exportSPZ(toPath: p, fractionalBits: UInt8(sel.spzFractionalBits), snapshot: splats())
                 }))
             }
             if sel.exportSplat {
                 let p = baseDir.appendingPathComponent("\(base).splat").path
                 jobs.append(("SPLAT", {
-                    try eng.exportSplat(toPath: p, decimateCount: dec)
+                    try eng.exportSplat(toPath: p, snapshot: splats())
                 }))
             }
+            let sharedJobCount = jobs.count
             if sel.exportPLY {
                 let p = isLive
                     ? (checkpointDirOverride ?? baseDir.path)
@@ -3551,13 +3559,16 @@ final class StudioViewModel: ObservableObject {
                     self.exportStatusText = "Exporting \(label) (\(jobNum)/\(totalJobs))..."
                 }
                 do {
+                    // Attribute snapshot preparation to the first format that needs it.
+                    let start = ProcessInfo.processInfo.systemUptime
                     let r = try work()
+                    let elapsed = ProcessInfo.processInfo.systemUptime - start
                     if fullSplatLabels.contains(label) { savedFullSplat = true }
                     let art = ExportArtifact(
                         format: label,
                         url: URL(fileURLWithPath: r.outputPath),
                         sizeBytes: r.fileSizeBytes,
-                        elapsedSec: r.elapsedSec,
+                        elapsedSec: elapsed,
                         summary: r.summary,
                         timestamp: Date()
                     )
@@ -3565,7 +3576,7 @@ final class StudioViewModel: ObservableObject {
                         guard let self, !cancelToken.isCancelled, self.exportCancelToken === cancelToken else { return }
                         self.artifacts.insert(art, at: 0)
                         self.log(.success, String(format: "Exported %@: %@ (%.2fs) — %@",
-                                                  label, formatBytes(r.fileSizeBytes), r.elapsedSec, r.summary))
+                                                  label, formatBytes(r.fileSizeBytes), elapsed, r.summary))
                     }
                 } catch {
                     let reason = error.localizedDescription
@@ -3575,6 +3586,7 @@ final class StudioViewModel: ObservableObject {
                     }
                 }
                 attempted += 1
+                if attempted == sharedJobCount { prepared = nil }
             }
 
             Task { @MainActor [weak self] in

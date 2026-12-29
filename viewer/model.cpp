@@ -244,7 +244,7 @@ std::vector<Point> load_points(const std::string& path) {
     return points;
 }
 
-PlyGaussians load_ply(const std::string& path) {
+PlyGaussians load_ply(const std::string& path, PlySHStorage storage) {
     PlyFile h(path);
     PlyGaussians g;
     g.sh_degree = h.sh_degree();
@@ -281,7 +281,7 @@ PlyGaussians load_ply(const std::string& path) {
     gather({"f_dc_0", "f_dc_1", "f_dc_2"}, g.f_dc);
     const int rest_n = h.rest_count();
     if (rest_n == 0) {
-        g.f_rest.assign(size_t(h.count) * 45, 0.f);
+        if (storage == PlySHStorage::Padded) g.f_rest.assign(size_t(h.count) * 45, 0.f);
     } else if (rest_n == 45 || rest_n == 72) {
         std::vector<std::string> rest;
         rest.reserve(rest_n);

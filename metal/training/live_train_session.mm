@@ -2,6 +2,7 @@
 #include "metal/common/exporters.h"
 #include "metal/common/sh_rest_codes.h"
 #include "metal/training/live_train_session.h"
+#include "metal/training/checkpoint.h"
 #include "metal/training/metal_knn.h"
 #include "metal/training/metal_structure_tensor.h"
 
@@ -42,7 +43,7 @@ LiveTrainSession::LiveTrainSession(
       should_cancel_(std::move(should_cancel)),
       img_cache_(image_cache_mb > 0 ? (image_cache_mb * 1024ull * 1024ull) : (384ull * 1024ull * 1024ull)),
       rng_(42),
-      view_dist_(0, scene_.train_views.empty() ? 0 : scene_.train_views.size() - 1) {
+      sampler_(cfg.use_mcmc) {
     if (scene_.train_views.empty()) {
         throw std::runtime_error("Scene must have at least 1 training view");
     }
@@ -58,7 +59,7 @@ LiveTrainSession::LiveTrainSession(
     rast_.set_filter_2d_var(cfg_.filter_2d_var);
     rast_.set_2dgs(cfg_.use_2dgs);
 
-    std::string res_ply, res_opt;
+    std::string res_ply, res_opt, checkpoint_id;
     uint32_t res_iter = 0u;
     bool loaded_resume = false;
     float res_cbm = cfg_.compact_box_mult;
@@ -68,7 +69,7 @@ LiveTrainSession::LiveTrainSession(
             throw std::runtime_error("Could not locate point_cloud.ply in resume path: " + resume_path);
         }
         OwnedGaussianData loaded;
-        load_ply_gaussians(res_ply, loaded);
+        load_ply_gaussians(res_ply, loaded, &checkpoint_id);
         if (loaded.count == 0u) {
             throw std::runtime_error("Resume PLY contains 0 Gaussians: " + res_ply);
         }
@@ -178,7 +179,8 @@ LiveTrainSession::LiveTrainSession(
         // Restore moments, raw unbaked scales/opacities (IGSR), and refined camera poses (IGSP)
         // BEFORE building all_train_cams_, calling recompute_3d_filter(), or initializing pose_opt_.
         if (!res_opt.empty()) {
-            if (!trainer_->load_optimizer_state(res_opt, &res_cbm, &res_sh, &scene_.train_views, &scene_.train_views)) {
+            if (!trainer_->load_optimizer_state(res_opt, &res_cbm, &res_sh, &scene_.train_views, &scene_.train_views,
+                                                checkpoint_id, eval_split_)) {
                 throw std::runtime_error("Corrupt, truncated, or mismatched optimizer checkpoint: " + res_opt);
             }
             rast_.set_compact_box_mult(res_cbm);
@@ -354,10 +356,10 @@ bool LiveTrainSession::step(uint32_t num_steps) {
 
         BatchOptions opts{};
         const bool use_depth_iter = (cfg_.lambda_depth > 0.0f && scene_.depth_view_count > 0u);
-        const bool record_freq = (iter <= cfg_.densify_until_iter && iter % cfg_.freq_stats_interval == 0);
+        const bool record_freq = (!cfg_.use_mcmc && iter <= cfg_.densify_until_iter && iter % cfg_.freq_stats_interval == 0);
         if (record_freq) trainer_->flush_async();
         for (uint32_t b = 0; b < B; ++b) {
-            const size_t vi = view_dist_(rng_);
+            const size_t vi = sampler_.next(rng_, scene_.train_views.size(), lvl);
             const auto& v = scene_.train_views[vi];
             batch_ids.push_back(vi);
             view_ids_u32.push_back(static_cast<uint32_t>(vi));
@@ -436,7 +438,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
                 bg_iter[k] = std::clamp(bg_[k] + bg_jitter(rng_) * cfg_.bg_noise, 0.0f, 1.0f);
             }
         }
-        if (lvl == 0 && iter < cfg_.iterations) img_cache_.prefetch_next_batch(scene_, rng_, B);
+        if (lvl == 0 && iter < cfg_.iterations) img_cache_.prefetch_next_batch(scene_, rng_, B, sampler_);
         const auto res = trainer_->train_batch_step_ex(
             batch_cams, batch_targets, batch_w, batch_h, bg_iter, loss_cfg_, ac, opts);
         last_loss_ = res.loss;
@@ -476,7 +478,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
         if (cfg_.use_mcmc) {
             if (in_density && iter % cfg_.mcmc_interval == 0) {
                 trainer_->flush_async();
-                const auto ds = density_->run_mcmc_step(cfg_, iter * 7919u + 13u);
+                const auto ds = density_->run_mcmc_step(cfg_, iter * 7919u + 13u, &scene_);
                 if (ds.cloned) { density_->reorder_morton(); topology_changed = true; }
             }
             if (iter <= cfg_.densify_until_iter && cfg_.mcmc_noise_lr > 0.0f) {
@@ -582,13 +584,8 @@ void LiveTrainSession::run_periodic_eval() {
 }
 
 void LiveTrainSession::save_checkpoint(const std::string& model_dir) const {
-    save_instantgs_metadata(model_dir, scene_, rast_.compact_box_mult(), cfg_.white_background, eval_split_);
-    const std::string iter_dir = model_dir + "/point_cloud/iteration_" + std::to_string(iter_);
-    const std::string ply_out = iter_dir + "/point_cloud.ply";
-    trainer_->export_ply(ply_out);
-    if (save_resume_) {
-        trainer_->save_optimizer_state(iter_dir + "/optimizer.bin", (cfg_.opt_poses || cfg_.opt_pp) ? &scene_.train_views : nullptr, &scene_.train_views);
-    }
+    save_training_checkpoint(model_dir, iter_, *trainer_, scene_, cfg_, rast_.compact_box_mult(),
+                             eval_split_, save_resume_);
 }
 
 void LiveTrainSession::export_splat(const std::string& path) const {

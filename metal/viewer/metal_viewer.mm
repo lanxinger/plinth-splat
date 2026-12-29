@@ -382,9 +382,10 @@ void build_orbit_cameras_from_points(
 
 void build_frustum(OverlayVertex* out, const igs::CameraEntry& camera) {
     OverlayVertex corners[5]{};
+    const auto offset = igs::entry_principal_offset(camera);
     for (int i = 0; i < 5; ++i) {
-        const double x = (i == 1 || i == 2 ? 1.0 : -1.0) * camera.width / (2.0 * camera.fx);
-        const double y = (i >= 2 ? 1.0 : -1.0) * camera.height / (2.0 * camera.fy);
+        const double x = ((i == 1 || i == 2 ? 0.5 : -0.5) - offset[0]) * camera.width / camera.fx;
+        const double y = ((i >= 2 ? 0.5 : -0.5) - offset[1]) * camera.height / camera.fy;
         corners[i].x = static_cast<float>(camera.position[0]);
         corners[i].y = static_cast<float>(camera.position[1]);
         corners[i].z = static_cast<float>(camera.position[2]);
@@ -411,6 +412,8 @@ void apply_gt_view_fov(IgsCamera& cam, const igs_metal::ColmapView& gt_view) {
         cam.tan_fovy = gt_view.camera.tan_fovy;
         cam.projection[0] = 1.0f / cam.tan_fovx;
         cam.projection[5] = 1.0f / cam.tan_fovy;
+        cam.projection[8] = 2.f * gt_view.camera.cx_offset_frac;
+        cam.projection[9] = 2.f * gt_view.camera.cy_offset_frac;
     }
 }
 
@@ -930,26 +933,26 @@ StagedViewerScene stage_viewer_scene(
                      " Gaussians from " + path + " (SH deg " + std::to_string(st.ply.sh_degree) +
                      mtag + ") on " + ctx.device_name() + "\n";
     } else if (ext == ".ply") {
-        st.ply = igs::load_ply(path);
+        st.ply = igs::load_ply(path, igs::PlySHStorage::OmitUnusedBands);
         st.model.model_path = path;
         build_orbit_cameras_from_points(st.ply.xyz.data(), static_cast<uint32_t>(st.ply.count), win_w, win_h, st.model);
 
         const size_t P = static_cast<size_t>(st.ply.count);
-        st.sh_q = igs_metal::quantize_sh_rest(st.ply.f_rest.data(), P, st.ply.sh_degree);
+        if (!st.ply.f_rest.empty()) st.sh_q = igs_metal::quantize_sh_rest(st.ply.f_rest.data(), P, st.ply.sh_degree);
         st.sh_degree = static_cast<uint32_t>(st.ply.sh_degree);
         st.compact_box_mult = static_cast<float>(st.model.compact_box_mult);
         st.log_msg = "InstantGS Metal Viewer loaded " + std::to_string(P) +
                      " Gaussians from standalone PLY " + path + " on " + ctx.device_name() + "\n";
     } else {
         st.model = igs::load_model_folder(path, iteration);
-        st.ply = igs::load_ply(st.model.ply_path);
+        st.ply = igs::load_ply(st.model.ply_path, igs::PlySHStorage::OmitUnusedBands);
         const auto input_ply = std::filesystem::path(st.model.model_path) / "input.ply";
         if (std::filesystem::is_regular_file(input_ply)) {
             st.sfm_points = igs::load_points(input_ply.string());
         }
 
         const size_t P = static_cast<size_t>(st.ply.count);
-        st.sh_q = igs_metal::quantize_sh_rest(st.ply.f_rest.data(), P, st.ply.sh_degree);
+        if (!st.ply.f_rest.empty()) st.sh_q = igs_metal::quantize_sh_rest(st.ply.f_rest.data(), P, st.ply.sh_degree);
         st.sh_degree = static_cast<uint32_t>(st.ply.sh_degree);
         st.compact_box_mult = static_cast<float>(st.model.compact_box_mult);
         st.log_msg = "InstantGS Metal Viewer loaded " + std::to_string(P) +
@@ -1004,6 +1007,8 @@ igs_metal::CameraParams to_metal_camera(const IgsCamera& cam) {
     std::memcpy(out.campos, cam.campos, sizeof(cam.campos));
     out.tan_fovx = cam.tan_fovx;
     out.tan_fovy = cam.tan_fovy;
+    out.cx_offset_frac = 0.5f * cam.projection[8];
+    out.cy_offset_frac = 0.5f * cam.projection[9];
     return out;
 }
 
@@ -1264,6 +1269,8 @@ public:
         u.proj_y = cam.projection[5];
         u.proj_z = cam.projection[10];
         u.proj_w = cam.projection[14];
+        u.cx_shift = cam.projection[8];
+        u.cy_shift = cam.projection[9];
         u.pixel_x = 2.0f / static_cast<float>(width);
         u.pixel_y = 2.0f / static_cast<float>(height);
         u.point_size = 2.5f;
@@ -2196,6 +2203,9 @@ int main(int argc, char** argv) {
                 e.rotation = v.rotation;
                 e.fx = v.fx;
                 e.fy = v.fy;
+                e.has_pp = true;
+                e.cx = igs_metal::camera_cx_px(v.camera, v.width);
+                e.cy = igs_metal::camera_cy_px(v.camera, v.height);
                 model.train_cameras.push_back(e);
             };
             for (const auto& v : cs.test_views) {
@@ -3700,8 +3710,8 @@ int main(int argc, char** argv) {
                     const float rad_fb2 = rad_fb * rad_fb;
                     const float fx = float(fbw) / (2.0f * cur_cam.tan_fovx);
                     const float fy = float(fbh) / (2.0f * cur_cam.tan_fovy);
-                    const float cx = 0.5f * float(fbw);
-                    const float cy = 0.5f * float(fbh);
+                    const float cx = 0.5f * float(fbw) * (1.f + cur_cam.projection[8]);
+                    const float cy = 0.5f * float(fbh) * (1.f + cur_cam.projection[9]);
                     const float* vm = cur_cam.view;
                     bool any_deleted = false;
                     for (uint32_t i = 0; i < edit.base_count; ++i) {
