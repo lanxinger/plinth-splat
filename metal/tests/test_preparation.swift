@@ -714,45 +714,59 @@ struct PreparationTests {
     }
 
     static func testPresets() {
+        let enabled = TrainingStrategies(shuffleViews: true, optimizerPruning: true, multiviewError: true)
+        let disabled = TrainingStrategies()
         var training = TrainingParams()
-        training.apply(.quick)
-        precondition(training.iterations == 3000 && training.resolution == -2 && training.maxGaussians == 500_000)
-        precondition(training.strategies == TrainingStrategies(shuffleViews: true, optimizerPruning: true, multiviewError: true))
-        training.strategies.shuffleViews = false
-        training.strategies.optimizerPruning = true
-        training.strategies.multiviewError = true
-        precondition(training.strategies == TrainingStrategies(optimizerPruning: true, multiviewError: true))
-        training.apply(.quick)
-        precondition(training.strategyOverride == nil && training.strategies == .quick)
-        training.iterations = 2_500
-        precondition(training.maxGaussians == 500_000 && training.strategies == TrainingStrategies())
-        training.apply(.quick)
-        training.batchSize = 1
-        precondition(training.strategies == TrainingStrategies())
-        training.batchSize = 0
-        training.progressive = false
-        precondition(training.strategies == TrainingStrategies())
-        training.progressive = true
-        training.use2DGS = true
-        precondition(training.strategies == TrainingStrategies())
-        training.use2DGS = false
-        training.resumePath = "/resumed"
-        precondition(training.strategies == TrainingStrategies())
-        training.resumePath = ""
-        training.resolution = 2
-        precondition(training.maxGaussians == 0 && training.strategies == TrainingStrategies())
-        training.apply(.quick)
-        training.qualityPreset = 2
-        precondition(training.maxGaussians == 0 && training.strategies == TrainingStrategies())
-        training.apply(.quick)
-        training.useMCMC = true
-        precondition(training.maxGaussians == 0 && training.strategies == TrainingStrategies())
-        training.apply(.standard)
-        precondition(training.strategies == TrainingStrategies())
-        precondition(training.resolution == -1 && training.iterations == 15_000 && training.maxGaussians == 0)
-        training.apply(.highQuality)
-        precondition(training.strategies == TrainingStrategies())
-        precondition(training.resolution == 1 && training.iterations == 30_000 && training.maxGaussians == 0)
+        precondition(training.preset == .standard && training.strategies == enabled)
+        for preset in TrainingPreset.allCases {
+            training.apply(preset)
+            precondition(training.strategyOverride == nil && training.strategies == enabled)
+            switch preset {
+            case .quick:
+                precondition(training.iterations == 3_000 && training.resolution == -2 && training.qualityPreset == 0)
+                precondition(training.maxGaussians == 500_000)
+            case .standard:
+                precondition(training.iterations == 15_000 && training.resolution == -1 && training.qualityPreset == 2)
+                precondition(training.maxGaussians == 0 && training.useBilaGrid && training.emaFinal && !training.optPP)
+            case .highQuality:
+                precondition(training.iterations == 30_000 && training.resolution == 1 && training.qualityPreset == 2)
+                precondition(training.maxGaussians == 0 && training.useBilaGrid && training.emaFinal && training.optPP)
+            }
+            var custom = training
+            custom.iterations -= 500
+            precondition(custom.strategies == disabled)
+            precondition(custom.maxGaussians == training.maxGaussians)
+            custom.strategies.multiviewError = true
+            precondition(custom.strategies == TrainingStrategies(multiviewError: true))
+
+            custom = training
+            custom.batchSize = 1
+            precondition(custom.strategies == disabled)
+            custom.batchSize = 0
+            custom.progressive = false
+            precondition(custom.strategies == disabled)
+            custom.progressive = true
+            custom.use2DGS = true
+            precondition(custom.strategies == disabled)
+            custom.use2DGS = false
+            custom.resumePath = "/resumed"
+            precondition(custom.maxGaussians == 0 && custom.strategies == disabled)
+            custom.resumePath = ""
+            custom.resolution = 2
+            precondition(custom.maxGaussians == 0 && custom.strategies == disabled)
+            custom = training
+            custom.qualityPreset = preset == .quick ? 2 : 0
+            precondition(custom.maxGaussians == 0 && custom.strategies == disabled)
+            custom = training
+            custom.useMCMC = true
+            precondition(custom.maxGaussians == 0 && custom.strategies == disabled)
+
+            training.strategies.shuffleViews = false
+            precondition(training.strategies == TrainingStrategies(optimizerPruning: true, multiviewError: true))
+            training.strategies.optimizerPruning = false
+            training.strategies.multiviewError = false
+            precondition(training.strategyOverride == disabled && training.strategies == disabled)
+        }
 
         var options = PreprocessOptions()
         precondition(options.imagePreparationPreset == .fast)

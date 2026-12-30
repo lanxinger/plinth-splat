@@ -222,7 +222,19 @@ Import accepts v2, v3 and v4. Plinth keeps the original axes of its v2 exports. 
 
 ### Training strategies
 
-Studio exposes **Shuffle Camera Passes**, **Optimizer-Guided Pruning** and **Multi-View Error Refinement** in **Advanced Settings → Expert Tuning**. Both interactive and batch Quick enable all three for a fresh 3,000-step 3D preview with Auto quality, progressive resolution and automatic batch size. Other schedules and resumes keep the original defaults. Selecting a training preset resets manual strategy overrides. MCMC always shuffles views and replaces both standard refinement operations, so Studio hides those controls and the CLI rejects conflicting flags.
+Studio enables **Shuffle Camera Passes**, **Optimizer-Guided Pruning** and **Multi-View Error Refinement** by default for fresh 3D training with **Progressive Mips** on, **Batch Size** set to **Auto** and the following preset settings.
+
+| Training Quality | Iterations | Image Size | Training Schedule | Splat growth limit |
+|---|---:|---|---|---:|
+| Quick | 3,000 | Preview | Auto | 500,000 |
+| Standard | 15,000 | Auto | Quality | 2,000,000 |
+| High Quality | 30,000 | Full | Quality | 2,000,000 |
+
+Use **Advanced Settings → Expert Tuning** to switch each strategy on or off. Studio saves your choices until you select a training preset again. The Batch Queue uses its own selected preset and ignores interactive overrides.
+
+The strategies default to off if you change the iteration count, image size or training schedule, set a fixed batch size, or disable Progressive Mips. They also default to off for 2DGS and checkpoint resumes. Manual choices still take precedence.
+
+The CLI keeps these flags opt-in. Pass `--shuffle_views --optimizer_prune_fraction 0.02 --multiview_error` to match Studio's strategy settings. MCMC always shuffles views and replaces both standard refinement operations, so Studio hides those controls and the CLI rejects conflicting flags.
 
 Optimizer-guided pruning ranks eligible splats using the bias-corrected second Adam moment for opacity, divided by squared transmittance. It protects candidate parents even if their children would exceed the growth limit. At 3,000 Quick iterations, it can prune at steps 300, 600, 900, 1,200 and 1,500. It skips the final structure step so training has time to reuse the freed capacity. This can trade detail for speed. Per-splat moment ages are tracked during a run. A resumed optimizer treats existing slots as having history from step zero. Camera order also restarts on resume using the seed and resume iteration.
 
@@ -428,7 +440,26 @@ On an Apple M4 Pro, the original three-seed comparison against Quick at `b4dbb9c
 
 With all three enabled, mean PSNR improved on Train (+0.145 dB), DrJohnson (+0.114 dB) and Truck (+0.201 dB). On Playroom, the first three seeds (42, 137, 2026) lost 0.053 dB. Adding five more paired seeds (7, 73, 313, 997, 12345) brought Playroom's eight-seed mean to +0.178 dB and +0.00131 SSIM. Across these 17 pairs, all three together trained faster every time and improved both quality scores in 12 runs. Individual seeds can regress. The comparison used unmasked scenes with fixed poses and no depth supervision.
 
-The headless Studio runner compares the original Quick settings, each strategy by itself and all three together. It uses three training seeds and the same held-out split for each scene. Provide the original `tandt_db` directory with `db/{playroom,drjohnson}` and `tandt/{train,truck}` subdirectories.
+### Standard and High Quality training comparison
+
+On the same M4 Pro, 120 fresh Studio sessions compared each tier at `4fc36eb` with the three strategies disabled, enabled individually and enabled together. The comparison used seeds 42, 137 and 2026 on Playroom, Train, DrJohnson and Truck. Every run used the same starting cloud and held-out split for its scene. Quality changes are means over the 12 matched runs in each tier. Time changes compare total training seconds. A scene passes when mean PSNR and SSIM both increase and training time rises by at most 5%.
+
+| Tier | Strategies | Δ PSNR (dB) | Δ SSIM | Δ time | Scenes passed |
+|---|---|---:|---:|---:|---:|
+| Standard | Shuffle | +0.0203 | +0.001467 | −1.31% | 3/4 |
+| Standard | Optimizer pruning | −0.0032 | +0.000144 | −5.69% | 1/4 |
+| Standard | Multi-view error | +0.0133 | +0.000395 | +0.35% | 4/4 |
+| Standard | All three | +0.0156 | +0.001506 | −6.62% | 4/4 |
+| High Quality | Shuffle | +0.0067 | +0.001110 | −2.40% | 3/4 |
+| High Quality | Optimizer pruning | +0.0127 | +0.000395 | −6.36% | 1/4 |
+| High Quality | Multi-view error | +0.0035 | −0.000138 | +0.91% | 1/4 |
+| High Quality | All three | +0.0300 | +0.001708 | −7.31% | 4/4 |
+
+With all three enabled, training took less time in all 24 matched runs. SSIM increased in 23 runs and PSNR in 17. The largest PSNR drop was 0.156 dB on Standard Playroom at seed 2026. Multi-view error alone took 6.69% longer on High Quality Train at seed 42, the only individual run over the 5% threshold. These measurements use unmasked photos with supplied camera poses and no depth supervision. They exclude camera alignment.
+
+### Running the training comparisons
+
+The headless Studio runner compares each tier with the strategies off, enabled individually and enabled together. It uses three training seeds and the same held-out split for each scene. Provide the original `tandt_db` directory with `db/{playroom,drjohnson}` and `tandt/{train,truck}` subdirectories.
 
 ```bash
 python3 metal/scripts/benchmark_workspace.py -- bash -ec '
@@ -440,7 +471,9 @@ python3 metal/scripts/benchmark_workspace.py -- bash -ec '
 '
 ```
 
-By default the control uses the same binary with all three switches off. Use `--baseline` to supply a separate trial binary. Run the comparison again with `--pairs` for the three two-strategy combinations and a fresh control. Choose a new output directory for each comparison. The report checks for higher mean test PSNR and SSIM and no more than 5% longer training time on **each** scene. It measures the training loop in four-step calls including one final holdout evaluation. Loading, interactive rendering, image preparation and export are excluded.
+The runner defaults to Quick. Add `--tier standard` or `--tier high-quality` to the `benchmark_quick.py` command and choose a new `--out` directory for each comparison. Standard uses 15,000 steps at Auto resolution. High Quality uses 30,000 steps at full resolution and refines the principal point. Both enable the bilateral grid and final EMA and use the trainer's default splat growth limit.
+
+The row named after the tier is the control with all three switches off. **Combined** matches the new Studio strategy defaults. Use `--baseline` to supply a separate trial binary. Run the comparison again with `--pairs` for the three two-strategy combinations and a fresh control. The report checks for higher mean test PSNR and SSIM and no more than 5% longer training time on **each** scene. It measures the training loop in four-step calls including one final holdout evaluation. Loading, interactive rendering, image preparation and export are excluded.
 
 ### Multi-Scene Real-World Benchmarks (Tanks & Temples + Deep Blending, `-r 2 --eval`)
 Download scenes selectively via HTTP Range:
