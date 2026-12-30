@@ -106,11 +106,15 @@ struct InstantGSStudioApp: App {
             }
 
             CommandGroup(replacing: .newItem) {
-                Button("Open Photos, Video, or Scene…") {
+                Button("New Splat") { vm.requestDiscard(.startOver) }
+                    .keyboardShortcut("n", modifiers: .command)
+                    .disabled(vm.probe == nil || vm.isWritingProject || vm.isProcessingEdit)
+
+                Button("Open Capture, Project, or Scene…") {
                     vm.openPanelForInput()
                 }
                 .keyboardShortcut("o", modifiers: .command)
-                .disabled(vm.isWorkingPhase)
+                .disabled(vm.isWorkingPhase || vm.isWritingProject || vm.isProcessingEdit)
 
                 Menu("Open Recent") {
                     if vm.recentItems.isEmpty {
@@ -127,24 +131,23 @@ struct InstantGSStudioApp: App {
                         }
                     }
                 }
-                .disabled(vm.recentItems.isEmpty || vm.isWorkingPhase)
+                .disabled(vm.recentItems.isEmpty || vm.isWorkingPhase || vm.isWritingProject || vm.isProcessingEdit)
+
+                Divider()
+                Button("Save Project…") { vm.saveStudioProject() }
+                    .keyboardShortcut("s", modifiers: .command)
+                    .disabled(!vm.canSaveStudioProject)
+                Button("Save COLMAP Cameras…") { vm.saveCameras() }
+                    .disabled(!vm.canSaveCameras)
 
                 Button("Batch Queue…") {
                     vm.showBatchQueue = true
                 }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
 
-                Button("Export…") {
-                    if vm.isReadyPhase {
-                        vm.showSceneInspector = true
-                        vm.readyTab = .export
-                    } else if vm.hasScene {
-                        vm.showLiveExportSheet = true
-                    }
-                    vm.stage = .export
-                }
+                Button("Export…") { vm.openExport() }
                 .keyboardShortcut("e", modifiers: .command)
-                .disabled(!vm.hasScene || vm.isSparsePreviewOnly)
+                .disabled(!vm.hasScene || vm.isSparsePreviewOnly || vm.isLoadingScene || vm.isPreprocessing || vm.isWritingProject)
 
                 Button("Save Snapshot…") {
                     vm.saveSnapshotPNG()
@@ -152,12 +155,6 @@ struct InstantGSStudioApp: App {
                 .keyboardShortcut("s", modifiers: [.command, .shift])
                 .disabled(!vm.hasScene || vm.isSparsePreviewOnly)
 
-                Divider()
-
-                Button("Start Over") {
-                    vm.requestDiscard(.startOver)
-                }
-                .disabled(vm.probe == nil && !vm.hasScene)
             }
 
             CommandGroup(replacing: .undoRedo) {
@@ -170,7 +167,7 @@ struct InstantGSStudioApp: App {
                     }
                 }
                 .keyboardShortcut("z", modifiers: .command)
-                .disabled(!vm.isEditingTextField && !vm.snapshot.canUndo)
+                .disabled(vm.isWritingProject || (!vm.isEditingTextField && !vm.snapshot.canUndo))
 
                 Button(vm.isEditingTextField ? "Redo" : "Redo Edit") {
                     let editingText = vm.isEditingTextField || (NSApp.keyWindow?.firstResponder is NSTextView)
@@ -181,7 +178,7 @@ struct InstantGSStudioApp: App {
                     }
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(!vm.isEditingTextField && !vm.snapshot.canRedo)
+                .disabled(vm.isWritingProject || (!vm.isEditingTextField && !vm.snapshot.canRedo))
             }
 
             CommandGroup(before: .toolbar) {
@@ -233,30 +230,33 @@ struct InstantGSStudioApp: App {
                     vm.requestDiscard(.retrain)
                 }
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(vm.selectedURL == nil || vm.probe?.isTrainedScene == true || vm.isWorkingPhase)
+                .disabled(!vm.canStartSplat)
 
                 Button(vm.isRunningTraining ? "Pause Training" : "Resume Training") {
                     vm.togglePauseTraining()
                 }
-                .disabled(!vm.snapshot.isLiveTraining || vm.snapshot.isFinished)
+                .disabled(!vm.canPauseSplat)
+
+                Button("Continue Project Training…") { vm.continueStudioProject() }
+                    .disabled(!vm.canContinueStudioProject)
 
                 Divider()
 
                 Button("Evaluate Train / Test") {
                     vm.runEvaluation()
                 }
-                .disabled(!vm.snapshot.isLiveTraining || vm.isEvaluating)
+                .disabled(vm.isWritingProject || (!vm.snapshot.isLiveTraining || vm.isEvaluating))
 
                 Button("Finish Training Now") {
                     vm.requestFinishTrainingEarly()
                 }
-                .disabled(!vm.snapshot.isLiveTraining || vm.snapshot.isFinished || vm.snapshot.iteration == 0 || vm.isProcessingEdit)
+                .disabled(vm.isWritingProject || (!vm.snapshot.isLiveTraining || vm.snapshot.isFinished || vm.snapshot.iteration == 0 || vm.isProcessingEdit))
 
                 Button("Hand Off to Edit Scene") {
                     vm.showSceneInspector = true
                     vm.requestHandoffToEdit(targetTab: .edit, autosave: true)
                 }
-                .disabled(!vm.hasScene || vm.isProcessingEdit)
+                .disabled(vm.isWritingProject || (!vm.hasScene || vm.isProcessingEdit))
             }
         }
     }

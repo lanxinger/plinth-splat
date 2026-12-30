@@ -56,11 +56,7 @@ struct WorkingSidebarView: View {
 
             if activeStep == 2 {
                 VStack(alignment: .leading, spacing: 4) {
-                    if isPaused {
-                        Text("Paused at iteration \(Int(s.iteration).formatted()) of \(Int(s.maxIterations).formatted())")
-                            .font(PlinthDesign.bodyMediumFont(11.5))
-                            .foregroundStyle(PlinthDesign.warning)
-                    } else if eta > 0.1 {
+                    if !isPaused && eta > 0.1 {
                         Text("\(formatDuration(eta)) left")
                             .font(PlinthDesign.bodyFont(11.5))
                             .foregroundStyle(PlinthDesign.secondaryText)
@@ -73,7 +69,7 @@ struct WorkingSidebarView: View {
                 }
 
                 Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 5) {
-                    detailGridRow("Iteration", "\(s.iteration) / \(s.maxIterations)")
+                    detailGridRow("Iteration", "\(s.iteration.formatted()) / \(s.maxIterations.formatted())")
                     detailGridRow("Loss", String(format: "%.4f", s.loss))
                     detailGridRow("Photo match", s.psnr > 0 ? formatPSNRWithQuality(Double(s.psnr), decimals: 2) : "—")
                     if let e = vm.evalResult {
@@ -101,16 +97,6 @@ struct WorkingSidebarView: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                Toggle("Live Charts", isOn: $vm.showChartsStrip)
-                    .toggleStyle(.checkbox)
-                    .disabled(vm.metricsHistory.isEmpty)
-                Spacer()
-                Toggle("Logs", isOn: $vm.showLogDrawer)
-                    .toggleStyle(.checkbox)
-            }
-            .font(PlinthDesign.bodyFont(11.5))
-
             Spacer()
 
             if vm.hasScene {
@@ -127,11 +113,11 @@ struct WorkingSidebarView: View {
                         .disabled(vm.isEvaluating || vm.isLoadingScene || vm.isProcessingEdit)
                     }
 
-                    Button(vm.isRunningTraining ? "Pause" : "Resume") {
-                        vm.togglePauseTraining()
+                    if isPaused {
+                        Button("Save Project…") { vm.saveStudioProject() }
+                            .buttonStyle(PlinthSecondaryButtonStyle(compact: true, fullWidth: true))
+                            .disabled(!vm.canSaveStudioProject)
                     }
-                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true, fullWidth: true))
-                    .disabled(vm.isEvaluating || vm.isLoadingScene)
 
                     if vm.params.evalSplit {
                         Button(vm.isEvaluating ? "Evaluating…" : "Evaluate Train / Test") {
@@ -147,13 +133,6 @@ struct WorkingSidebarView: View {
                     .buttonStyle(PlinthSecondaryButtonStyle(compact: true, fullWidth: true))
                     .disabled(!vm.hasScene || vm.isExporting)
                 }
-
-                Button("Cancel") {
-                    vm.requestDiscard(.cancelWork)
-                }
-                .buttonStyle(PlinthDestructiveButtonStyle(compact: true, fullWidth: true))
-                // With a photo open, Esc closes the photo instead.
-                .keyboardShortcut(vm.selectedPhotoIndex == nil ? .cancelAction : nil)
             }
         }
         .padding(18)

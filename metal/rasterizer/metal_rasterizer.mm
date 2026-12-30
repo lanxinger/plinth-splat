@@ -2712,20 +2712,27 @@ double MetalRasterizer::backward_preprocess(
 }
 
 const float* MetalRasterizer::export_sh_rest(std::vector<float>& scratch, bool snapshot) const {
+    return export_sh_rest_range(scratch, 0, count_, snapshot);
+}
+
+const float* MetalRasterizer::export_sh_rest_range(std::vector<float>& scratch, uint32_t first,
+                                                   uint32_t count, bool snapshot) const {
+    if (first > count_ || count > count_ - first) throw std::out_of_range("Invalid SH export range");
     scratch.clear();
-    if (!count_ || !sh_degree_) return nullptr;
+    if (!count || !sh_degree_) return nullptr;
     const uint32_t dst = igs_sh_stride(sh_degree_);
     const float* src = sh_rest_f_.data_as<float>();
+    if (src) src += size_t(first) * 3 * sh_stride_;
     if (src && !snapshot && dst == sh_stride_) return src;
-    scratch.resize(size_t(count_) * 3 * dst);
+    scratch.resize(size_t(count) * 3 * dst);
     if (src) {
-        copy_sh_channels(scratch.data(), dst, src, sh_stride_, count_);
+        copy_sh_channels(scratch.data(), dst, src, sh_stride_, count);
     } else {
         const auto* codes = sh_rest_q_.data_as<int8_t>();
-        for (size_t i = 0; i < count_; ++i) {
+        for (size_t i = 0; i < count; ++i) {
             for (uint32_t j = 0; j < igs_sh_dim(sh_degree_); ++j) {
                 float rgb[3];
-                decode_sh_rest_coeff(codes, i, j, rgb, sh_stride_ == IGS_SH4_REST_COEFFS ? 4 : 3);
+                decode_sh_rest_coeff(codes, first + i, j, rgb, sh_stride_ == IGS_SH4_REST_COEFFS ? 4 : 3);
                 for (int c = 0; c < 3; ++c) scratch[(3 * i + c) * dst + j] = rgb[c];
             }
         }

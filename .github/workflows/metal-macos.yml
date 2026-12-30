@@ -17,8 +17,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Test benchmark cleanup
-        run: python3 -m unittest -v metal.tests.test_benchmark_cleanup
+      - name: Test benchmark cleanup and COLMAP photo holdouts
+        run: python3 -m unittest -v metal.tests.test_benchmark_cleanup metal.tests.test_holdout
 
       - name: Install build dependencies
         run: brew install ninja glfw webp zstd

@@ -136,6 +136,60 @@ void test_optimizer_scene_changes(MetalContext& ctx, const fs::path& dir) {
     check(rast.gaussian_count() == 7 && tr.step() == 3, "pruning discarded migrated optimizer state");
 }
 
+void test_streamed_ply(MetalContext& ctx, const fs::path& dir) {
+    constexpr uint32_t P = 8192 + 5;  // A full batch and part of a packed SH block.
+    std::vector<float> xyz(3*P), sc(3*P, -2), q(4*P), op(P), dc(3*P), rest(72*P), filter(P);
+    for (size_t i = 0; i < P; ++i) {
+        xyz[3*i] = float(i);
+        dc[3*i+1] = float(i % 23) / 32;
+        op[i] = float(i % 7) - 3;
+        q[4*i] = 1;
+        filter[i] = float(i % 11) * .001f;
+        for (size_t j = 0; j < 72; ++j) rest[72*i+j] = float((i + j) % 31) / 64;
+    }
+    const auto path = (dir / "streamed.ply").string();
+    const auto codes = quantize_sh_rest(rest.data(), P, 4);
+    for (bool packed : {false, true}) {
+        MetalRasterizer rast(ctx);
+        GaussianScene scene{P, 4, 1, xyz.data(), sc.data(), q.data(), op.data(), dc.data()};
+        if (packed) { scene.sh_rest_q = codes.data(); scene.sh_rest_q_bytes = codes.size(); }
+        else scene.sh_rest_f = rest.data();
+        rast.upload_gaussians(scene);
+        if (!packed) rast.set_sh_degree(3);  // SH4 storage during warmup.
+        rast.set_filter_3d_values(filter.data(), P);
+        MetalTrainer trainer(ctx, rast);
+        trainer.init_ppisp({0}, {0});
+        trainer.mutable_ppisp_state().mutable_params()[0] = 0.5;
+        OwnedGaussianData full, loaded;
+        trainer.decimate_for_export(P, full);  // Full-resolution reference, with identical baking.
+        trainer.export_ply(path, "checkpoint-42");
+        std::string id;
+        load_ply_gaussians(path, loaded, &id);
+        check(id == "checkpoint-42" && loaded.count == P && loaded.sh_degree == full.sh_degree &&
+              loaded.means3D == full.means3D && loaded.scales_raw == full.scales_raw &&
+              loaded.rotations == full.rotations && loaded.opacities == full.opacities &&
+              loaded.sh_dc == full.sh_dc && loaded.sh_rest_f == full.sh_rest_f,
+              "Streamed PLY differs from full-scene export");
+        check(!std::memcmp(dc.data(), rast.sh_dc_buf().data(), 3*P*sizeof(float)), "PLY changed training colors");
+    }
+
+    // Fail while producing the tail of a replacement file.
+    bool failed = false;
+    try {
+        export_ply_chunks(path, P, 0, [&](uint32_t first, uint32_t n) {
+            if (first) throw std::runtime_error("Simulated interruption");
+            return ExportGaussianData{n, 0, xyz.data(), sc.data(), q.data(), op.data(), dc.data(), nullptr, {}};
+        });
+    } catch (const std::runtime_error&) { failed = true; }
+    OwnedGaussianData previous;
+    std::string id;
+    load_ply_gaussians(path, previous, &id);
+    check(failed && id == "checkpoint-42" && previous.count == P && previous.sh_degree == 4,
+          "Interrupted PLY save replaced previous checkpoint");
+    for (const auto& entry : fs::directory_iterator(dir))
+        check(!entry.path().filename().string().starts_with(".igs-ply-"), "Stale PLY staging file");
+}
+
 void test_sh4(MetalContext& ctx, const fs::path& dir) {
     constexpr uint32_t P = 35, W = 80, H = 64;  // Include a partial second quantization block.
     std::vector<float> xyz(3*P), sc(3*P, -2.5f), q(4*P), op(P, 1.f);
@@ -289,6 +343,7 @@ int main() {
         fs::create_directories(dir);
         MetalContext ctx;
         test_sh4(ctx, dir);
+        test_streamed_ply(ctx, dir);
         test_sh4_decimation(ctx, dir);
         test_optimizer_scene_changes(ctx, dir);
     } catch (const std::exception& e) {

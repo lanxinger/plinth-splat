@@ -144,7 +144,7 @@ Example:
 | `-i`, `--images` | `images` | Images subdirectory name (auto-detects `images_<r>` when `-r` is `2`, `4`, or `8`) |
 | `-r`, `--resolution` | `-1` | `1/2/4/8` divides size; other `>1` sets width; `-1` caps width at `1600` |
 | `--iterations` | `1000` | Total training iterations |
-| `--eval` | off | Hold out every 8th camera for test PSNR and 11×11 SSIM evaluation |
+| `--eval` | off | [Hold out test photos](#held-out-photos) for PSNR and 11×11 SSIM evaluation. COLMAP reserves one in eight registered source photos. |
 | `-w`, `--white_background` | off | Use white background instead of black |
 | `--compact_box_mult` | `0.25` | Compact tile-culling box multiplier |
 | `--lambda_dssim` | `0.2` | D-SSIM loss weight (`lambda_l1 = 1 - lambda_dssim`) |
@@ -232,7 +232,7 @@ Studio enables **Shuffle Camera Passes**, **Optimizer-Guided Pruning** and **Mul
 
 Use **Advanced Settings → Expert Tuning** to switch each strategy on or off. Studio saves your choices until you select a training preset again. The Batch Queue uses its own selected preset and ignores interactive overrides.
 
-The strategies default to off if you change the iteration count, image size or training schedule, set a fixed batch size, or disable Progressive Mips. They also default to off for 2DGS and checkpoint resumes. Manual choices still take precedence.
+The strategies default to off if you change the iteration count, image size or training schedule, set a fixed batch size, or disable Progressive Mips. They also default to off for 2DGS and manual checkpoint resumes. Manual choices still take precedence. **Continue Training** from a Plinth project restores the saved strategy choices.
 
 The CLI keeps these flags opt-in. Pass `--shuffle_views --optimizer_prune_fraction 0.02 --multiview_error` to match Studio's strategy settings. MCMC always shuffles views and replaces both standard refinement operations, so Studio hides those controls and the CLI rejects conflicting flags.
 
@@ -309,11 +309,26 @@ cmake --build build -j --target instantgs-studio
 open build/PlinthSplat.app
 ```
 
-- **Studio** puts the viewport above a thumbnail grid with optional mask previews, a photo card, live charts and a console. The sidebar follows the run from Configure through Working to Ready. Studio caches small photo and mask previews in memory with a target of 1/64 of system RAM, up to 200 MiB.
+- **Studio** shows the current stage above the viewport. The toolbar keeps progress, run controls, Save Project (⌘S) and Export (⌘E) visible with the inspector hidden (⌥⌘0). Use ⌘O to open a capture, project or trained scene, ⌘R to start training and ⌘N for a new splat. Studio caches small photo and mask previews in memory with a target of 1/64 of system RAM, up to 200 MiB.
 - **Photo Browser** accepts unposed photos, videos (`.mov`/`.mp4`), COLMAP, Polycam, Record3D, ARKit / Nerfstudio `transforms.json`, and trained splat scenes (`.sog`/`.spz`/`.splat`/`.ply` or model folder). Click a training photo to jump to its camera. Use ⌘← and ⌘→ to step through the grid and ⌘0 for an overview.
 - **Configure** has separate controls for Image Preparation and Training Quality (*Quick*, *Standard*, *High Quality*). Advanced Settings includes camera calibration, video extraction, pose estimation, masking, depth, training, geometry and expert tuning.
 - **Working (Live Train sidebar)**: zero-copy Metal 4.1 `MTKView` viewport with clean top-right `.regularMaterial` controls (`RGB` / `Depth`, `Split GT` `⌘G`, `FP16`, `Turntable`, `Show Everything` `⌘0`, `Snapshot` `⇧⌘S`), `Shift`/right-drag pan, trackpad scroll pan & pinch zoom, WASD fly, live step checklist + ETA + metrics grid, optional SwiftUI `Charts` strip, Pause/Resume (`Space`), on-demand GPU Train/Test evaluation, and Cancel.
 - **Ready (`Summary | Edit | Export` sidebar)**: `Summary` displays Photo match / Test PSNR & SSIM / SH degree / time / memory with one-click Export, Edit Scene (seamless Live → Edit handoff baking 3D Mip & 2DGS flattening while keeping the photo browser active), and Change Settings; `Edit` exposes Splat Scale/FOV, FP16 compact (`24 B/G`), Auto-Level, Recenter, Scale/Rotate, collapsible AABB & Sphere crops, GPU Morton decimation, and 10-level Undo/Redo (`⌘Z` / `⇧⌘Z`); `Export` handles PlayCanvas **SOG v3**, **SPZ v4**, `.splat`, PLY/checkpoint, and photo-projected TSDF textured `.usdz` / `.glb` / `.obj` meshes with Quick Look, Reveal in Finder, and Copy Path.
+
+### Projects and camera export
+
+- **Save Project** (⌘S) writes a `.plinthsplat` package. Pause after at least one training step or let the run finish. Save before switching to Edit to include the checkpoint, cameras, training settings and optimizer. Keep the prepared dataset, including photos, masks and depth maps, separately.
+- Open the package and choose **Continue Training** in **Summary**. Select the prepared dataset, review the settings and press ⌘R. A paused run retains its target iteration. A completed run defaults to 3,000 more steps.
+- **Save Project** from Edit or an opened scene saves the current geometry and any available cameras for viewing, editing and export. Use a new name to preserve the original training project. Scene-only copies have no optimizer.
+- **File → Save COLMAP Cameras** creates a new folder containing `sparse/0` and, when available, `rig_manifest.json`. It copies the original `cameras`, `images` and `points3D` files in BIN or TXT format, plus any matching `rigs` and `frames` files. This preserves the source filenames, calibration, poses and tracks. Keep the matching photos separately. The export excludes scene edits and pose adjustments made during training.
+
+The Metal trainer and Studio write PLY files in batches of up to 8,192 splats, including SH4 scenes. This bounds temporary memory for baking and packing. The writer closes the temporary file before replacing the destination.
+
+### Video trimming
+
+Open a video and drag the timeline to preview a frame. Use ← and → to step by one frame, then **Set In** (I) and **Set Out** (O) or drag the purple handles. Both endpoints are included in the range from which Studio selects frames. Keep at least two complete frames. The timeline shows recorded QuickTime timecode when available and elapsed time otherwise.
+
+Trimming requires native alignment and a video track that supports frame seeking with a single continuous edit. Choose **Auto** under **Pose Estimation** for trimmed input. **Reset Trim** restores the whole video and allows Python pose fallback. The selection applies only to the open movie. The Batch Queue and Python CLI use the full video.
 
 ### Image preparation
 
@@ -394,7 +409,9 @@ The first Studio build downloads and verifies the pinned source tarball in the b
 
 Turn on **Advanced Settings → Training & Geometry → Hold out test photos** to measure how well the splat reproduces views excluded from training. Camera estimation may still use these photos. The option is off by default.
 
-Studio uses the same split as the trainer’s `--eval` flag. It reserves every eighth view starting with the first, keeps sibling faces of a 360° or fisheye frame together, and honors paired `transforms_train.json` and `transforms_test.json` files. Once training starts, the grid marks these photos **Held out for testing**. They remain available for preview. **Compare Photo** uses training cameras.
+Studio uses the same split as the trainer’s `--eval` flag. For COLMAP, the Metal and Python loaders sort registered views by filename stem and reserve source photos 1, 9, 17 and so on. With `rig_manifest.json`, all projections of one 360° or fisheye frame count once, at the first registered view of that frame. Each unlisted view counts separately. The Metal loader also checks for the manifest beside nested `colmap/sparse` reconstructions.
+
+Studio honors paired `transforms_train.json` and `transforms_test.json` files. Once training starts, the grid marks test photos **Held out for testing**. They remain available for preview. **Compare Photo** uses training cameras. Both trainers record each view’s split in `cameras.json` for downstream scoring.
 
 Studio reports held-out PSNR and SSIM in **Summary** when training reaches its final iteration, even with periodic scoring off. Use **Test Eval** to measure progress more often. Cancelling during an evaluation discards the incomplete score.
 
@@ -778,7 +795,7 @@ Turns **Plinth Splat** (`PlinthSplat.app`) into a self-contained native macOS ap
 ### Wave 24: Gossamer-Inspired Diagnostics, 3D Frustums & Picking, Motion-Spaced Video & Vision Pair Retrieval
 - **Per-photo SfM diagnostics & "Needs Attention" UX (`IGSStudioEngine.inspectColmapDiagnosticsAtPath:`)**: Parses COLMAP `images.{bin,txt}` point support and `plinth_meta.json` / EXIF EV100 gains (handling `_cs_name_map.json` remapping), classifying photos as **Used** (green), **Used with doubts** (orange: `<40` support points or `>2×` exposure shift), or **Left out** (red: `no_detail` / `no_overlap` / `unregistered`) with **All / Needs Attention** filtering, thumbnail badges, and actionable shooting advice in `PhotoCard`.
 - **Sparse 3D preview, clickable 3D camera frustums (`⌘K`) & live selection (`camera_selected_vert`)**: Adds `loadSparsePreviewAtColmapDir:`, `renderOverlaysToCommandBuffer:`, and `pickCameraAtScreenX:y:` to `IGSStudioEngine`. COLMAP ingests and post-SfM handoffs frame all camera frustums and up to `150k` sparse points immediately before training; clicking any frustum in 3D selects its photo and highlights it in cyan.
-- **Motion-spaced video selection** in `NativeCapturePipeline.swift` uses a single `AVAssetReader` pass to measure motion on a 64×36 luminance grid and favor sharp frames along the camera path. The scanner compares frames up to a quarter second apart to detect slow pans and shortens the interval for fast motion. Static clips and failed scans fall back to time-based sampling. Studio skips paired Live Photo companion movies.
+- **Motion-spaced video selection** in `NativeCapturePipeline.swift` measures motion on a 64×36 luminance grid and favors sharp frames along the camera path. The scanner compares frames up to a quarter second apart to detect slow pans and shortens the interval for fast motion. Static clips and unsupported motion scans can use time-based sampling. A decoder error after reading starts stops extraction and preserves the previous frame set. Studio skips paired Live Photo companion movies.
 - **Apple Vision top-24 pair retrieval (`NativeCoreMLRunner.computeVisionTopKPairs`)**: Computes `VNGenerateImageFeaturePrintObservation` embeddings (zero bundled weights, Apache-clean) for unordered desktop `colmap-metal` sets with `>32` photos and feeds `vision_pairs.txt` into `colmap matches_importer` (with automatic `exhaustive_matcher` fallback).
 - **Verification (`instantgs-metal-wave24-test`, `MTL_SHADER_VALIDATION=1`)**: All 4 tests pass — diagnostics (`used=3, few_points=1, exposure=1, no_detail=1, no_overlap=1`), sparse preview/frustum overlay + cyan highlight + pick HIT/MISS (`bright=448 px, cyan_selected=16 px`), motion-spaced video Y-plane scan (`pan_diff=33.70, pause_diff=0.00`), and Vision FeaturePrint similarity (`similar=0.1440 < dissimilar=0.7831`).
 
@@ -829,8 +846,14 @@ You can also run individual suites.
 ./build/instantgs-metal-wave23-test
 ./build/instantgs-metal-wave24-test
 ./build/instantgs-metal-wave25-test
+./build/instantgs-metal-wave26-test
 ./build/instantgs-studio-test
+./build/instantgs-metal-sh4-test
+ctest --test-dir build --output-on-failure -R '^instantgs-preparation-test$'
+python3 -m unittest -v metal.tests.test_holdout
 ```
+
+Wave 26 and the Python holdout test cover interleaved projections and ordinary photos. The Python test uses only the standard library. The Studio and preparation suites cover project round trips, camera export and video selection. The SH4 suite checks batched PLY output.
 
 ## Python & PyTorch MPS Bindings
 

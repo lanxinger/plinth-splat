@@ -11,7 +11,7 @@ struct ReadySidebarView: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     PlinthLogoView(size: 22, style: .badge)
-                    Text(isOpenedScene ? (s.sceneName.isEmpty ? "Scene Ready" : s.sceneName) : "Your splat is ready")
+                    Text(isOpenedScene ? vm.inputName : "Your splat is ready")
                         .font(PlinthDesign.titleFont(18))
                         .foregroundStyle(PlinthDesign.text)
                         .lineLimit(1)
@@ -106,17 +106,6 @@ struct ReadySidebarView: View {
             .disabled(vm.isEvaluating)
         }
 
-        HStack(spacing: 8) {
-            if !vm.metricsHistory.isEmpty {
-                Toggle("Charts", isOn: $vm.showChartsStrip)
-                    .toggleStyle(.checkbox)
-            }
-            Spacer()
-            Toggle("Logs", isOn: $vm.showLogDrawer)
-                .toggleStyle(.checkbox)
-        }
-        .font(PlinthDesign.bodyFont(11.5))
-
         if let saved = vm.autosavedURL {
             Button("Show Autosaved Splat in Finder") { vm.revealInFinder(saved) }
                 .buttonStyle(PlinthTextButtonStyle())
@@ -143,7 +132,10 @@ struct ReadySidebarView: View {
             .buttonStyle(PlinthSecondaryButtonStyle(compact: true, fullWidth: true))
             .disabled(vm.isProcessingEdit)
 
-            if !isOpenedScene {
+            if vm.canContinueStudioProject {
+                Button("Continue Training…") { vm.continueStudioProject() }
+                    .buttonStyle(PlinthSecondaryButtonStyle(compact: true, fullWidth: true))
+            } else if !isOpenedScene {
                 Button("Change Settings and Redo") {
                     vm.requestDiscard(.changeSettings)
                 }

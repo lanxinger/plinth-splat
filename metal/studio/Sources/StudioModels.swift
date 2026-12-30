@@ -1,3 +1,4 @@
+import CoreMedia
 import Foundation
 import SwiftUI
 
@@ -73,7 +74,7 @@ struct ModelDownloadState {
     var status: String = ""
 }
 
-enum CaptureMode: String, CaseIterable, Identifiable {
+enum CaptureMode: String, CaseIterable, Identifiable, Codable {
     case object
     case environment
 
@@ -106,7 +107,7 @@ enum ImagePreparationPreset: String, CaseIterable {
     var monoDepthMode: MonoDepthMode { self == .fast ? .off : .auto }
 }
 
-enum TrainingPreset: String, CaseIterable, Identifiable {
+enum TrainingPreset: String, CaseIterable, Identifiable, Codable {
     case quick
     case standard
     case highQuality
@@ -318,6 +319,8 @@ enum LensMode: String, CaseIterable, Identifiable {
 
 struct PreprocessOptions {
     var videoFPS: Double = 2.0
+    // Per input, in the video track's presentation timeline. Nil uses the full track.
+    var videoTrim: CMTimeRange?
     var maxFrames: Int = 150
     var lensMode: LensMode = .auto
     var photoMaxFrames: Int = 0
@@ -414,7 +417,7 @@ struct TrainingStrategies: Codable, Equatable {
     static let allEnabled = TrainingStrategies(shuffleViews: true, optimizerPruning: true, multiviewError: true)
 }
 
-struct TrainingParams {
+struct TrainingParams: Codable {
     static let previewResolution = -2
     var preset: TrainingPreset = .standard
     var iterations: Int = 15_000
@@ -462,7 +465,20 @@ struct TrainingParams {
     var annealCompactBox: Bool = true
     var nativePrincipalPoint: Bool = false
     var evalEvery: Int = 0
-    var resumePath: String = ""
+    var resumePath: String = "" {
+        didSet {
+            if resumePath != oldValue { projectResume = nil }
+        }
+    }
+    struct ProjectResume: Codable {
+        let iteration: Int
+        let growthLimit: UInt32
+    }
+    var projectResume: ProjectResume?
+    var minimumIterations: Int {
+        guard let projectResume else { return 500 }
+        return (projectResume.iteration / 500 + 1) * 500
+    }
     var saveResume: Bool = false
     var outputDir: String = ""
 
@@ -473,7 +489,8 @@ struct TrainingParams {
 
     // Auto at 3K uses the quality schedule. Limit growth without truncating input points.
     var maxGaussians: UInt32 {
-        preset == .quick && usesPresetProfile && iterations <= preset.defaultIterations ? 500_000 : 0
+        if let projectResume { return projectResume.growthLimit }
+        return preset == .quick && usesPresetProfile && iterations <= preset.defaultIterations ? 500_000 : 0
     }
 
     var strategies: TrainingStrategies {
@@ -490,7 +507,7 @@ struct TrainingParams {
     mutating func apply(_ preset: TrainingPreset) {
         self.preset = preset
         strategyOverride = nil
-        iterations = preset.defaultIterations
+        iterations = max(minimumIterations, preset.defaultIterations)
         resolution = preset.defaultResolution
         qualityPreset = preset.defaultQualityPreset
         switch preset {
@@ -626,6 +643,7 @@ struct ExportOverwritePrompt {
 }
 
 struct MaskingSignature: Equatable {
+    var videoTrim: CMTimeRange?
     var maskBackend: MaskBackend
     var maskModel: String
     var maskRes: Int
@@ -642,6 +660,7 @@ struct MaskingSignature: Equatable {
     var turntableMode: Bool
 
     init(preprocess p: PreprocessOptions, invertMasks: Bool) {
+        self.videoTrim = p.videoTrim
         self.maskBackend = p.maskBackend
         self.maskModel = p.maskModel
         self.maskRes = p.maskRes
@@ -660,6 +679,7 @@ struct MaskingSignature: Equatable {
 }
 
 struct AlignmentSignature: Equatable {
+    var videoTrim: CMTimeRange?
     var videoFPS: Double
     var maxFrames: Int
     var lensMode: LensMode
@@ -696,6 +716,7 @@ struct AlignmentSignature: Equatable {
     var minRegFrac: Double
 
     init(preprocess p: PreprocessOptions, invertMasks: Bool, customMasksDir: String = "") {
+        self.videoTrim = p.videoTrim
         self.videoFPS = p.videoFPS
         self.maxFrames = p.maxFrames
         self.lensMode = p.lensMode

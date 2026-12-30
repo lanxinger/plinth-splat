@@ -260,7 +260,7 @@ def extract_sharp_video_frames(video_path: Path, out_dir: Path, fps: float = 2.0
         img_dir = stage / "images"
         img_dir.mkdir(parents=True)
         subprocess.check_call([
-            ffmpeg, "-y", "-loglevel", "error",
+            ffmpeg, "-y", "-loglevel", "error", "-xerror",
             "-i", str(video_path),
             "-vf", f"fps={max(0.1, float(fps)):.4f}",
             "-q:v", "2",

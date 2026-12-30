@@ -10,12 +10,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -539,22 +541,37 @@ float ply_read_as_float(const uint8_t* ptr, const std::string& t) {
 }  // namespace
 
 void export_ply(const std::string& path, const ExportGaussianData& d, const std::string& checkpoint_id) {
-    const uint32_t P = d.count;
+    if (d.count && (!d.means3D || !d.sh_dc || !d.rotations || !d.opacities || !d.scales_raw))
+        throw std::invalid_argument("Incomplete PLY Gaussian data");
+    const uint32_t degree = d.sh_rest_f ? d.sh_degree : 0u;
+    export_ply_chunks(path, d.count, degree, [&](size_t first, uint32_t count) {
+        return ExportGaussianData{count, degree, d.means3D + 3 * first, d.scales_raw + 3 * first,
+            d.rotations + 4 * first, d.opacities + first, d.sh_dc + 3 * first,
+            degree ? d.sh_rest_f + 3 * first * igs_sh_stride(degree) : nullptr, {}};
+    }, checkpoint_id);
+}
+
+// Adapted from Gossamer's SplatFileWriter (a9d79d05, Apache-2.0). Both baking
+// and packing use bounded storage, including when a training scene has SH4.
+void export_ply_chunks(const std::string& path, uint32_t count, uint32_t degree,
+                       const std::function<ExportGaussianData(uint32_t, uint32_t)>& read,
+                       const std::string& checkpoint_id) {
+    if (degree > IGS_SH_MAX_DEGREE) throw std::invalid_argument("Unsupported SH degree");
     const auto parent = std::filesystem::path(path).parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent);
-    std::ofstream f(path, std::ios::binary);
-    if (!f) throw std::runtime_error("Failed to open PLY for writing: " + path);
+    const auto status = std::filesystem::symlink_status(path);
+    if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status))
+        throw std::runtime_error("Refusing to replace non-file PLY target: " + path);
 
-    const uint32_t degree = d.sh_rest_f ? d.sh_degree : 0u;
-    if (degree > IGS_SH_MAX_DEGREE) throw std::invalid_argument("Unsupported SH degree");
     const uint32_t sh_dim = igs_sh_dim(degree);
     const uint32_t stride = igs_sh_stride(degree);
     const uint32_t rest_vals = 3u * sh_dim;
 
+    std::ostringstream f;
     f << "ply\n"
       << "format binary_little_endian 1.0\n";
     if (!checkpoint_id.empty()) f << "comment igs_checkpoint " << checkpoint_id << "\n";
-    f << "element vertex " << P << "\n"
+    f << "element vertex " << count << "\n"
       << "property float x\nproperty float y\nproperty float z\n"
       << "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n";
     for (uint32_t i = 0; i < rest_vals; ++i) f << "property float f_rest_" << i << "\n";
@@ -563,22 +580,49 @@ void export_ply(const std::string& path, const ExportGaussianData& d, const std:
       << "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
       << "end_header\n";
 
-    for (uint32_t i = 0; i < P; ++i) {
-        f.write(reinterpret_cast<const char*>(d.means3D + 3u * i), 3u * sizeof(float));
-        f.write(reinterpret_cast<const char*>(d.sh_dc + 3u * i), 3u * sizeof(float));
-        if (sh_dim > 0u) {
-            const float* g_rest = d.sh_rest_f + size_t(i) * 3u * stride;
-            for (uint32_t ch = 0u; ch < 3u; ++ch) {
-                f.write(reinterpret_cast<const char*>(g_rest + ch * stride),
-                        sh_dim * sizeof(float));
+    const std::string header = f.str();
+    constexpr uint32_t batch = 8192;
+    const size_t width = 14u + rest_vals;
+    std::vector<float> rows(std::min(count, batch) * width);
+    const auto tmp = parent / (".igs-ply-" + std::to_string(std::random_device{}()));
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(tmp.c_str(), "wbx"), &std::fclose);
+    if (!file) throw std::runtime_error("Failed to open PLY for writing: " + path);
+    try {
+        auto write = [&](const void* src, size_t bytes) {
+            if (std::fwrite(src, 1, bytes, file.get()) != bytes)
+                throw std::runtime_error("Failed while writing PLY: " + path);
+        };
+        write(header.data(), header.size());
+        for (uint32_t first = 0; first < count;) {
+            const uint32_t n = std::min(count - first, batch);
+            const auto d = read(first, n);
+            if (d.count != n || d.sh_degree != degree || !d.means3D || !d.sh_dc ||
+                !d.rotations || !d.opacities || !d.scales_raw || (degree && !d.sh_rest_f))
+                throw std::invalid_argument("Invalid PLY batch");
+            float* dst = rows.data();
+            for (uint32_t i = 0; i < n; ++i) {
+                dst = std::copy_n(d.means3D + 3 * i, 3, dst);
+                dst = std::copy_n(d.sh_dc + 3 * i, 3, dst);
+                if (sh_dim) {
+                    for (uint32_t c = 0; c < 3; ++c)
+                        dst = std::copy_n(d.sh_rest_f + (3 * i + c) * stride, sh_dim, dst);
+                }
+                *dst++ = d.opacities[i];
+                dst = std::copy_n(d.scales_raw + 3 * i, 3, dst);
+                dst = std::copy_n(d.rotations + 4 * i, 4, dst);
             }
+            write(rows.data(), n * width * sizeof(float));
+            first += n;
         }
-        f.write(reinterpret_cast<const char*>(d.opacities + i), sizeof(float));
-        f.write(reinterpret_cast<const char*>(d.scales_raw + 3u * i), 3u * sizeof(float));
-        f.write(reinterpret_cast<const char*>(d.rotations + 4u * i), 4u * sizeof(float));
+        if (std::fclose(file.release()) != 0)
+            throw std::runtime_error("Failed while closing PLY: " + path);
+        std::filesystem::rename(tmp, path);
+    } catch (...) {
+        file.reset();
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        throw;
     }
-    f.close();
-    if (!f) throw std::runtime_error("Failed while writing PLY: " + path);
 }
 
 void load_ply_gaussians(const std::string& path, OwnedGaussianData& out,

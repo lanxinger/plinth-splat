@@ -7,6 +7,7 @@ from scene.cameras import CameraMetadata, CameraSet
 from utils.colmap import (qvec2rotmat, read_extrinsics_binary, read_intrinsics_binary, read_points3d_binary,
                           sparse_directory, unsupported_camera_model)
 from utils.graphics_utils import BasicPointCloud, focal2fov, world_to_camera
+from utils.holdout import split_colmap_rows
 from utils.ply_utils import VERTEX_ELEMENT, read_ply, write_ply
 
 
@@ -26,11 +27,7 @@ def read_colmap_scene_info(path, images, eval, *, require_point_cloud=True, cam_
     cam_intrinsics = read_intrinsics_binary(cameras_path)
     rotations, translations, info = read_colmap_cameras(cam_extrinsics, cam_intrinsics, os.path.join(path, images),
                                                         cameras_path)
-    rows = sorted(range(len(info)), key=lambda i: info[i].image_name)
-    if eval:
-        train_rows, test_rows = [row for i, row in enumerate(rows) if i % 8], rows[::8]
-    else:
-        train_rows, test_rows = rows, []
+    train_rows, test_rows = split_colmap_rows(path, sparse, info, eval)
     train_cam_infos = CameraSet(rotations, translations, info, train_rows)
     test_cam_infos = CameraSet(rotations, translations, info, test_rows)
 

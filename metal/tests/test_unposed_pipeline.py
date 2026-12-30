@@ -61,7 +61,12 @@ class TestUnposedPipeline(unittest.TestCase):
             with mock.patch.object(c2s.subprocess, "check_call", side_effect=decode):
                 work = c2s.extract_sharp_video_frames(video, out)
             self.assertTrue((work / c2s._SFM_WORK_MARKER).is_file())
-            with mock.patch.object(c2s.subprocess, "check_call", side_effect=subprocess.CalledProcessError(1, "ffmpeg")):
+            def interrupted(cmd):
+                Path(cmd[-1] % 1).write_bytes(b"partial")
+                if "-xerror" in cmd[:cmd.index("-i")]:
+                    raise subprocess.CalledProcessError(1, "ffmpeg")
+
+            with mock.patch.object(c2s.subprocess, "check_call", side_effect=interrupted):
                 with self.assertRaises(subprocess.CalledProcessError):
                     c2s.extract_sharp_video_frames(video, out)
             self.assertEqual((images / "frame_00000.jpg").read_bytes(), b"good")

@@ -13,7 +13,7 @@ struct EmptyScreen: View {
                 .font(PlinthDesign.titleFont(28))
                 .foregroundStyle(PlinthDesign.text)
 
-            Text("Drop photos, a capture folder, video, or an existing .sog / .spz / .splat / .ply scene.")
+            Text("Drop photos, a capture folder, video, a Plinth project or an existing .sog / .spz / .splat / .ply scene.")
                 .font(PlinthDesign.bodyFont(12.5))
                 .foregroundStyle(PlinthDesign.secondaryText)
                 .multilineTextAlignment(.center)
@@ -259,14 +259,6 @@ struct PhotoArea: View {
                     )
                     .frame(width: 174)
                 }
-
-                if !vm.metricsHistory.isEmpty {
-                    Toggle("Charts", isOn: $vm.showChartsStrip)
-                        .toggleStyle(PlinthToolbarToggleStyle())
-                }
-
-                Toggle("Logs", isOn: $vm.showLogDrawer)
-                    .toggleStyle(PlinthToolbarToggleStyle())
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
@@ -514,7 +506,7 @@ struct PreTrainingPhotoPreview: View {
                         .truncationMode(.tail)
                     Spacer()
                     Button("Stop") {
-                        vm.cancelPreprocess()
+                        vm.requestDiscard(.cancelWork)
                     }
                     .buttonStyle(PlinthDestructiveButtonStyle(compact: true))
                 }

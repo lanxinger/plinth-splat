@@ -1054,6 +1054,48 @@ void test_wide_lens_and_rig_ba(MetalContext& ctx, const fs::path& tmp) {
     std::printf("  OK\n");
 }
 
+void test_rig_holdout(MetalContext& ctx, const fs::path& tmp) {
+    const auto root = tmp / "holdout";
+    const auto model = root / "colmap";
+    const auto sparse = model / "sparse" / "0";
+    fs::create_directories(sparse);
+    fs::create_directories(root / "images");
+    std::ofstream(sparse / "cameras.txt") << "1 PINHOLE 16 16 12 12 7.5 7.5\n";
+    std::ofstream(sparse / "points3D.txt") << "1 0 0 3 128 128 128 0.1\n";
+    const std::vector<uint8_t> pixels(16 * 16 * 4, 255);
+    {
+        std::ofstream images(sparse / "images.txt");
+        for (int i = 12; i >= 1; --i) {
+            const auto name = std::string(1, char('a' + i - 1)) + ".png";
+            images << i << " 1 0 0 0 " << i << " 0 0 1 " << name << "\n\n";
+            write_rgba_file(root / "images" / name, pixels, 16, 16, (__bridge CFStringRef)UTTypePNG.identifier);
+        }
+    }
+
+    auto verify = [&](bool eval, const std::string& train, const std::string& test) {
+        SceneLoadOptions opts;
+        opts.eval_split = eval;
+        auto scene = load_scene(ctx, root.string(), opts);
+        std::string got_train, got_test;
+        for (const auto& view : scene.train_views) got_train += view.stem;
+        for (const auto& view : scene.test_views) got_test += view.stem;
+        check(got_train == train && got_test == test, "Unexpected train/test split " + got_train + "/" + got_test);
+    };
+    verify(true, "bcdefghjkl", "ai");
+    // Interleaved faces, a missing projection and gaps in the solve must not
+    // affect the cadence. The ninth registered photo starts at k, not i.
+    std::ofstream(model / "rig_manifest.json") << R"({"kind":"fisheye","frames":[
+        {"frame_idx":8,"views":[{"name":"b.png"},{"name":"f.png"}]},
+        {"frame_idx":11,"views":[{"name":"a.png"},{"name":"c.png"},{"name":"missing.png"}]},
+        {"frame_idx":30,"views":[{"name":"k.png"},{"name":"l.png"}]}
+    ]})";
+    verify(true, "bdefghij", "ackl");
+    verify(false, "abcdefghijkl", "");
+    fs::rename(model / "sparse", root / "sparse");
+    fs::rename(model / "rig_manifest.json", root / "rig_manifest.json");
+    verify(true, "bdefghij", "ackl");
+}
+
 }  // namespace
 
 int main() {
@@ -1072,6 +1114,7 @@ int main() {
         test_ppisp_gradients(ctx);
         test_ppisp_train_and_bake(ctx, tmp);
         test_wide_lens_and_rig_ba(ctx, tmp);
+        test_rig_holdout(ctx, tmp);
 
         fs::remove_all(tmp, ec);
         if (g_fail == 0) {
