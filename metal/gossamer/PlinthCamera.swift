@@ -58,9 +58,14 @@ enum PlinthCamera {
                 let value = Int(percent.rounded(.down))
                 if value > last { last = value; log("GOSSAMER_PROGRESS \(value)") }
             }
-            let scene = try finder.find(photos, guessing: { progress(20 * $0) }, placing: { progress(20 + 79 * $0) })
-            for (stage, seconds) in finder.timings { log("GOSSAMER_TIME \(seconds) \(stage)") }
-            for line in finder.log { log("[Gossamer] \(line)") }
+            let scene: Reconstruction
+            do {
+                defer {
+                    for (stage, seconds) in finder.timings { log("GOSSAMER_TIME \(seconds) \(stage)") }
+                    for line in finder.log { log("[Gossamer] \(line)") }
+                }
+                scene = try finder.find(photos, guessing: { progress(20 * $0) }, placing: { progress(20 + 79 * $0) })
+            }
             let out = URL(fileURLWithPath: args[3], isDirectory: true)
             let report = try export(scene, infos: infos, to: out)
             try JSONEncoder().encode(report).write(to: out.appending(path: "report.json"), options: .atomic)

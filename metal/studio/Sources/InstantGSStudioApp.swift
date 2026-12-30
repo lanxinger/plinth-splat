@@ -136,6 +136,7 @@ struct InstantGSStudioApp: App {
 
                 Button("Export…") {
                     if vm.isReadyPhase {
+                        vm.showSceneInspector = true
                         vm.readyTab = .export
                     } else if vm.hasScene {
                         vm.showLiveExportSheet = true
@@ -184,6 +185,12 @@ struct InstantGSStudioApp: App {
             }
 
             CommandGroup(before: .toolbar) {
+                Button(vm.showSceneInspector ? "Hide Inspector" : "Show Inspector") {
+                    vm.showSceneInspector.toggle()
+                }
+                .keyboardShortcut("0", modifiers: [.option, .command])
+                .disabled(!vm.canHideSceneInspector)
+
                 Button("Show Everything") {
                     vm.resetCameraOverview()
                 }
@@ -246,6 +253,7 @@ struct InstantGSStudioApp: App {
                 .disabled(!vm.snapshot.isLiveTraining || vm.snapshot.isFinished || vm.snapshot.iteration == 0 || vm.isProcessingEdit)
 
                 Button("Hand Off to Edit Scene") {
+                    vm.showSceneInspector = true
                     vm.requestHandoffToEdit(targetTab: .edit, autosave: true)
                 }
                 .disabled(!vm.hasScene || vm.isProcessingEdit)

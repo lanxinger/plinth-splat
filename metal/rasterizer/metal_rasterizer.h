@@ -7,6 +7,7 @@
 #include "metal/runtime/metal_context.h"
 
 struct BinningUniforms;
+struct MortonUniforms;
 struct PreprocessUniforms;
 
 namespace igs_metal {
@@ -393,6 +394,9 @@ public:
     const MetalBuffer& final_T_buf() const { return final_T_; }
     const MetalBuffer& tile_ranges_buf() const { return tile_ranges_; }
     const MetalBuffer& tile_max_contrib_buf() const { return tile_max_contrib_; }
+
+    // The returned indices borrow the binning scratch until the next sort.
+    const MetalBuffer& encode_morton_order(void* encoder, const MortonUniforms& bounds);
 
     // Low-level GPU primitives exposed for unit testing.
     uint32_t exclusive_scan(MetalBuffer& input, MetalBuffer& output, uint32_t count, void* cmd_buf = nullptr);

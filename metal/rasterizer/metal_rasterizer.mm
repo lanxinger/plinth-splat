@@ -1212,6 +1212,18 @@ uint32_t MetalRasterizer::encode_radix_sort(
     return passes;
 }
 
+const MetalBuffer& MetalRasterizer::encode_morton_order(void* encoder, const MortonUniforms& bounds) {
+    // Generate keys directly in the radix input pair. The training render is
+    // finished, so its tile order is no longer needed.
+    ensure_pair_capacity(bounds.count);
+    ctx_.encode_compute(encoder, "compute_morton_codes_63",
+                        {means3D_.binding(), keys_a_.binding(), vals_a_.binding()},
+                        {{&bounds, sizeof(bounds)}}, bounds.count, 1, 1, 256, 1, 1);
+    MetalBuffer *keys, *order;
+    encode_radix_sort_on_encoder(encoder, bounds.count, 63u, keys, order);
+    return *order;
+}
+
 void MetalRasterizer::radix_sort_pairs(
     MetalBuffer& keys_in, MetalBuffer& vals_in,
     uint32_t count, uint32_t active_bits,

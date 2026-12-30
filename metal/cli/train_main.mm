@@ -639,7 +639,7 @@ int main(int argc, char** argv) {
         };
         recompute_3d_filter();
 
-        igs_metal::DensityManager density(ctx, rast, trainer);
+        igs_metal::DensityManager density(ctx, rast, trainer, res_iter < cfg.densify_until_iter);
         igs_metal::CameraPoseOptimizer pose_opt;
         if (cfg.opt_poses || cfg.opt_pp) {
             pose_opt.init(scene.train_views);
@@ -726,6 +726,7 @@ int main(int argc, char** argv) {
             if (!released_st && iter > cfg.densify_until_iter) {
                 trainer.flush_async();
                 for (auto& st : st_maps) { st.clear(); st.shrink_to_fit(); }
+                density.finish_densification();
                 released_st = true;
             }
             B = std::min<uint32_t>(B, static_cast<uint32_t>(scene.train_views.size()));

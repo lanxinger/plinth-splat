@@ -16,6 +16,8 @@ final class PlinthFeatureExtraction {
         }.max() ?? 0
         let device = photos.processor.gpu.device
         let initial = device.currentAllocatedSize
+        guard PlinthCameraMemory.hasMetalHeadroom(allocated: initial,
+                                                 recommended: device.recommendedMaxWorkingSetSize) else { return nil }
         let feed = PlinthBatchFeed<PhotoSet.Snapshot>(pendingPhotos: reserve)
         @Sendable func room() -> Bool {
             let pending = feed.pendingPhotos

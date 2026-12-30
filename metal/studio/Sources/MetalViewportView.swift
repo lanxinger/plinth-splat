@@ -137,6 +137,15 @@ struct MetalViewportView: View {
                     .labelStyle(.iconOnly)
                     .disabled(vm.isSparsePreviewOnly)
                     .help("Save 1080p PNG snapshot (⇧⌘S)")
+
+                    if vm.canHideSceneInspector {
+                        Button(vm.showSceneInspector ? "Hide Inspector" : "Show Inspector", systemImage: "sidebar.right") {
+                            vm.showSceneInspector.toggle()
+                        }
+                        .buttonStyle(PlinthToolbarButtonStyle())
+                        .labelStyle(.iconOnly)
+                        .help("Show or hide the inspector (⌥⌘0)")
+                    }
                 }
                 .disabled(vm.isLoadingScene)
                 .padding(6)

@@ -23,11 +23,14 @@ struct DensityEventStats {
 // dynamic Adam-preserving compaction, and 63-bit Morton reordering on Apple Silicon.
 class DensityManager {
 public:
-    DensityManager(MetalContext& ctx, MetalRasterizer& rast, MetalTrainer& trainer);
+    DensityManager(MetalContext& ctx, MetalRasterizer& rast, MetalTrainer& trainer,
+                   bool collect_stats = true);
     ~DensityManager() = default;
 
     void reset_stats();
     void reset_freq_stats();
+    // After flushing the final density step. Pruning and reordering remain available.
+    void finish_densification();
 
     void encode_accumulate_step_stats(void* encoder, uint32_t width, uint32_t height,
                                       const MetalBuffer* indirect_state = nullptr);
@@ -82,11 +85,11 @@ public:
 private:
     void ensure_capacity(uint32_t cap);
     void track_moment_starts(const TrainConfig& cfg, uint32_t count);
+    enum class StatsPolicy { Keep, ResetGradients, ResetAll };
     uint32_t compact_all(
         uint32_t total_count,
-        const MetalBuffer& keep_flags,
-        const MetalBuffer& reset_moment_mask,
-        bool apply_zero_mask);
+        MetalBuffer& keep_flags,
+        StatsPolicy stats);
 
     MetalContext& ctx_;
     MetalRasterizer& rast_;
@@ -103,8 +106,6 @@ private:
     MetalBuffer offsets_a_;
     MetalBuffer offsets_b_;
     MetalBuffer reset_mask_;
-    MetalBuffer morton_codes_;
-    MetalBuffer morton_indices_;
     MetalBuffer dummy_mask_;
 };
 

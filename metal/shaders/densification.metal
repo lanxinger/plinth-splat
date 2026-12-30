@@ -578,7 +578,9 @@ kernel void build_prune_keep_mask(
     keep_flags[idx] = prune ? 0u : 1u;
 }
 
-// --- Compaction & Morton gather (copies stride floats per Gaussian; optional zero-out on reset) ---
+// Geometry covers the full input. Adam buffers still have their pre-split
+// length, so never read their source rows for new children. A history_count
+// of zero means an ordinary copy without resets.
 
 kernel void compact_group_floats(
     device const float* src            [[buffer(0)]],
@@ -588,7 +590,7 @@ kernel void compact_group_floats(
     device const uint8_t* zero_mask    [[buffer(4)]],
     constant uint32_t& count           [[buffer(5)]],
     constant uint32_t& stride          [[buffer(6)]],
-    constant uint32_t& apply_zero      [[buffer(7)]],
+    constant uint32_t& history_count   [[buffer(7)]],
     uint idx                           [[thread_position_in_grid]])
 {
     if (idx >= count) return;
@@ -596,7 +598,7 @@ kernel void compact_group_floats(
     const uint32_t dst_i = keep_offs[idx];
     const uint64_t s_base = uint64_t(idx) * uint64_t(stride);
     const uint64_t d_base = uint64_t(dst_i) * uint64_t(stride);
-    const bool z = (apply_zero != 0u && zero_mask[idx] != 0u);
+    const bool z = history_count != 0u && (idx >= history_count || zero_mask[idx] != 0u);
     for (uint32_t k = 0; k < stride; ++k) {
         dst[d_base + k] = z ? 0.0f : src[s_base + k];
     }
@@ -625,10 +627,11 @@ kernel void compact_densification_stats(
     device const uint32_t* keep_flags    [[buffer(2)]],
     device const uint32_t* keep_offs     [[buffer(3)]],
     constant uint32_t& count             [[buffer(4)]],
+    constant uint32_t& old_count         [[buffer(5)]],
     uint idx                             [[thread_position_in_grid]])
 {
     if (idx >= count || keep_flags[idx] == 0u) return;
-    dst[keep_offs[idx]] = src[idx];
+    dst[keep_offs[idx]] = idx < old_count ? src[idx] : DensificationStats{};
 }
 
 // --- 63-bit 3D Morton spatial reordering ---
@@ -689,14 +692,14 @@ kernel void compact_group_u16(
     device const uint8_t* zero_mask    [[buffer(4)]],
     constant uint32_t& count           [[buffer(5)]],
     constant uint32_t& stride          [[buffer(6)]],
-    constant uint32_t& apply_zero      [[buffer(7)]],
+    constant uint32_t& history_count   [[buffer(7)]],
     uint idx                           [[thread_position_in_grid]])
 {
     if (idx >= count || keep_flags[idx] == 0u) return;
     const uint32_t dst_i = keep_offs[idx];
     const uint64_t s_base = uint64_t(idx) * uint64_t(stride);
     const uint64_t d_base = uint64_t(dst_i) * uint64_t(stride);
-    const bool z = (apply_zero != 0u && zero_mask[idx] != 0u);
+    const bool z = history_count != 0u && (idx >= history_count || zero_mask[idx] != 0u);
     for (uint32_t k = 0; k < stride; ++k) {
         dst[d_base + k] = z ? uint16_t(0u) : src[s_base + k];
     }

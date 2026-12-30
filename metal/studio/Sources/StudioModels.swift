@@ -370,11 +370,20 @@ struct PreprocessOptions {
         monoDepthMode = preset.monoDepthMode
     }
 
-    // Explicit solver, projection and selection choices request a new solve.
+    // Keep the explanation in Studio in sync with the checks used by preparation.
+    var cameraReuseBlocker: String? {
+        if turntableMode { return "Turn off Turntable capture" }
+        if poseBackend != .auto { return "Set Backend to Auto" }
+        if sfmMatcher != .auto { return "Set Matcher to Auto" }
+        if sfmCameraModel != .opencv { return "Set Camera Model to OPENCV" }
+        if lensMode != .auto { return "Set Lens Projection to Auto" }
+        if sfmBlurFilter { return "Turn off Drop Blurry Outlier Photos" }
+        if photoMaxFrames != 0 { return "Set Photo Limit to All" }
+        return nil
+    }
+
     var canReuseReconstruction: Bool {
-        reuseReconstruction && poseBackend == .auto && sfmMatcher == .auto &&
-            sfmCameraModel == .opencv && lensMode == .auto && !turntableMode &&
-            !sfmBlurFilter && photoMaxFrames == 0
+        reuseReconstruction && cameraReuseBlocker == nil
     }
 
     // Turntable stills supply foreground masks before solving. Videos and

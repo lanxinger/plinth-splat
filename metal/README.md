@@ -240,6 +240,8 @@ Optimizer-guided pruning ranks eligible splats using the bias-corrected second A
 
 Multi-view refinement samples the RGB residual on the same visible, unmasked footprints used for structure statistics. The mean absolute channel error must exceed both 0.04 and the current view's root mean squared error in two distinct training frames. Such splats get a 20% boost to the gradient used for selection and to their priority when growth is limited. The boost leaves the training loss and growth limits unchanged. This sampled approximation reuses the training render and never reads held-out photos.
 
+During splits, the trainer grows the parameter buffers first. It copies Adam history directly to the surviving rows and initializes new children and modified parents with zero moments. Morton ordering uses the rasterizer’s GPU sort buffers. After densification, the CLI and Studio release the gradient and frequency statistics. Later opacity and visual-hull pruning still preserve the surviving splats’ optimizer state.
+
 ### MCMC scale regularization
 
 Large Gaussians centered far outside the frame can obscure nearby detail. At each MCMC relocation step, the CLI and Studio compare each active axis with a reference distance, the larger of the camera extent and the distance from the Gaussian to the mean training camera position. If three standard deviations along that axis exceed the reference distance, the log scale moves halfway toward the value that would put it at the threshold. This adjustment preserves every point and leaves smaller axes alone. The optimizer can continue to grow the axes between steps.
@@ -350,7 +352,7 @@ On masked turntables, an unplaced view can disagree with the initial network rot
 
 The standalone helper accepts `--masks <directory>` and optional `--invert-masks` after the match mode. Supply one mask per staged photo, e.g. `img_00001.png` or `img_00001.jpg.png` for `img_00001.jpg`. Values above 127 mark foreground before inversion. Missing, ambiguous, unreadable or empty masks fail the Metal attempt. Studio keeps the staged photos available for COLMAP.
 
-Studio shows helper diagnostics with the `ALIGNMENT_` prefix. Look for `ALIGNMENT_MASKS foreground=` to confirm that the helper received the masks. The standalone helper retains its `GOSSAMER_` protocol. MPSGraph can print `Failed to import MPS module` during attention graph compilation even when inference succeeds. Studio omits that exact line on success and prints it once if the helper fails.
+Studio shows helper diagnostics with the `ALIGNMENT_` prefix. Look for `ALIGNMENT_MASKS foreground=` to confirm that the helper received the masks. If alignment fails, the helper reports completed stage timings and available solver messages before the error. The standalone helper retains its `GOSSAMER_` protocol. MPSGraph can print `Failed to import MPS module` during attention graph compilation even when inference succeeds. Studio omits that exact line on success and prints it once if the helper fails.
 
 For eligible stills, Studio starts checking the alignment model checksum while it stages photos. It uses that result only for the current preparation and only if the path, file identity, size and timestamps still match. If memory is tight, verification fails or the model changes, Studio checks the checksum synchronously before launching the helper.
 
@@ -359,6 +361,8 @@ On Macs with at least 16 GiB of memory, Studio can generate Apple Vision masks w
 [FeatureExtraction.swift](gossamer/FeatureExtraction.swift) can start SIFT as soon as the first batch of ordinary stills is in the photo cache. A single worker reads immutable batches in order while the helper prepares the remaining photos and runs VGGT-μ. The worker has its own image processor, Metal queue and scratch buffers. Feature limits, matching resolution, network batches and photo order stay the same. For elapsed time, add `read photos`, the network stages, `feature wait` and `features`. The last two measure the wait after inference and any work remaining in the refiner.
 
 [CameraWork.swift](gossamer/CameraWork.swift) reserves space for the remaining decoded photos and the network. It limits the SIFT worker to one eighth of physical memory and half of available memory after reserving the photos. The helper needs four active processors and rechecks headroom during extraction. In `ALIGNMENT_FEATURES overlap`, a positive `pending_bytes` means SIFT started before the last batch. If the set cannot fit, the helper can start later or use sequential SIFT. On worker failure or memory pressure it discards partial features and retries sequentially. A GPU error while reading photos or running inference with SIFT triggers one sequential retry of that stage. Look for `ALIGNMENT_FEATURES retry` in the log. Cancellation drains the worker and skips retry. The usual camera checks and COLMAP fallback still apply.
+
+Before starting concurrent SIFT extraction or pair matching, the helper also checks Metal allocations. If they already reach half of the device’s recommended working set, it runs the stages sequentially.
 
 The [SIFT pyramid blur](gossamer/FeatureBlur.metal) processes two adjacent pixels per Metal thread. It preserves the Gaussian weights and tap order, with separate bounds checks for borders and odd widths. The log shows `ALIGNMENT_BLUR paired` or `ALIGNMENT_BLUR scalar` if the paired shader cannot load. The `instantgs-metal-blur-test` compares the two kernels byte for byte on both axes at every pyramid scale.
 
@@ -403,7 +407,9 @@ Studio and the Batch Queue look for a matching reconstruction before staging pho
 - For ordinary stills, Studio saves a record in `sfm_work/.camera-reconstruction.json`. Reusing the same output folder checks SHA-256 fingerprints of photos, capture sidecars, solver settings and prepared camera files. A previously completed solve retains its registered subset. Mask and monocular depth settings can change independently. Each training run still starts a new splat.
 - Camera models take precedence over guesses from the photos. Calibrated fisheyes use the supplied lens parameters for undistortion. For unposed photos, Auto samples up to five frames across the capture for lens tags and circular image boundaries. A content-only circular detection requires a majority of those samples.
 
-To re-estimate cameras, select the photos and turn off **Advanced Settings → Pose Estimation → Reuse existing cameras**. Explicit projection, camera model or matcher overrides, frame selection, turntable capture and non-Auto pose backends also bypass automatic reuse. If a third-party reconstruction belongs to different photos with the same names and sizes, force a fresh solve.
+When Studio finds camera files beside the photos, **Image Preparation** shows the matching photo count or explains what to check. The folder button reveals the source in Finder. To estimate poses again, turn off **Reuse COLMAP cameras** or **Reuse Transforms cameras**. When no supplied model matches, use **Advanced Settings → Pose Estimation → Reuse existing cameras** to control reuse of a previous solve.
+
+Explicit projection, camera model or matcher overrides, frame selection, turntable capture and non-Auto pose backends also bypass automatic reuse. If a third-party reconstruction belongs to different photos with the same names and sizes, force a fresh solve.
 
 ## Verified Apple M4 Pro Benchmarks
 

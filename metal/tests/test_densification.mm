@@ -584,6 +584,70 @@ void test_multiview_error(igs_metal::MetalContext& ctx, igs_metal::MetalRasteriz
     std::printf("  [PASS] Test 6 (Multi-view residuals)       eligibility and cap priority\n");
 }
 
+void test_compaction_history(igs_metal::MetalContext& ctx, igs_metal::MetalRasterizer& rast) {
+    using namespace igs_metal;
+    for (bool half : {false, true}) {
+        constexpr uint32_t P = 4, stride = IGS_SH4_REST_VALUES;
+        float xyz[3*P] = {2,0,0, 0,0,0, -2,0,0, 1,0,0};
+        float sc[3*P], rot[4*P] = {}, op[P] = {1,1,1,-20}, dc[3*P] = {}, rest[P*stride];
+        std::fill_n(sc, 3*P, -3.0f);
+        std::fill_n(sc, 3, -9.0f);
+        for (uint32_t i = 0; i < P; ++i) {
+            rot[4*i] = 1;
+            dc[3*i] = float(i);
+            std::fill_n(rest + i*stride, stride, float(i + 1));
+        }
+        rast.upload_gaussians({P, 4, 1, xyz, sc, rot, op, dc, nullptr, 0, rest});
+        MetalTrainer trainer(ctx, rast);
+        trainer.set_fp16_sh_moments(half);
+        DensityManager density(ctx, rast, trainer);
+        auto* stats = density.densification_stats_buf().data_as<DensificationStats>();
+        const size_t row = stride * (half ? sizeof(uint16_t) : sizeof(float));
+        for (size_t i = 0; i < P; ++i) {
+            stats[i].denom = 1;
+            trainer.m_opacities_buf().data_as<float>()[i] = float(i + 1);
+            std::fill_n(trainer.m_sh_rest_buf().data_as<uint8_t>() + i*row, row, i + 1);
+            std::fill_n(trainer.v_sh_rest_buf().data_as<uint8_t>() + i*row, row, i + 11);
+        }
+        // Clone 0, replace 1 with two children, keep 2, prune 3.
+        stats[0].grad_accum = stats[1].grad_abs_accum = 0.1f;
+        TrainConfig cfg{};
+        cfg.importance_score_threshold = -1;
+        cfg.optimizer_prune_fraction = 0.02f;
+        auto event = density.run_structure_densify(cfg, 1.0f, 200);
+        require(event.cloned == 1 && event.split_children == 2 && event.count_after == 5,
+                "Unexpected mixed compaction");
+        density.reorder_morton();
+        // A clone has the same Morton code as its parent. The parent stays first.
+        constexpr int parent[] = {2, 1, 1, 0, 0};
+        for (size_t i = 0; i < 5; ++i) {
+            const int src = parent[i];
+            const bool kept = i == 0 || i == 3;
+            require(rast.sh_dc_buf().data_as<float>()[3*i] == src &&
+                    rast.sh_rest_f_buf().data_as<float>()[(i+1)*stride-1] == src + 1,
+                    "SH4 data disconnected from geometry");
+            require(trainer.m_opacities_buf().data_as<float>()[i] == (kept ? src + 1 : 0),
+                    "Survivor moment lost or child inherited history");
+            auto check_row = [&](const MetalBuffer& buf, int value) {
+                const auto* start = buf.data_as<uint8_t>() + i*row;
+                return std::all_of(start, start + row, [&](uint8_t v) { return v == (kept ? value : 0); });
+            };
+            require(check_row(trainer.m_sh_rest_buf(), src + 1) && check_row(trainer.v_sh_rest_buf(), src + 11),
+                    "Incorrect SH moment migration");
+            require(density.densification_stats_buf().data_as<DensificationStats>()[i].denom == 0,
+                    "Stale gradients after structure event");
+        }
+        density.finish_densification();
+        rast.opacities_buf().data_as<float>()[1] = -20;
+        require(density.run_prune(0.01f, 0).count_after == 4, "Late prune failed");
+        density.reorder_morton();
+        require(!density.densification_stats_buf().valid() &&
+                trainer.m_opacities_buf().data_as<float>()[2] == 1,
+                "Late prune recreated statistics or lost optimizer history");
+    }
+    std::printf("  [PASS] Test 7 (FP16/FP32 history, Morton ties and final pruning)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -597,6 +661,7 @@ int main() {
     test_dynamic_sparse_training(ctx, rast);
     test_codex_densification_regressions(ctx, rast);
     test_multiview_error(ctx, rast);
+    test_compaction_history(ctx, rast);
 
     std::printf("\nALL PHASE 3 TESTS PASSED.\n");
     return 0;

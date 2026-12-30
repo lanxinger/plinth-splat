@@ -56,6 +56,7 @@ namespace fs = std::filesystem;
         _detailSummary = @"";
         _projectionKind = @"flat";
         _projectionNote = @"";
+        _reconstructionPath = @"";
         _reconstructionKind = @"";
     }
     return self;
@@ -1671,7 +1672,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     return YES;
 }
 
-+ (NSDictionary<NSString *, id> *)existingReconstructionAtPath:(NSString *)path {
++ (NSDictionary<NSString *, id> *)existingReconstructionAtPath:(NSString *)path probe:(IGSProbeResult *)probe {
     if (!path.length) return nil;
     try {
         fs::path root(path.fileSystemRepresentation);
@@ -1688,6 +1689,19 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
             for (const char* name : {"transforms.json", "transforms_open.json"}) {
                 if (fs::is_regular_file(root / name)) {
                     if (NSDictionary* tf = matching_transforms(root, root / name)) return tf;
+                    if (probe.isUnposedImages && !probe.reconstructionPath.length) {
+                        probe.reconstructionPath = [NSString stringWithUTF8String:(root / name).c_str()];
+                    }
+                }
+            }
+            // Only surface a failed automatic match. Explicit dataset imports can
+            // intentionally cover a subset of the photos or use a train/test split.
+            if (probe.isUnposedImages) {
+                for (const char* dir : {"sparse/0", "sparse", "colmap/sparse/0", "colmap/sparse"}) {
+                    if (fs::is_regular_file(root / dir / "cameras.bin") || fs::is_regular_file(root / dir / "cameras.txt")) {
+                        probe.reconstructionPath = [NSString stringWithUTF8String:(root / dir).c_str()];
+                        break;
+                    }
                 }
             }
         }
@@ -1695,6 +1709,10 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         // Sidecars are optional. A read failure should leave the photos usable.
     }
     return nil;
+}
+
++ (NSDictionary<NSString *, id> *)existingReconstructionAtPath:(NSString *)path {
+    return [self existingReconstructionAtPath:path probe:nil];
 }
 
 + (NSString *)spzExportLabel {
@@ -1851,8 +1869,6 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         if (n >= 2) {
             res.kind = @"UnposedImages";
             res.isUnposedImages = YES;
-            res.detailSummary = [NSString stringWithFormat:@"Unposed photo folder · %ld images (auto SfM / neural pose ready)", (long)res.viewCount];
-            enrich_probe_with_heic_meta(p, previews, res);
         } else {
             res.detailSummary = [NSString stringWithFormat:@"Image folder (%ld image — need at least 2 images for pose estimation)", (long)res.viewCount];
         }
@@ -1863,8 +1879,6 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
             res.isUnposedImages = YES;
             res.viewCount = static_cast<NSInteger>(direct);
             collect_preview_images(p, previews);
-            res.detailSummary = [NSString stringWithFormat:@"Unposed photo folder · %ld images (auto SfM / neural pose ready)", (long)res.viewCount];
-            enrich_probe_with_heic_meta(p, previews, res);
         } else if (direct == 1) {
             res.viewCount = 1;
             collect_preview_images(p, previews);
@@ -1880,14 +1894,22 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     }
     res.previewImagePaths = nsPrev;
     if (res.isUnposedImages || [res.kind isEqualToString:@"COLMAP"]) {
-        NSDictionary* model = [self existingReconstructionAtPath:path];
+        NSDictionary* model = [self existingReconstructionAtPath:path probe:res];
         if (model) {
             res.reconstructionKind = model[@"kind"];
+            res.reconstructionPath = model[@"sparse"] ?: model[@"dataset"];
+            res.reconstructionViews = [model[@"views"] integerValue];
             if ([model[@"fisheye"] boolValue]) {
                 res.projectionKind = @"fisheye";
                 res.projectionNote = @"Calibrated fisheye cameras detected";
             }
         }
+    }
+    if (res.isUnposedImages) {
+        res.detailSummary = res.reconstructionKind.length
+            ? [NSString stringWithFormat:@"%@ cameras available", res.reconstructionKind]
+            : [NSString stringWithFormat:@"Photo folder · %ld images", (long)res.viewCount];
+        enrich_probe_with_heic_meta(p, previews, res);
     }
     if (res.isUnposedImages && !previews.empty() && !res.reconstructionKind.length) {
         const auto proj = photo_set_projection(previews);
