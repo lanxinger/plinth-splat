@@ -206,6 +206,7 @@ private struct MainScreen: View {
     @ObservedObject var vm: StudioViewModel
 
     var body: some View {
+        let hidden = vm.canHideSceneInspector && !vm.showSceneInspector
         HStack(spacing: 0) {
             VSplitView {
                 SceneArea(vm: vm)
@@ -234,10 +235,22 @@ private struct MainScreen: View {
                     .frame(maxWidth: .infinity, minHeight: 150, idealHeight: 230, maxHeight: .infinity)
                 }
             }
-            Divider()
-            StudioSidebar(vm: vm)
-                .frame(width: 296)
-                .background(PlinthDesign.background)
+            // Keep the edit controls mounted so collapsing the inspector
+            // preserves the crop preview and expanded export options.
+            HStack(spacing: 0) {
+                Divider()
+                StudioSidebar(vm: vm)
+                    .frame(width: 296)
+                    .background(PlinthDesign.background)
+            }
+            .frame(width: hidden ? 0 : nil)
+            .clipped()
+            .disabled(hidden)
+            .accessibilityHidden(hidden)
+            .allowsHitTesting(!hidden)
+        }
+        .onChange(of: vm.canHideSceneInspector) { _, allowed in
+            if !allowed { vm.showSceneInspector = true }
         }
     }
 

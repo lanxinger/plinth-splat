@@ -229,7 +229,7 @@ LiveTrainSession::LiveTrainSession(
     }
     recompute_3d_filter();
 
-    density_ = std::make_unique<DensityManager>(ctx_, rast_, *trainer_);
+    density_ = std::make_unique<DensityManager>(ctx_, rast_, *trainer_, iter_ < cfg_.densify_until_iter);
     if (cfg_.opt_poses || cfg_.opt_pp) {
         pose_opt_.init(scene_.train_views);
     }
@@ -310,6 +310,7 @@ bool LiveTrainSession::step(uint32_t num_steps) {
             for (auto& st : st_maps_) {
                 if (!st.empty()) { st.clear(); st.shrink_to_fit(); }
             }
+            density_->finish_densification();
             released_st_ = true;
         }
 

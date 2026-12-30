@@ -148,6 +148,9 @@ struct CameraSolverTests {
     }
 
     static func checkMemory() {
+        precondition(PlinthCameraMemory.hasMetalHeadroom(allocated: (4 << 30) - 1, recommended: 8 << 30))
+        precondition(!PlinthCameraMemory.hasMetalHeadroom(allocated: 4 << 30, recommended: 8 << 30))
+        precondition(!PlinthCameraMemory.hasMetalHeadroom(allocated: 0, recommended: 0))
         func memory(_ available: UInt64, _ cpus: Int = 12) -> PlinthCameraMemory {
             PlinthCameraMemory(physical: 24 << 30, available: available, processors: cpus)
         }

@@ -106,16 +106,16 @@
                  result.colors.append(Self.color(images[i], Int(at.x), Int(at.y)))
 --- a/Photos/CameraFinder.swift
 +++ b/Photos/CameraFinder.swift
-@@ -222,7 +222,8 @@
+@@ -227,7 +227,8 @@
+             timings += refiner.timings
+             log = refiner.log
          }
-         show(guesses, [])
-         let pairs = CameraRefiner.similar(embeddings, core: chosen, neighbors: settings.neighbors, apart: rigOf)
 -        let found = try refiner.refine(shots, prepared: prepared, pairs: pairs, bends: true, count: settings.matches, retries: settings.retries, progress: placing, watch: watch == nil ? nil : { cameras, points in
 +        let found = try refiner.refine(shots, prepared: prepared, pairs: pairs, bends: true, count: settings.matches,
 +            foregroundOnly: infos.allSatisfy { $0.foregroundMask != nil }, retries: settings.retries, progress: placing, watch: watch == nil ? nil : { cameras, points in
              show(all.compactMap { i in cameras[i].map { (i, $0) } }, points)
          }) { try photos.resized(all, longestSide: self.settings.matchingSize, $0) }
-         timings += refiner.timings
+         let level = Self.leveling(found.views.map(\.camera), found.points.map(\.position))
 --- a/Refine/CameraRefiner.swift
 +++ b/Refine/CameraRefiner.swift
 @@ -81,7 +81,7 @@

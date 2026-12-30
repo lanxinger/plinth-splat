@@ -5,6 +5,12 @@ import simd
 extension PlinthCameraMemory {
     private var budget: UInt64 { min(physical / 8, available / 2) }
 
+    // Check before starting a second stage. The worker's own allocations
+    // shouldn't trigger a retry when it rechecks the host budget each batch.
+    static func hasMetalHeadroom(allocated: Int, recommended: UInt64) -> Bool {
+        allocated >= 0 && UInt64(allocated) < recommended / 2
+    }
+
     func canOverlapFeatures(photos: Int, pixels: Int, limit: Int, frames: Int,
                             allocated: UInt64 = 0, pendingPhotos: UInt64 = 0) -> Bool {
         guard processors >= 4, (3...256).contains(photos), (1...min(100, photos)).contains(frames),

@@ -27,6 +27,10 @@ struct ConfigureInspectorView: View {
     @State private var showExpertSection = false
     @State private var licensePromptKind: CoreMLModelKind? = nil
 
+    private var usesSuppliedCameras: Bool {
+        vm.preprocess.canReuseReconstruction && vm.probe?.reconstructionKind.isEmpty == false
+    }
+
     var body: some View {
         let pr = vm.probe
         let isUnposedOrVideo = (pr?.isVideo == true || pr?.isUnposedImages == true)
@@ -80,13 +84,15 @@ struct ConfigureInspectorView: View {
                                 Toggle("Turntable capture", isOn: $vm.preprocess.turntableMode)
                                     .font(PlinthDesign.bodyMediumFont(12))
                                     .disabled(!supportsTurntable || vm.isPreprocessing)
-                                gossamerNote(
-                                    !supportsTurntable
-                                        ? "Already posed — foreground masks applied during training."
-                                        : (vm.preprocess.turntableMode
-                                            ? "Aligns the foreground using masks. Fast tries Metal Alignment first."
-                                            : "Uses full background to align photos, then masks during training.")
-                                )
+                                if !supportsTurntable {
+                                    gossamerNote("Already posed — foreground masks applied during training.")
+                                } else if usesSuppliedCameras {
+                                    gossamerNote("Uses the supplied camera poses. Turntable capture estimates new poses from foreground masks.")
+                                } else if vm.preprocess.turntableMode {
+                                    gossamerNote("Aligns the foreground using masks. Fast tries Metal Alignment first.")
+                                } else {
+                                    gossamerNote("Uses full background to align photos, then masks during training.")
+                                }
 
                                 Toggle("Train transparent background", isOn: $vm.params.transparentBackground)
                                     .font(PlinthDesign.bodyMediumFont(12))
@@ -113,6 +119,9 @@ struct ConfigureInspectorView: View {
                                 ImagePreparationPicker(options: $vm.preprocess)
                                     .disabled(vm.isPreprocessing)
                                 gossamerNote(preparationDescription)
+                                if let pr, pr.isUnposedImages, !pr.reconstructionPath.isEmpty {
+                                    suppliedCameras(pr)
+                                }
                             }
                             if vm.captureMode == .object {
                                 maskPreviewControls(hasMasks: hasMasks)
@@ -356,20 +365,59 @@ struct ConfigureInspectorView: View {
         }
     }
 
+    private func suppliedCameras(_ probe: IGSProbeResult) -> some View {
+        let valid = !probe.reconstructionKind.isEmpty
+        let transforms = probe.reconstructionPath.hasSuffix(".json")
+        let source = URL(fileURLWithPath: probe.reconstructionPath, isDirectory: !transforms)
+        let blocker = vm.preprocess.cameraReuseBlocker
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                if !valid {
+                    Label("Can’t reuse camera files", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(PlinthDesign.warning)
+                } else if blocker != nil {
+                    Label("\(probe.reconstructionKind) cameras unused", systemImage: "camera.viewfinder")
+                } else {
+                    Toggle("Reuse \(probe.reconstructionKind) cameras", isOn: $vm.preprocess.reuseReconstruction)
+                        .disabled(vm.isPreprocessing)
+                }
+                Spacer()
+                Button {
+                    vm.revealInFinder(source)
+                } label: {
+                    Label("Show cameras in Finder", systemImage: "folder")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.plain)
+                .help("Show in Finder · \(probe.reconstructionPath)")
+            }
+            .font(PlinthDesign.bodyMediumFont(12))
+            if !valid {
+                gossamerNote(transforms
+                    ? "Check that the transforms file has a valid pose for every photo."
+                    : "Check the COLMAP point cloud, camera data, photo names and dimensions.")
+            } else if let blocker {
+                gossamerNote("\(blocker) to reuse cameras for \(probe.reconstructionViews.formatted()) photos.")
+            } else {
+                gossamerNote(vm.preprocess.reuseReconstruction
+                    ? "Camera poses match \(probe.reconstructionViews.formatted()) photos."
+                    : "Studio will estimate camera poses again.")
+            }
+        }
+    }
+
     private var preparationDescription: String {
         let p = vm.preprocess
         guard let preset = p.imagePreparationPreset else {
             return "Using the individual options in Advanced Settings."
         }
         var details = [String]()
-        if let probe = vm.probe {
+        if let probe = vm.probe, !usesSuppliedCameras {
             let wide = p.lensMode == .fisheye || p.lensMode == .equirectangular ||
                 (p.lensMode == .auto && ["fisheye", "equirectangular"].contains(probe.projectionKind))
             let count = p.photoMaxFrames > 0 ? min(p.photoMaxFrames, probe.viewCount) : probe.viewCount
             let prefersDesktop = count > 128 && (vm.localTools["colmap_metal"] == true || vm.localTools["colmap"] == true)
-            if p.canReuseReconstruction && !probe.reconstructionKind.isEmpty {
-                details.append("Reuse \(probe.reconstructionKind) cameras")
-            } else if !prefersDesktop && p.canLimitVisionMatching(imageCount: count, ordered: probe.isVideo, isWideRig: wide) {
+            if !prefersDesktop && p.canLimitVisionMatching(imageCount: count, ordered: probe.isVideo, isWideRig: wide) {
                 details.append(preset.reduceMatching ? "Faster matching" : "Full matching")
             } else {
                 details.append("Auto alignment")
@@ -405,8 +453,7 @@ struct ConfigureInspectorView: View {
         }()
         let isCustomized = vm.params.iterations != vm.params.preset.defaultIterations ||
             vm.params.resolution != vm.params.preset.defaultResolution
-        let supplied = vm.preprocess.canReuseReconstruction && vm.probe?.reconstructionKind.isEmpty == false
-        let needsAlign = (vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true) && !vm.hasReusableAlignment && !supplied
+        let needsAlign = (vm.probe?.isVideo == true || vm.probe?.isUnposedImages == true) && !vm.hasReusableAlignment && !usesSuppliedCameras
         let est = estimatedTimeRange(needsAlign: needsAlign)
         let prefix = isCustomized ? "Custom" : vm.params.preset.title
         let limit = vm.params.maxGaussians > 0 ? " · \(vm.params.maxGaussians.formatted()) splat growth limit" : ""
@@ -432,7 +479,7 @@ struct ConfigureInspectorView: View {
         if vm.hasReusableAlignment { return "Make Splat" }
         if vm.probe?.isVideo == true { return "Extract & Make Splat" }
         if let probe = vm.probe, probe.isUnposedImages {
-            if vm.preprocess.canReuseReconstruction && !probe.reconstructionKind.isEmpty { return "Make Splat" }
+            if usesSuppliedCameras { return "Make Splat" }
             return "Pose & Make Splat"
         }
         return "Make Splat"
@@ -531,9 +578,15 @@ struct ConfigureInspectorView: View {
             .font(.caption)
 
             if vm.preprocess.poseBackend == .auto {
-                if vm.probe?.isUnposedImages == true {
+                if let probe = vm.probe, probe.isUnposedImages,
+                   probe.reconstructionKind.isEmpty || vm.preprocess.cameraReuseBlocker != nil {
                     Toggle("Reuse existing cameras", isOn: $vm.preprocess.reuseReconstruction)
-                    gossamerNote("Use a matching reconstruction or a previous solve from this output folder. Turn off to estimate the cameras again.")
+                        .disabled(vm.isPreprocessing)
+                    if let blocker = vm.preprocess.cameraReuseBlocker {
+                        gossamerNote("Reuse this session’s alignment if available. \(blocker) to reuse camera files.")
+                    } else {
+                        gossamerNote("Use a matching reconstruction or a previous solve from this output folder. Turn off to estimate the cameras again.")
+                    }
                 }
                 gossamerNote("Fast tries \(PoseBackend.alignmentName) on 16–256 stills when its weights are installed. Turntable captures use foreground masks. Video and wide-lens rigs keep their dedicated workflows.")
             }

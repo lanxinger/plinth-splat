@@ -377,6 +377,39 @@ void test_2_gpu_sog_kmeans(MetalContext& ctx) {
 
 // --- Test 3: Metal GPU Morton decimation parity & 1M bench ---
 void test_3_gpu_decimation(MetalContext& ctx) {
+    // The CPU fallback must preserve the order of ties across radix blocks.
+    // These coordinates span the exact 21-bit range, listed in Morton order.
+    constexpr float last = (1u << 21) - 1u;
+    constexpr float cells[][3] = {
+        {0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1 << 7, 0, 0},
+        {1 << 11, 0, 0}, {0, 1 << 16, 0}, {0, 0, 1 << 20}, {last, last, last}
+    };
+    for (const uint32_t P : {97u, 32771u}) {
+        std::vector<float> xyz(3 * P), scales(3 * P), rots(4 * P), ops(P), dc(3 * P);
+        std::vector<uint32_t> expected(P);
+        auto cell = [&](uint32_t i) { return (5u * i + 2u) % std::size(cells); };
+        for (uint32_t i = 0; i < P; ++i) {
+            std::copy_n(cells[cell(i)], 3, xyz.data() + 3 * i);
+            rots[4 * i] = 1;
+            dc[3 * i] = float(i);
+            expected[i] = i;
+        }
+        std::stable_sort(expected.begin(), expected.end(), [&](uint32_t a, uint32_t b) {
+            return cell(a) < cell(b);
+        });
+        ExportGaussianData in{};
+        in.count = P; in.sh_degree = 0;
+        in.means3D = xyz.data(); in.scales_raw = scales.data();
+        in.rotations = rots.data(); in.opacities = ops.data(); in.sh_dc = dc.data();
+        OwnedGaussianData out;
+        // Only the last bucket contains two points, so DC identifies each input slot.
+        decimate_gaussians(in, P - 1, out, nullptr);
+        for (uint32_t i = 0; i < P - 2; ++i)
+            check(out.sh_dc[3 * i] == float(expected[i]), "Unstable CPU Morton order");
+        check(out.sh_dc[3 * (P - 2)] == 0.5f * (expected[P - 2] + expected[P - 1]),
+              "Incorrect last CPU Morton bucket");
+    }
+
     auto check_decim = [&](const char* label, bool is_2dgs, bool over_unity) {
         const uint32_t P = 50000u, T = 12500u;
         const auto s = make_scene(P, 3u, over_unity, is_2dgs, over_unity ? 303u : (is_2dgs ? 302u : 301u));

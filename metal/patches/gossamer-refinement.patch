@@ -1,12 +1,20 @@
 --- a/Photos/CameraFinder.swift
 +++ b/Photos/CameraFinder.swift
-@@ -223,5 +223,5 @@
+@@ -223,8 +223,11 @@
          show(guesses, [])
          let pairs = CameraRefiner.similar(embeddings, core: chosen, neighbors: settings.neighbors, apart: rigOf)
 -        let found = try refiner.refine(shots, prepared: prepared, pairs: pairs, bends: true, count: settings.matches, retries: settings.retries, progress: placing, watch: { cameras, points in
++        // Keep the solver's diagnostics even when refinement throws.
++        defer {
++            timings += refiner.timings
++            log = refiner.log
++        }
 +        let found = try refiner.refine(shots, prepared: prepared, pairs: pairs, bends: true, count: settings.matches, retries: settings.retries, progress: placing, watch: watch == nil ? nil : { cameras, points in
              show(all.compactMap { i in cameras[i].map { (i, $0) } }, points)
          }) { try photos.resized(all, longestSide: self.settings.matchingSize, $0) }
+-        timings += refiner.timings
+-        log = refiner.log
+         let level = Self.leveling(found.views.map(\.camera), found.points.map(\.position))
 --- a/Refine/CameraRefiner.swift
 +++ b/Refine/CameraRefiner.swift
 @@ -231,5 +231,5 @@

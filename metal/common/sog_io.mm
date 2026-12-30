@@ -553,16 +553,58 @@ std::vector<uint32_t> morton_order(const float* xyz, uint32_t P) {
         (mx[2] > mn[2]) ? (double((1u << 21) - 1u) / (double(mx[2]) - double(mn[2]))) : 0.0,
     };
 
+    // Stable block radix ordering adapted from Fabric-Project/Gossamer 67535868 (Apache-2.0).
+    constexpr size_t min_block = 4096;
+    const size_t blocks = P < 2 * min_block ? 1 :
+        std::min<size_t>(P / min_block, NSProcessInfo.processInfo.activeProcessorCount);
+    auto each_block = [&](auto work) {
+        if (blocks <= 1) return work(0, 0, P);
+        dispatch_apply(blocks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t b) {
+            work(b, b * P / blocks, (b + 1) * P / blocks);
+        });
+    };
     std::vector<uint64_t> codes(P);
-    for (uint32_t i = 0; i < P; ++i) {
-        const uint64_t qx = static_cast<uint64_t>(std::clamp((double(xyz[3u * i + 0u]) - mn[0]) * inv_span[0], 0.0, 2097151.0));
-        const uint64_t qy = static_cast<uint64_t>(std::clamp((double(xyz[3u * i + 1u]) - mn[1]) * inv_span[1], 0.0, 2097151.0));
-        const uint64_t qz = static_cast<uint64_t>(std::clamp((double(xyz[3u * i + 2u]) - mn[2]) * inv_span[2], 0.0, 2097151.0));
-        codes[i] = expand_bits_21(qx) | (expand_bits_21(qy) << 1) | (expand_bits_21(qz) << 2);
-    }
-    std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-        return codes[a] < codes[b];
+    each_block([&](size_t, size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            const uint64_t qx = static_cast<uint64_t>(std::clamp((double(xyz[3u * i + 0u]) - mn[0]) * inv_span[0], 0.0, 2097151.0));
+            const uint64_t qy = static_cast<uint64_t>(std::clamp((double(xyz[3u * i + 1u]) - mn[1]) * inv_span[1], 0.0, 2097151.0));
+            const uint64_t qz = static_cast<uint64_t>(std::clamp((double(xyz[3u * i + 2u]) - mn[2]) * inv_span[2], 0.0, 2097151.0));
+            codes[i] = expand_bits_21(qx) | (expand_bits_21(qy) << 1) | (expand_bits_21(qz) << 2);
+        }
     });
+    if (blocks <= 1) {
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            return codes[a] == codes[b] ? a < b : codes[a] < codes[b];
+        });
+        return order;
+    }
+
+    constexpr unsigned bits = 11, radix = 1u << bits;
+    std::vector<std::array<uint32_t, radix>> offsets(blocks);
+    std::vector<uint32_t> next(P);
+    for (unsigned shift = 0; shift < 63; shift += bits) {
+        auto digit = [&](uint32_t i) { return (codes[i] >> shift) & (radix - 1u); };
+        each_block([&](size_t b, size_t begin, size_t end) {
+            auto& row = offsets[b];
+            row.fill(0);
+            for (size_t i = begin; i < end; ++i) ++row[digit(order[i])];
+        });
+        // Prefix sums in block order give each worker a disjoint range for
+        // each digit, keeping ties in input order even across blocks.
+        uint32_t start = 0;
+        for (unsigned d = 0; d < radix; ++d) {
+            for (auto& row : offsets) {
+                const uint32_t count = row[d];
+                row[d] = start;
+                start += count;
+            }
+        }
+        each_block([&](size_t b, size_t begin, size_t end) {
+            auto& row = offsets[b];
+            for (size_t i = begin; i < end; ++i) next[row[digit(order[i])]++] = order[i];
+        });
+        order.swap(next);
+    }
     return order;
 }
 

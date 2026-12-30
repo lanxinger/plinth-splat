@@ -571,12 +571,22 @@ struct PreparationTests {
         let points = sparse.appendingPathComponent("points3D.txt")
         let camera = "1 OPENCV_FISHEYE 64 48 30 30 32 24 0 0 0 0\n"
         let lines = "1 1 0 0 0 0 0 0 1 a.jpg\n20 20 1\n2 1 0 0 0 -1 0 0 1 b.jpg\n10 20 1\n"
+        func checkSource(_ path: URL?, kind: String = "") {
+            let probe = IGSStudioEngine.probeInput(atPath: photos.path)
+            precondition(probe.reconstructionPath == (path?.path ?? ""))
+            precondition(probe.reconstructionKind == kind)
+            precondition(probe.reconstructionViews == (kind.isEmpty ? 0 : 2))
+            if !kind.isEmpty { precondition(probe.detailSummary == "\(kind) cameras available") }
+        }
+        checkSource(nil)
         try Data(camera.utf8).write(to: cameras)
         try Data(lines.utf8).write(to: poses)
         func detected() -> Bool { IGSStudioEngine.existingReconstruction(atPath: photos.path) != nil }
         precondition(!detected())
+        checkSource(sparse) // Missing point cloud can be revealed, never reused.
         try Data("1 0 0 3 120 90 60 0.1 1 0 2 0\n".utf8).write(to: points)
         precondition(detected())
+        checkSource(sparse, kind: "COLMAP")
         let selected = IGSStudioEngine.probeInput(atPath: photos.path)
         precondition(selected.reconstructionKind == "COLMAP" && selected.projectionKind == "fisheye")
         let parent = IGSStudioEngine.probeInput(atPath: root.path)
@@ -652,6 +662,14 @@ struct PreparationTests {
         precondition(after == lines)
         photo("extra.jpg")
         precondition(!detected())
+        checkSource(sparse)
+        // Opening a partial COLMAP dataset directly is intentional.
+        let direct = root.appendingPathComponent("sparse")
+        try fm.moveItem(at: sparse.deletingLastPathComponent(), to: direct)
+        checkSource(direct.appendingPathComponent("0"))
+        let partial = IGSStudioEngine.probeInput(atPath: root.path)
+        precondition(partial.kind == "COLMAP" && partial.reconstructionPath.isEmpty)
+        try fm.moveItem(at: direct, to: sparse.deletingLastPathComponent())
         try fm.removeItem(at: photos.appendingPathComponent("extra.jpg"))
         for invalid in ["a.jpg", "../b.jpg", "missing.jpg"] {
             try Data(lines.replacingOccurrences(of: "b.jpg", with: invalid).utf8).write(to: poses)
@@ -669,6 +687,7 @@ struct PreparationTests {
                                       "depth_unit_scale_factor": 0.001]
             try JSONSerialization.data(withJSONObject: obj).write(to: tf)
             precondition(detected() == (names.count == 2))
+            checkSource(tf, kind: names.count == 2 ? "Transforms" : "")
         }
         let singular = root.appendingPathComponent("depth")
         try fm.createDirectory(at: singular, withIntermediateDirectories: false)
@@ -686,11 +705,13 @@ struct PreparationTests {
         precondition(!detected())
         let signature = AlignmentSignature(preprocess: options, invertMasks: false)
         precondition(options.canReuseReconstruction)
+        precondition(options.cameraReuseBlocker == nil)
         options.reuseReconstruction = false
         precondition(!options.canReuseReconstruction && signature != AlignmentSignature(preprocess: options, invertMasks: false))
+        precondition(options.cameraReuseBlocker == nil)
         options.reuseReconstruction = true
         options.lensMode = .normal
-        precondition(!options.canReuseReconstruction)
+        precondition(!options.canReuseReconstruction && options.cameraReuseBlocker?.contains("Lens Projection") == true)
         options.lensMode = .auto
         let input = try CameraReuse.inputKey(photos, options: options, cancel: token)
         options.apply(.balanced)

@@ -12,6 +12,7 @@ struct PlinthPairMatching {
     init(gpu: GPU, features: [Features], pairs: [(Int, Int)], placed: [Bool], lenses: Int,
          ordinary: Bool, progress: (Double) throws -> Void) throws {
         let plan = PlinthPairPlan(pairs: pairs, placed: placed)
+        let device = gpu.device
         let photos = features.count, maximum = features.map(\.count).max() ?? 0
         let late = plan.remaining.count
         @Sendable func room() -> Bool {
@@ -23,7 +24,10 @@ struct PlinthPairMatching {
             let matcher = try FeatureMatcher(gpu: gpu, features: features)
             let supported = ordinary && matcher.supportsOverlap
             let split = !plan.initial.isEmpty && late > 0
-            guard supported, split, room() else {
+            guard supported, split,
+                  PlinthCameraMemory.hasMetalHeadroom(allocated: device.currentAllocatedSize,
+                                                      recommended: device.recommendedMaxWorkingSetSize),
+                  room() else {
                 let reason = !supported ? "backend-or-rig" : (split ? "resources" : "one-group")
                 print("GOSSAMER_PAIRS sequential total=\(pairs.count) reason=\(reason)")
                 matches = try matcher.match(pairs, progress: progress)
@@ -35,7 +39,7 @@ struct PlinthPairMatching {
         PlinthPairPlan.restore(early, at: plan.initial, into: &matches)
         remaining = plan.remaining
         let pending = remaining.map { pairs[$0] }
-        let device = gpu.device, interrupted = Interruption.check
+        let interrupted = Interruption.check
         print("GOSSAMER_PAIRS overlap initial=\(early.count) remaining=\(late)")
         // Share only immutable features and the device. The worker's separate
         // queue, pipelines and scratch are destroyed before a sequential retry.

@@ -52,6 +52,7 @@ final class StudioViewModel: ObservableObject {
     // Navigation & layout
     @Published var stage: PipelineStage = .ingest
     @Published var readyTab: ReadySidebarTab = .summary
+    @Published var showSceneInspector = true
     @Published var showLiveExportSheet: Bool = false
     @Published var showLogDrawer: Bool = false
     @Published var showChartsStrip: Bool = false
@@ -811,6 +812,8 @@ final class StudioViewModel: ObservableObject {
         hasScene && !isLoadingScene && (hasFinishedTraining || snapshot.isFinished || snapshot.isEditing)
     }
 
+    var canHideSceneInspector: Bool { isReadyPhase && !isWorkingPhase }
+
     var selectedCameraIndexForOverlay: Int {
         guard let idx = selectedPhotoIndex else { return -1 }
         if !photoDiagnostics.isEmpty {
@@ -1539,6 +1542,7 @@ final class StudioViewModel: ObservableObject {
             log(.warning, msg)
             return
         }
+        showSceneInspector = true
         selectedPhotoIndex = nil
         activeCropPreview = .none
         inputEpoch &+= 1

@@ -20,6 +20,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *detailSummary;
 @property (nonatomic, copy) NSString *projectionKind;  // "flat", "equirectangular", "fisheye", "unsupported"
 @property (nonatomic, copy) NSString *projectionNote;
+// A rejected sidecar has a path for Finder, but no validated kind or views.
+@property (nonatomic, copy) NSString *reconstructionPath;
+@property (nonatomic, assign) NSInteger reconstructionViews;
 @property (nonatomic, copy) NSString *reconstructionKind;
 @end
 
