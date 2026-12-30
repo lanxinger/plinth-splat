@@ -2452,7 +2452,12 @@ ColmapScene load_colmap_impl(
     // Wave 26: Load optional rig_manifest.json for 360°/fisheye frame grouping & PPISP lens mapping.
     struct RigMetaEntry { int frame_idx; int lens_id; PpispViewPart part; };
     std::unordered_map<std::string, RigMetaEntry> rig_map;
-    for (const fs::path& cand : {root / "rig_manifest.json", fs::path(sparse).parent_path() / "rig_manifest.json"}) {
+    std::vector<fs::path> rig_dirs{root};
+    if (nested) rig_dirs.push_back(root / "colmap");
+    if (fs::path(sparse).filename() == "0") rig_dirs.push_back(fs::path(sparse).parent_path());
+    rig_dirs.push_back(sparse);
+    for (const fs::path& dir : rig_dirs) {
+        const auto cand = dir / "rig_manifest.json";
         if (!fs::is_regular_file(cand)) continue;
         RigManifest rm{};
         if (load_rig_manifest(cand.string(), rm)) {
@@ -2483,6 +2488,16 @@ ColmapScene load_colmap_impl(
     std::vector<ColmapView> test_views;
     train_views.reserve(raw_imgs.size());
     TrainingImageStore storage(opts);
+    // Count registered source photos in sorted view order. Frame IDs can have
+    // gaps, faces can be interleaved, and ordinary photos each count once.
+    size_t photo_count = 0;
+    std::unordered_map<int, bool> held_out_frames;
+    auto hold_out = [&](int frame) {
+        if (frame < 0) return photo_count++ % 8 == 0;
+        const auto [it, first] = held_out_frames.try_emplace(frame, photo_count % 8 == 0);
+        if (first) ++photo_count;
+        return it->second;
+    };
 
     for (size_t i = 0; i < raw_imgs.size(); ++i) {
         check_load_cancelled(opts);
@@ -2599,10 +2614,7 @@ ColmapScene load_colmap_impl(
                 v.camera.cy_offset_frac = static_cast<float>((raw_cy - 0.5 * double(rc.height - 1u)) / double(rc.height));
             }
 
-            // Keep sibling faces of a 360°/fisheye rig frame together during eval split.
-            const bool is_test = opts.eval_split && (v.source_frame_id >= 0
-                ? (v.source_frame_id % 8 == 0)
-                : (i % 8u == 0u));
+            const bool is_test = opts.eval_split && hold_out(v.source_frame_id);
             build_view_mips_and_maybe_release(ctx, v, !is_test, opts.image_cache_mb, v.gpu_image_prep);
             if (is_test) {
                 v.vision_mask_missing = false;

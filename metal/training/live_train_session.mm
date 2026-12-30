@@ -585,9 +585,9 @@ void LiveTrainSession::run_periodic_eval() {
     }
 }
 
-void LiveTrainSession::save_checkpoint(const std::string& model_dir) const {
+void LiveTrainSession::save_checkpoint(const std::string& model_dir, bool force_resume) const {
     save_training_checkpoint(model_dir, iter_, *trainer_, scene_, cfg_, rast_.compact_box_mult(),
-                             eval_split_, save_resume_);
+                             eval_split_, save_resume_ || force_resume);
 }
 
 void LiveTrainSession::export_splat(const std::string& path) const {

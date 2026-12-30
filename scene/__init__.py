@@ -63,7 +63,11 @@ class Scene:
                 points, colors = scene_info.point_cloud
                 dataset_readers.store_ply(input_ply, points, np.rint(colors * 255.0))
             with open(os.path.join(self.model_path, "cameras.json"), "w") as f:
-                json.dump(train.camera_to_json(input_cameras), f)
+                # input_cameras starts with the test rows, before shuffling.
+                cameras = train.camera_to_json(input_cameras)
+                for i, camera in enumerate(cameras):
+                    camera["split"] = "test" if i < len(test.indices) else "train"
+                json.dump(cameras, f)
         self.bg_color = (1, 1, 1) if args.white_background else (0, 0, 0)
         self.background = torch.tensor(self.bg_color, dtype=torch.float32, device=gaussians.get_xyz.device)
 

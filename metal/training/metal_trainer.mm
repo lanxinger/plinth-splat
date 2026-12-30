@@ -1751,17 +1751,17 @@ TrainStepResult MetalTrainer::train_batch_multi(
     return train_batch_step_ex(cams, targets, widths, heights, bg, loss_cfg, adam_cfg, opts);
 }
 
+namespace {
 void bake_3d_filter_for_export(
-    const MetalRasterizer& rast,
+    MetalRasterizer& rast, size_t first, uint32_t P,
     std::vector<float>& out_scales_baked,
     std::vector<float>& out_opacities_baked) {
-    const uint32_t P = rast.gaussian_count();
     const bool has_f3d = rast.has_filter_3d();
     const bool is_2dgs = rast.is_2dgs();
     if ((!has_f3d && !is_2dgs) || P == 0u) return;
-    const float* sc = const_cast<MetalRasterizer&>(rast).scales_raw_buf().data_as<float>();
-    const float* op = const_cast<MetalRasterizer&>(rast).opacities_buf().data_as<float>();
-    const float* f3d = has_f3d ? rast.filter_3d_var_buf().data_as<float>() : nullptr;
+    const float* sc = rast.scales_raw_buf().data_as<float>() + 3 * first;
+    const float* op = rast.opacities_buf().data_as<float>() + first;
+    const float* f3d = has_f3d ? rast.filter_3d_var_buf().data_as<float>() + first : nullptr;
     out_scales_baked.resize(size_t(P) * 3u);
     if (has_f3d) out_opacities_baked.resize(P);
     for (uint32_t i = 0; i < P; ++i) {
@@ -1792,24 +1792,34 @@ void bake_3d_filter_for_export(
 
 // Keep baked geometry and colors alive for the duration of each export. A
 // training buffer can have room for SH4 before the fourth band is active.
-namespace {
 struct BakedExport {
     ExportGaussianData data{};
     std::vector<float> scales, opacities, dc, rest;
+    PpispLook look{};
 
-    BakedExport(MetalRasterizer& rast, const PpispState& ppisp) {
-        bake_3d_filter_for_export(rast, scales, opacities);
-        data.count = rast.gaussian_count();
+    explicit BakedExport(const PpispState& ppisp) {
+        if (ppisp.enabled()) look = ppisp.average_look();
+    }
+
+    BakedExport(MetalRasterizer& rast, const PpispState& ppisp) : BakedExport(ppisp) {
+        bake(rast, ppisp.enabled(), 0, rast.gaussian_count());
+    }
+
+    void bake(MetalRasterizer& rast, bool apply_look, uint32_t first, uint32_t count) {
+        data.count = count;
         data.sh_degree = rast.sh_degree();
-        data.means3D = rast.means3D_buf().data_as<float>();
-        data.scales_raw = scales.empty() ? rast.scales_raw_buf().data_as<float>() : scales.data();
-        data.rotations = rast.rotations_buf().data_as<float>();
-        data.opacities = opacities.empty() ? rast.opacities_buf().data_as<float>() : opacities.data();
-        data.sh_dc = rast.sh_dc_buf().data_as<float>();
-        data.sh_rest_f = rast.export_sh_rest(rest, ppisp.enabled());
         data.model = rast.is_2dgs() ? "2dgs" : (rast.filter_2d_var() > 0.0f ? "antialiased" : "");
-        if (!ppisp.enabled() || !data.count) return;
-        const PpispLook look = ppisp.average_look();
+        if (!count) return;
+        if (rast.is_compact_fp16()) throw std::runtime_error("Training export requires FP32 geometry");
+        bake_3d_filter_for_export(rast, first, count, scales, opacities);
+        const size_t xyz_offset = size_t(first) * 3;
+        data.means3D = rast.means3D_buf().data_as<float>() + xyz_offset;
+        data.scales_raw = scales.empty() ? rast.scales_raw_buf().data_as<float>() + xyz_offset : scales.data();
+        data.rotations = rast.rotations_buf().data_as<float>() + size_t(first) * 4;
+        data.opacities = opacities.empty() ? rast.opacities_buf().data_as<float>() + first : opacities.data();
+        data.sh_dc = rast.sh_dc_buf().data_as<float>() + xyz_offset;
+        data.sh_rest_f = rast.export_sh_rest_range(rest, first, count, apply_look);
+        if (!apply_look) return;
         const uint32_t stride = igs_sh_stride(data.sh_degree);
         dc.assign(data.sh_dc, data.sh_dc + size_t(data.count) * 3);
         data.sh_dc = dc.data();
@@ -1823,7 +1833,11 @@ struct BakedExport {
 
 void MetalTrainer::export_ply(const std::string& path, const std::string& checkpoint_id) const {
     flush_async();
-    igs_metal::export_ply(path, BakedExport(rast_, ppisp_).data, checkpoint_id);
+    BakedExport batch(ppisp_);
+    export_ply_chunks(path, rast_.gaussian_count(), rast_.sh_degree(), [&](uint32_t first, uint32_t count) {
+        batch.bake(rast_, ppisp_.enabled(), first, count);
+        return batch.data;
+    }, checkpoint_id);
 }
 
 namespace {

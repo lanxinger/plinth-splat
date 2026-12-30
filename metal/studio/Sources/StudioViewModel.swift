@@ -311,6 +311,11 @@ final class StudioViewModel: ObservableObject {
     @Published var discardPrompt: DiscardPrompt?
     @Published var hasUnsavedSplat: Bool = false
     @Published var isAutosaving: Bool = false
+    @Published private(set) var saveStatus: String?
+    var isWritingProject: Bool { saveStatus != nil }
+    @Published private(set) var cameraSource: URL?
+    @Published private(set) var openedProject: StudioProject?
+    private var currentTraining: StudioProject.Training?
     @Published var autosavedURL: URL?
     var quitConfirmed: Bool = false
     var hasModalSheet: Bool { showLiveExportSheet || showBatchQueue || showModelsSheet }
@@ -942,6 +947,7 @@ final class StudioViewModel: ObservableObject {
 
     /// Runs `action` right away when nothing would be lost; otherwise asks first.
     func requestDiscard(_ action: DiscardAction) {
+        guard !isProcessingEdit else { return }
         if isAutosaving {
             pendingDiscardAction = action
             return
@@ -963,7 +969,9 @@ final class StudioViewModel: ObservableObject {
         setSplatSaved()
         exportCancelToken?.cancel()
         switch action {
-        case .cancelWork: cancelWork(preserveDiagnostics: false)
+        case .cancelWork:
+            if probe?.isTrainedScene == true { startOver() }
+            else { cancelWork(preserveDiagnostics: false) }
         case .changeSettings: changeSettings()
         case .startOver: startOver()
         case .retrain: startTraining()
@@ -992,6 +1000,11 @@ final class StudioViewModel: ObservableObject {
                 confirmLabel: "Stop Training",
                 keepLabel: "Keep Training"
             )
+        }
+        if isLoadingScene && probe?.isTrainedScene != true {
+            return DiscardRisk(title: "Stop loading the dataset?",
+                               message: "The current training run will be canceled.",
+                               confirmLabel: "Stop", keepLabel: "Keep Going")
         }
         if isExporting && exportCancelToken?.isCancelled != true {
             return DiscardRisk(
@@ -1038,6 +1051,8 @@ final class StudioViewModel: ObservableObject {
     }
 
     private func markSplatChanged() {
+        // A later export can clear the dirty flag, but cannot restore an optimizer for edited geometry.
+        openedProject = nil
         splatRevision &+= 1
         hasUnsavedSplat = true
     }
@@ -1101,13 +1116,7 @@ final class StudioViewModel: ObservableObject {
                     self.lastError = msg
                     self.log(.error, msg)
                 }
-                let waiters = self.autosaveWaiters
-                self.autosaveWaiters = []
-                waiters.forEach { $0() }
-                if !self.quitConfirmed, let pending = self.pendingDiscardAction {
-                    self.pendingDiscardAction = nil
-                    self.requestDiscard(pending)
-                }
+                self.drainSaveWaiters()
             }
         }
     }
@@ -1239,6 +1248,10 @@ final class StudioViewModel: ObservableObject {
 
     func startOver() {
         cancelWork(preserveDiagnostics: false)
+        openedProject = nil
+        currentTraining = nil
+        cameraSource = nil
+        preprocess.videoTrim = nil
         inputEpoch &+= 1
         selectedURL = nil
         probe = nil
@@ -1271,32 +1284,6 @@ final class StudioViewModel: ObservableObject {
         if logs.count > 400 {
             logs.removeFirst(logs.count - 400)
         }
-    }
-
-    func stageStatus(_ s: PipelineStage) -> StageDotState {
-        switch s {
-        case .ingest:
-            return probe != nil ? .done : (stage == .ingest ? .active : .idle)
-        case .configure:
-            if probe?.isTrainedScene == true { return .done }
-            if snapshot.isLiveTraining || hasFinishedTraining || snapshot.isEditing { return .done }
-            return stage == .configure ? .active : .idle
-        case .train:
-            if isRunningTraining { return .running }
-            if hasFinishedTraining || snapshot.isFinished { return .done }
-            return stage == .train ? .active : .idle
-        case .edit:
-            if snapshot.isEditing { return stage == .edit ? .active : .done }
-            return stage == .edit ? .active : .idle
-        case .export:
-            if isExporting { return .running }
-            if !artifacts.isEmpty { return .done }
-            return stage == .export ? .active : .idle
-        }
-    }
-
-    enum StageDotState {
-        case idle, active, running, done
     }
 
     // MARK: - Local Dataset Discovery
@@ -1338,9 +1325,9 @@ final class StudioViewModel: ObservableObject {
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
-        panel.message = "Select a capture folder, unposed photos, video, or trained splat scene"
+        panel.message = "Select photos, a capture folder, a video, a Plinth project or a trained scene."
         panel.allowedContentTypes = [
-            .folder, .image, .json, .movie, .mpeg4Movie, .quickTimeMovie,
+            .folder, .image, .json, .movie, .mpeg4Movie, .quickTimeMovie, .plinthProject,
             UTType(filenameExtension: "heic") ?? .image,
             UTType(filenameExtension: "sog") ?? .data,
             UTType(filenameExtension: "spz") ?? .data,
@@ -1360,6 +1347,10 @@ final class StudioViewModel: ObservableObject {
         if urls.count == 1 {
             let u = urls[0]
             let pr = IGSStudioEngine.probeInput(atPath: u.path)
+            if pr.kind == "PlinthProject" {
+                do { _ = try StudioProject.read(from: u) }
+                catch { lastError = error.localizedDescription; return }
+            }
             if pr.kind == "Unknown" {
                 let msg: String
                 if imageExts.contains(u.pathExtension.lowercased()) {
@@ -1542,6 +1533,15 @@ final class StudioViewModel: ObservableObject {
             log(.warning, msg)
             return
         }
+        do {
+            openedProject = pr.kind == "PlinthProject" ? try StudioProject.read(from: url) : nil
+        } catch {
+            lastError = error.localizedDescription
+            return
+        }
+        currentTraining = nil
+        cameraSource = pr.isTrainedScene ? nil : CameraExport.source(for: url)
+        preprocess.videoTrim = nil
         showSceneInspector = true
         selectedPhotoIndex = nil
         activeCropPreview = .none
@@ -1597,7 +1597,7 @@ final class StudioViewModel: ObservableObject {
         statusMessage = "\(pr.kind) · \(pr.detailSummary)"
 
         if pr.isTrainedScene {
-            loadTrainedScene(url: url)
+            loadTrainedScene(url: openedProject?.scene(in: url) ?? url)
         } else if pr.kind == "COLMAP" {
             splitGT = false
             stage = .configure
@@ -1654,6 +1654,9 @@ final class StudioViewModel: ObservableObject {
                     self.log(.success, self.statusMessage)
                     self.bumpViewport()
                 } else {
+                    // The engine keeps the preceding scene on a failed load. Discard its
+                    // snapshot and the new input together to avoid mixing their metadata.
+                    self.startOver()
                     let msg = loadErr ?? "Failed to open scene"
                     self.lastError = msg
                     self.statusMessage = "Open failed"
@@ -2525,6 +2528,11 @@ final class StudioViewModel: ObservableObject {
     }
 
     private func runPythonPosePreparationFallback(src: URL, outDir: String, isVideo: Bool) {
+        guard !isVideo || preprocess.videoTrim == nil else {
+            stage = .configure
+            lastError = "Video trimming requires native alignment. Choose Auto under Pose Estimation or reset the trim to use the whole video."
+            return
+        }
         guard let py = findPythonBinary(), let script = findCaptureScript() else {
             log(.error, "Could not locate Python or capture_to_splat.py for neural pose backend.")
             stage = .configure
@@ -2820,7 +2828,7 @@ final class StudioViewModel: ObservableObject {
             return
         }
         if probe?.isVideo == true || probe?.isUnposedImages == true ||
-            (probe?.kind == "PlinthQuickScan" && preprocess.refineQuickScanPoses) {
+            (probe?.kind == "PlinthQuickScan" && params.projectResume == nil && preprocess.refineQuickScanPoses) {
             runPosePreparationAndTrain()
             return
         }
@@ -2837,6 +2845,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     private func startLiveTraining(at src: URL) {
+        let training = StudioProject.Training(dataset: src, mode: captureMode, settings: params)
         discardPrompt = nil
         lastError = nil
         isLoadingScene = true
@@ -2940,6 +2949,8 @@ final class StudioViewModel: ObservableObject {
                 guard let self, startEpoch == self.trainingSessionEpoch else { return }
                 self.isLoadingScene = false
                 if startErr == nil {
+                    self.currentTraining = training
+                    self.cameraSource = CameraExport.source(for: src)
                     self.isSparsePreviewOnly = false
                     self.sfmStage = ""
                     self.sfmProgress = nil
@@ -2974,7 +2985,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     func togglePauseTraining() {
-        guard snapshot.isLiveTraining && !snapshot.isFinished && !isEvaluating && !isLoadingScene && !isProcessingEdit else { return }
+        guard canPauseSplat else { return }
         isRunningTraining.toggle()
         updateWorkSleepAssertion()
         if !isRunningTraining {
@@ -3755,7 +3766,11 @@ final class StudioViewModel: ObservableObject {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
         let itemsSnapshot = batchItems
-        let basePreprocess = preprocess
+        let basePreprocess = { () -> PreprocessOptions in
+            var options = preprocess
+            options.videoTrim = nil  // A trim belongs to just the open movie.
+            return options
+        }()
 
         batchQueue.async { [weak self] in
             var succeeded = 0
@@ -3975,6 +3990,128 @@ final class StudioViewModel: ObservableObject {
                     self.batchSleepActivity = nil
                 }
                 self.postBatchNotification(succeeded: succeeded, failed: failed, cancelled: cancelledCount)
+            }
+        }
+    }
+}
+
+// MARK: - Projects and reusable source cameras
+
+extension StudioViewModel {
+    var canSaveStudioProject: Bool {
+        guard hasScene, !isSparsePreviewOnly, !isLoadingScene, !isPreprocessing, !isEvaluating,
+              !isExporting, !isAutosaving, !isProcessingEdit, !isRunningTraining else { return false }
+        if snapshot.isLiveTraining { return snapshot.iteration > 0 && currentTraining != nil && !trainingBatchInFlight }
+        // An unchanged reopened checkpoint already has its optimizer on disk.
+        return isReadyPhase && openedProject?.training == nil
+    }
+
+    var canContinueStudioProject: Bool {
+        openedProject?.training != nil && isReadyPhase && !hasUnsavedSplat && !isProcessingEdit &&
+            !isAutosaving && !isExporting
+    }
+
+    private func drainSaveWaiters() {
+        let waiters = autosaveWaiters
+        autosaveWaiters = []
+        waiters.forEach { $0() }
+        if !quitConfirmed, let pending = pendingDiscardAction {
+            pendingDiscardAction = nil
+            requestDiscard(pending)
+        }
+    }
+
+    func saveStudioProject() {
+        guard canSaveStudioProject else { return }
+        let training = snapshot.isLiveTraining ? currentTraining : nil
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plinthProject]
+        panel.nameFieldStringValue = (inputName as NSString).deletingPathExtension + ".plinthsplat"
+        panel.message = training == nil
+            ? "Save the current scene and any cameras for editing and export. This copy won’t include training history."
+            : "Save the splat, cameras, training settings and optimizer. Keep the prepared dataset to continue training later."
+        guard panel.runModal() == .OK, let url = panel.url, canSaveStudioProject else { return }
+        let project = StudioProject(iteration: training == nil ? 0 : Int(snapshot.iteration), training: training)
+        let eng = engine
+        let revision = splatRevision
+        // Use the autosave queue so quitting or replacing the scene waits for publication.
+        isAutosaving = true
+        saveStatus = "Saving project…"
+        workerQueue.async {
+            let result = Result {
+                try project.write(to: url) { stage in try eng.writeProjectModel(to: stage.path) }
+            }
+            Task { @MainActor in
+                self.saveStatus = nil
+                self.isAutosaving = false
+                switch result {
+                case .success:
+                    if revision == self.splatRevision { self.setSplatSaved() }
+                    self.recordRecent(url: url, kind: "PlinthProject")
+                    self.showToast("Saved \(url.lastPathComponent)")
+                    self.log(.success, "Saved project at \(url.path)")
+                case .failure(let error):
+                    self.lastError = error.localizedDescription
+                }
+                self.drainSaveWaiters()
+            }
+        }
+    }
+
+    func continueStudioProject() {
+        guard canContinueStudioProject, let project = openedProject,
+              let training = project.training, let url = selectedURL else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.folder, .json]
+        panel.prompt = "Use Dataset"
+        panel.message = "Select the prepared dataset used at iteration \(project.iteration.formatted()).\n\(training.dataset)"
+        let previous = URL(fileURLWithPath: training.dataset)
+        panel.directoryURL = previous.hasDirectoryPath ? previous : previous.deletingLastPathComponent()
+        guard panel.runModal() == .OK, let source = panel.url else { return }
+        let input = IGSStudioEngine.probeInput(atPath: source.path)
+        guard !input.isTrainedScene, !input.isUnposedImages, !input.isVideo, input.kind != "Unknown" else {
+            lastError = "Choose the original prepared dataset with its camera poses."
+            return
+        }
+        do {
+            let settings = try project.resumeSettings(in: url, dataset: source, output: input.recommendedOutputDir)
+            ingest(url: source)
+            applyCaptureMode(training.mode)
+            params = settings
+            showToast("Resuming from iteration \(project.iteration.formatted()). Review settings before starting.")
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    var canSaveCameras: Bool {
+        cameraSource != nil && !isAutosaving && !isPreprocessing && !isLoadingScene &&
+            !isRunningTraining && !trainingBatchInFlight && !isProcessingEdit
+    }
+
+    func saveCameras() {
+        guard let source = cameraSource, canSaveCameras else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = inputName + " Cameras"
+        panel.message = "Save the source COLMAP reconstruction in a new folder. Keep the matching photos separately."
+        panel.prompt = "Save Cameras"
+        guard panel.runModal() == .OK, let url = panel.url, canSaveCameras else { return }
+        isAutosaving = true
+        saveStatus = "Saving cameras…"
+        workerQueue.async {
+            let result = Result { try CameraExport.save(source: source, to: url) }
+            Task { @MainActor in
+                self.saveStatus = nil
+                self.isAutosaving = false
+                defer { self.drainSaveWaiters() }
+                switch result {
+                case .success:
+                    self.showToast("Saved COLMAP cameras in \(url.lastPathComponent)")
+                case .failure(let error):
+                    self.lastError = error.localizedDescription
+                }
             }
         }
     }

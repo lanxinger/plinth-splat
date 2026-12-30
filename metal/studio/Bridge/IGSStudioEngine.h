@@ -341,6 +341,9 @@ NS_ASSUME_NONNULL_BEGIN
                                           error:(NSError * _Nullable * _Nullable)error;
 - (nullable IGSExportResult *)exportPLYCheckpointToDir:(NSString *)pathOrDir
                                                  error:(NSError * _Nullable * _Nullable)error;
+// Write the current model into a new empty staging folder. The caller publishes the project.
+- (BOOL)writeProjectModelTo:(NSString *)directory error:(NSError * _Nullable * _Nullable)error
+    NS_SWIFT_NAME(writeProjectModel(to:));
 - (nullable IGSExportResult *)exportMeshToPath:(NSString *)path
                                         config:(IGSMeshExportConfig *)config
                                          error:(NSError * _Nullable * _Nullable)error;

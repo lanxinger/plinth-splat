@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -56,6 +57,12 @@ void load_splat(const std::string& path, OwnedGaussianData& out);
 // Writes only the active bands, in channel-major PLY order.
 void export_ply(const std::string& path, const ExportGaussianData& data,
                 const std::string& checkpoint_id = {});
+
+// Request consecutive batches in vertex order. The returned view must stay
+// valid until the next call so producers can reuse their baking buffers.
+void export_ply_chunks(const std::string& path, uint32_t count, uint32_t degree,
+                       const std::function<ExportGaussianData(uint32_t first, uint32_t count)>& read,
+                       const std::string& checkpoint_id = {});
 
 // Loads a standard 3DGS / InstantGS binary little-endian point_cloud.ply into host float arrays.
 void load_ply_gaussians(const std::string& path, OwnedGaussianData& out,

@@ -47,7 +47,7 @@ public:
     bool step(uint32_t num_steps = 1);
     void finalize_visual_hull();
 
-    void save_checkpoint(const std::string& model_dir) const;
+    void save_checkpoint(const std::string& model_dir, bool force_resume = false) const;
     void export_splat(const std::string& path) const;
     void export_spz(const std::string& path, uint8_t fractional_bits = 12) const;
     void export_sog(const std::string& path, uint32_t sh_palette_size = 0) const;

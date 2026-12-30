@@ -339,6 +339,8 @@ public:
     void quantize_sh_rest_gpu(MetalBuffer& out_q);
     // Return the active layout for export, using scratch for a snapshot or a stride change.
     const float* export_sh_rest(std::vector<float>& scratch, bool snapshot = false) const;
+    const float* export_sh_rest_range(std::vector<float>& scratch, uint32_t first, uint32_t count,
+                                      bool snapshot) const;
     void switch_to_quantized_sh_rest();
     void switch_to_float_sh_rest();
     bool sh_rest_has_float() const { return sh_rest_f_.valid() && sh_rest_f_.size_bytes() > 0; }

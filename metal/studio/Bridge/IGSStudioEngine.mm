@@ -281,6 +281,18 @@ std::array<double, 9> mat3_from_axis_angle(NSInteger axis, double rad) {
     return {c, -s, 0,  s, c, 0,  0, 0, 1};
 }
 
+igs::CameraEntry studio_camera_entry(const igs_metal::ColmapView& v) {
+    igs::CameraEntry e{};
+    e.id = v.id; e.name = v.stem;
+    e.width = static_cast<int>(v.width); e.height = static_cast<int>(v.height);
+    e.position = v.position; e.rotation = v.rotation;
+    e.fx = v.fx; e.fy = v.fy;
+    e.has_pp = true;
+    e.cx = igs_metal::camera_cx_px(v.camera, v.width);
+    e.cy = igs_metal::camera_cy_px(v.camera, v.height);
+    return e;
+}
+
 igs::CameraEntry transform_camera_entry(
     const igs::CameraEntry& e,
     const std::array<double, 9>& R,
@@ -582,11 +594,15 @@ struct StudioEditState {
     }
 
     void build_transformed(igs_metal::OwnedGaussianData& out) const {
+        uint32_t cursor = 0;
+        build_transformed_batch(out, cursor, alive_count());
+    }
+
+    // The cursor advances over the base scene, including cropped splats.
+    void build_transformed_batch(igs_metal::OwnedGaussianData& out, uint32_t& cursor, size_t alive_n) const {
         out = igs_metal::OwnedGaussianData{};
         out.sh_degree = sh_degree;
         out.model = model_tag;
-        const size_t alive_n = alive_count();
-        out.count = static_cast<uint32_t>(alive_n);
         if (alive_n == 0) return;
 
         out.means3D.reserve(alive_n * 3u);
@@ -605,8 +621,10 @@ struct StudioEditState {
         const bool rot_sh = has_rest && !is_identity_rot(cur.rot);
         const igs_metal::ShRotation sh_rotation(rot_sh ? sh_degree : 0, cur.rot);
 
-        for (uint32_t i = 0; i < base_count; ++i) {
+        while (cursor < base_count && out.count < alive_n) {
+            const uint32_t i = cursor++;
             if (!cur.alive[i]) continue;
+            ++out.count;
             const float sx = base_xyz[3 * i + 0] * cur.scale;
             const float sy = base_xyz[3 * i + 1] * cur.scale;
             const float sz = base_xyz[3 * i + 2] * cur.scale;
@@ -773,6 +791,41 @@ igs_metal::ExportGaussianData make_export_view(const igs_metal::OwnedGaussianDat
     ex.opacity_linear = d.opacity_linear.empty() ? nullptr : d.opacity_linear.data();
     ex.model = d.model;
     return ex;
+}
+
+uint32_t write_edited_ply(const fs::path& path, const StudioEditState& edit) {
+    const uint32_t count = static_cast<uint32_t>(edit.alive_count());
+    const uint32_t degree = edit.base_rest_f.empty() ? 0u : edit.sh_degree;
+    igs_metal::OwnedGaussianData batch;
+    uint32_t cursor = 0;
+    igs_metal::export_ply_chunks(path.string(), count, degree, [&](uint32_t, uint32_t n) {
+        edit.build_transformed_batch(batch, cursor, n);
+        return make_export_view(batch);
+    });
+    return count;
+}
+
+void write_edited_metadata(const fs::path& root, const StudioEditState& edit, const igs::ModelFolder& model) {
+    igs_metal::ColmapScene scene;
+    scene.cameras_extent = model.cameras_extent * edit.cur.scale;
+    auto add_views = [&](const auto& cameras, std::vector<igs_metal::ColmapView>& views) {
+        views.reserve(cameras.size());
+        for (const auto& camera : cameras) {
+            const auto e = transform_camera_entry(camera, edit.cur.rot, edit.cur.trans, edit.cur.scale);
+            auto& v = views.emplace_back();
+            v.stem = e.name;
+            v.width = e.width; v.height = e.height;
+            v.position = e.position; v.rotation = e.rotation;
+            v.fx = e.fx; v.fy = e.fy;
+            const auto pp = igs::entry_principal_offset(e);
+            v.camera.cx_offset_frac = pp[0];
+            v.camera.cy_offset_frac = pp[1];
+        }
+    };
+    add_views(model.train_cameras, scene.train_views);
+    add_views(model.test_cameras, scene.test_views);
+    igs_metal::save_instantgs_metadata(root.string(), scene, edit.compact_box_mult,
+                                      model.background[0] > 0.5f, model.eval);
 }
 
 void populate_arquickscan_probe(
@@ -1797,6 +1850,12 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
     }
 
     // Directory probes
+    if (to_lower(p.extension().string()) == ".plinthsplat" && fs::is_regular_file(p / "project.json")) {
+        res.kind = @"PlinthProject";
+        res.isTrainedScene = YES;
+        res.detailSummary = @"Plinth Splat project";
+        return res;
+    }
     if (fs::is_regular_file(p / "meta.json") && !fs::is_regular_file(p / "transforms.json")) {
         res.kind = @"SOG";
         res.isTrainedScene = YES;
@@ -2225,22 +2284,8 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         mf.cameras_extent = _live->scene().cameras_extent;
         mf.background = _live->background();
         mf.eval = config.evalSplit;
-        for (const auto& v : _live->scene().train_views) {
-            igs::CameraEntry e{};
-            e.id = v.id; e.name = v.stem;
-            e.width = static_cast<int>(v.width); e.height = static_cast<int>(v.height);
-            e.position = v.position; e.rotation = v.rotation;
-            e.fx = v.fx; e.fy = v.fy;
-            mf.train_cameras.push_back(std::move(e));
-        }
-        for (const auto& v : _live->scene().test_views) {
-            igs::CameraEntry e{};
-            e.id = v.id; e.name = v.stem;
-            e.width = static_cast<int>(v.width); e.height = static_cast<int>(v.height);
-            e.position = v.position; e.rotation = v.rotation;
-            e.fx = v.fx; e.fy = v.fy;
-            mf.test_cameras.push_back(std::move(e));
-        }
+        for (const auto& v : _live->scene().train_views) mf.train_cameras.push_back(studio_camera_entry(v));
+        for (const auto& v : _live->scene().test_views) mf.test_cameras.push_back(studio_camera_entry(v));
         _model = std::move(mf);
         _trainPPs.clear();
         _trainImagePaths.clear();
@@ -2409,8 +2454,7 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
         if (tv.size() == _model.train_cameras.size()) {
             _trainPPs.resize(tv.size());
             for (size_t i = 0; i < tv.size(); ++i) {
-                _model.train_cameras[i].position = tv[i].position;
-                _model.train_cameras[i].rotation = tv[i].rotation;
+                _model.train_cameras[i] = studio_camera_entry(tv[i]);
                 _trainPPs[i] = {tv[i].camera.cx_offset_frac, tv[i].camera.cy_offset_frac};
             }
         }
@@ -3158,17 +3202,41 @@ static bool coreml_model_available(const char* env_key, const std::vector<std::s
             return [self _makeExportResultPath:plyPath startT:t0 count:_live->gaussian_count()
                                        summary:"Full InstantGS checkpoint (PLY + cameras + config)"];
         }
-        const igs_metal::OwnedGaussianData data = [self _gatherForExportWithDecimate:0];
+        if (!_edit.has_base) throw std::runtime_error("No scene loaded for export.");
         fs::path tp(target);
         const std::string outPly = (to_lower(tp.extension().string()) == ".ply")
             ? target
             : (tp / "scene_edited.ply").string();
-        igs_metal::export_ply(outPly, make_export_view(data));
-        return [self _makeExportResultPath:outPly startT:t0 count:data.count
+        const uint32_t count = write_edited_ply(outPly, _edit);
+        return [self _makeExportResultPath:outPly startT:t0 count:count
                                    summary:"Standalone 3DGS PLY"];
     } catch (const std::exception& e) {
         set_error(error, 15, e.what());
         return nil;
+    }
+}
+
+- (BOOL)writeProjectModelTo:(NSString *)directory error:(NSError * _Nullable * _Nullable)error {
+    std::lock_guard<std::recursive_mutex> lk(_mu);
+    try {
+        const fs::path root([directory UTF8String]);
+        if (!fs::is_directory(root) || !fs::is_empty(root))
+            throw std::runtime_error("Saving a project requires an empty staging directory.");
+        if (_live) {
+            _live->save_checkpoint(root.string(), /*force_resume=*/true);
+        } else if (!_edit.has_base) {
+            throw std::runtime_error("No scene loaded for saving.");
+        } else if (_model.train_cameras.empty()) {
+            write_edited_ply(root / "scene_edited.ply", _edit);
+        } else {
+            // Edited geometry and poses are baked together and no longer match the optimizer.
+            write_edited_metadata(root, _edit, _model);
+            write_edited_ply(root / "point_cloud/iteration_0/point_cloud.ply", _edit);
+        }
+        return YES;
+    } catch (const std::exception& e) {
+        set_error(error, 20, e.what());
+        return NO;
     }
 }
 

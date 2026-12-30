@@ -38,7 +38,7 @@ For the full CLI flag reference, architecture internals, and wave-by-wave benchm
 | **Plinth iOS HEIC photos** | Native ImageIO/AVFoundation extractor (`instantgs-heic-extract`) reads orientation-matched images, embedded `AVDepthData`, EXIF/TIFF gravity metadata, and focal priors (plus sibling `_depth.TIF` / `_gravity.TXT` sidecars). Aligns world leveling and LiDAR metric scale after SfM and attaches `--gravity_reg`. |
 | **Plinth `ARQuickScan.json`** | Direct native loader with embedded ARKit poses and depth maps; optional `--refine-arquickscan` runs Metal SIFT known-pose bundle adjustment via `instantgs-sfm-metal`. |
 | **Unposed photo folders** | Auto-routes through built-in `ColmapSparse-Metal` (`2..256` images, `PINHOLE`/`SIMPLE_RADIAL`/`RADIAL`/`OPENCV`) or desktop `colmap-metal` (`global_mapper`), with automatic fallback to neural `DA3`/`VGGT` pose estimation if SfM fails or registers `< --min-reg-frac` (default `50%`, `<= 64` views). Add `--turntable` to mask out static backgrounds before posing. |
-| **Walkthrough videos (`.mov`/`.mp4`)** | Extracts sharp frames via `ffmpeg` + Laplacian variance binning, then runs SfM / neural poses and optional DA3 mono-depth. |
+| **Walkthrough videos (`.mov`/`.mp4`)** | Studio selects sharp frames by camera motion and supports [frame-accurate trimming](metal/README.md#video-trimming) on compatible videos. The Python CLI samples the full video with `ffmpeg`. |
 | **Polycam `keyframes/`** | Direct zero-conversion loader preferring `corrected_images`/`corrected_cameras` + LiDAR depth maps. |
 | **Record3D (`metadata` + `rgbd/`)** | Direct loader with native macOS `libcompression` LZFSE `.depth` decoding and metric point-cloud init. |
 | **COLMAP (`sparse/`)** | Binary (`.bin`) and text (`.txt`) sparse reconstructions with automatic lens undistortion (`SIMPLE_PINHOLE`, `PINHOLE`, `SIMPLE_RADIAL`, `RADIAL`, `OPENCV`, `FULL_OPENCV`, fisheye models). |
@@ -55,7 +55,7 @@ Studio is a native macOS 27+ app built with SwiftUI and Metal 4.1 on top of `lib
 | --- | --- |
 | [![Photo browser with the rabbit sculpture selected and Object and Quick settings visible](assets/studio-input.webp)](assets/studio-input.webp) | [![Compare Photo with Cutout selected and a vertical divider between the rabbit photo on the left and the rendered splat on the right](assets/studio-compare.webp)](assets/studio-compare.webp) |
 
-- **Photo Browser** accepts captures, videos, photo folders and splat scenes. Studio skips paired Live Photo companion movies. Browse **All** photos or choose **Needs Attention** to find weak camera placements, exposure shifts and registration failures. Preview foreground masks, step through photos with ⌘← and ⌘→, or press ⌘0 for an overview.
+- **Photo Browser** accepts captures, videos, photo folders, Plinth projects and splat scenes. Studio skips paired Live Photo companion movies. Browse **All** photos or choose **Needs Attention** to find weak camera placements, exposure shifts and registration failures. Preview foreground masks, step through photos with ⌘← and ⌘→, or press ⌘0 for an overview.
 - **Zero-Python Native Pipeline**: Runs **motion-spaced video frame extraction** (`AVAssetReader` Y-plane motion & sharpness scan + `AVFoundation`), Plinth HEIC depth/gravity extraction (`instantgs-heic-extract`), foreground masking (**CoreML BiRefNet** or built-in **Apple Vision** — zero downloads or Python), **Apple Vision `VNFeaturePrintObservation` adaptive top-12..20 pair retrieval** for built-in `instantgs-sfm-metal` and desktop `colmap-metal` (`matches_importer`), monocular depth (**CoreML DA3**), Metal SfM (`instantgs-sfm-metal` / desktop `colmap-metal`), and C++ gravity/LiDAR scale alignment (`plinth_align.mm`) natively inside the app bundle. Python is only invoked for optional PyTorch MPS neural pose (`DA3-Pose` / `VGGT-1B`) fallback.
 - **Configure** the capture as *Object* to isolate the subject or *Environment* to keep the surrounding scene. Object mode enables **Train transparent background** by default. It uses the masks to train opacity, including along the outline. Turn it off to ignore pixels outside the masks.
 - **Image Preparation** defaults to *Fast* for unposed photos and video. It uses Apple Vision masks and skips DA3. *Balanced* keeps the faster photo matching and uses BiRefNet and DA3 when available. *Maximum Quality* uses the full matching settings. The Batch Queue shares this choice. [See the preparation settings](metal/README.md#image-preparation).
@@ -63,8 +63,9 @@ Studio is a native macOS 27+ app built with SwiftUI and Metal 4.1 on top of `lib
 - **Fresh camera estimates** use **Metal Alignment** on 16–256 stills with the Fast preset and default camera settings. Enable **Object → Turntable capture** to align the masked foreground of a rotating subject. Choose **Models & Add-ons → Metal Alignment** to review the terms and download 241 MB. Studio falls back to COLMAP on a missing model, weak solution or failed solver. [Camera settings and build options](metal/README.md#metal-alignment).
 - **Training Quality** is independent of Image Preparation. Choose *Quick* for a 3,000-step preview, *Standard* for 15,000 steps at Auto resolution or *High Quality* for 30,000 steps at full resolution. Quick uses up to half size with a 1,600 px limit on the longer edge and stops adding splats at 500,000. Larger starting clouds stay intact. Choose **Image Size → Half** for the previous Quick settings.
 - **Training strategies** are on by default for all three Studio presets, including the Batch Queue. Each preset shuffles camera passes, prunes using optimizer history and prioritizes detail where multiple photos show errors. Adjust them individually under **Advanced Settings → Expert Tuning**. [Preset defaults and overrides](metal/README.md#training-strategies).
-- **[Hold out test photos](metal/README.md#held-out-photos)** reserves views for evaluation. Studio marks them in the grid and reports PSNR and SSIM when training finishes.
+- **[Hold out test photos](metal/README.md#held-out-photos)** reserves entire source photos for evaluation, keeping all views of a 360° or fisheye photo together when a rig manifest is available. Studio marks them in the grid and reports PSNR and SSIM when training finishes.
 - **Live training** shows the reconstruction in RGB or depth alongside progress, estimated time remaining, and optional **Live Charts**. Select a training photo and use **Compare Photo** (⌘G) to check the splat against the original. Drag to orbit and double-click or double-tap the viewport to reset the camera. Toggle camera positions with ⌘K, pause or resume with Space, and save a snapshot with ⇧⌘S.
+- **[Save Project](metal/README.md#projects-and-camera-export)** (⌘S) writes a `.plinthsplat` package. Save while paused or after training finishes, before editing, to keep the optimizer. Keep the prepared dataset separately for **Continue Training**. **Save COLMAP Cameras** copies the original camera solve to a new folder without the photos.
 - **Ready (`Summary | Edit | Export`)** lets you review test PSNR/SSIM and memory. Use the viewport’s inspector button or ⌥⌘0 to hide or restore the right panel. Edit with FP16 compact, Auto-Level, Recenter, AABB/Sphere crop, GPU Morton decimation and 10-level Undo/Redo. Export **SOG v3**, **SPZ v4**, `.splat`, `.ply`, native **360° turntable MP4** (`AVAssetWriter` H.264, `720p`/`1080p`, `4s`/`6s`/`8s`) and photo-projected textured `.usdz` / `.glb` / `.obj` meshes with Quick Look preview. Use **Batch Queue** (`⇧⌘B`) for unattended capture-to-export runs across multiple folders.
 
 ---
@@ -124,7 +125,7 @@ python3 metal/scripts/capture_to_splat.py /path/to/walkthrough.mov --out ./out/v
 python3 metal/scripts/capture_to_splat.py /path/to/turntable_photos --out ./out/turntable --turntable --transparent-background --visual-hull-cull
 ```
 
-Video extraction replaces previously generated frames only after a successful run. If an older `video_frames` directory contains files but lacks the staging marker, choose a fresh `--out` directory to preserve those files.
+The CLI stops on `ffmpeg` decoding errors and replaces previously generated frames only after a successful run. If an older `video_frames` directory contains files but lacks the staging marker, choose a fresh `--out` directory to preserve those files.
 
 ### Training CLI (`instantgs-train`)
 
@@ -238,7 +239,7 @@ All Apple Silicon / Metal 4.1 code lives under `metal/` (plus `CMakeLists.txt` a
 | `metal/scripts/` | `capture_to_splat.py`, `neural_pose.py`, `auto_mask.py`, `fetch_tandt_db.py`, `benchmark_scenes.py`, `train_mps.py` |
 | `metal/python/` | `instantgs_metal` package with pybind11 bindings and zero-copy PyTorch MPS autograd |
 | `metal/homebrew/` | Homebrew formula (`instantgs-metal.rb`) for macOS arm64 |
-| `metal/tests/` | Native verification suites (Phases 1–4, Waves 5–20, Studio engine, Python bindings) |
+| `metal/tests/` | Native verification suites, Studio engine and preparation tests, Python pipeline and bindings tests |
 
 Native tests are off by default. CI enables them explicitly. To build them locally and run key suites with Metal GPU Shader Validation enabled, use the following commands.
 
@@ -254,7 +255,9 @@ MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave22-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave23-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave24-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave25-test
+MTL_SHADER_VALIDATION=1 ./build/instantgs-metal-wave26-test
 MTL_SHADER_VALIDATION=1 ./build/instantgs-studio-test
+python3 -m unittest -v metal.tests.test_holdout
 ```
 
 See [metal/README.md](metal/README.md#running-verification-suites) for the full test list.
@@ -281,7 +284,7 @@ Additional upstream projects, papers, and inspirations integrated or referenced 
 - [**colmap-metal**](https://github.com/lanxinger/colmap-metal) — Metal GPU SIFT + `ColmapSparse` & desktop `global_mapper` SfM
 - [**PlayCanvas SOG v3**](https://github.com/playcanvas/splat-transform) — Compressed Gaussian scene format & over-unity opacity profile
 - [**Niantic Labs SPZ**](https://github.com/nianticlabs/spz) — SPZ v4 export and v2–v4 import
-- [**Brush**](https://github.com/ArthurBrussee/brush) & [**Gossamer**](https://github.com/Fabric-Project/Gossamer) — Quality schedule, parallel tile slicing, UI & calibration inspirations
+- [**Brush**](https://github.com/ArthurBrussee/brush) & [**Gossamer**](https://github.com/Fabric-Project/Gossamer) — Quality schedule, parallel tile slicing, UI & calibration inspirations. [Gossamer 0.3](https://github.com/Fabric-Project/Gossamer/releases/tag/Releases/0.3) informed Studio’s project workflow, video trimming, whole-photo evaluation and batched PLY export. [Adaptation notes](metal/gossamer/NOTICE.md).
 - [**NVIDIA PPISP**](https://github.com/nv-tlabs/ppisp) (Apache-2.0) — Physically-based per-photo/per-lens exposure, vignetting, color homography & tone curve ISP model
 - **3D Gaussian Splatting**, **Mip-Splatting**, **2DGS**, **3DGS-MCMC**, **BilaGrid**, **Depth Anything V3**, **VGGT-1B**, **BiRefNet**, and **SAD-GS**
 

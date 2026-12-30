@@ -7,12 +7,18 @@ struct ContentView: View {
 
     var body: some View {
         Group {
-            if vm.probe == nil && !vm.hasScene {
+            if vm.probe == nil {
                 EmptyScreen(vm: vm)
             } else {
-                MainScreen(vm: vm)
+                VStack(spacing: 0) {
+                    StudioStageBar(vm: vm)
+                    MainScreen(vm: vm)
+                }
+                .toolbar { StudioRunToolbar(vm: vm) }
+                .toolbar(removing: .title)
             }
         }
+        .disabled(vm.isWritingProject)
         .frame(minWidth: 860, minHeight: 580)
         .overlay {
             if globalDropTargeted && !vm.isWorkingPhase {
@@ -27,7 +33,7 @@ struct ContentView: View {
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $globalDropTargeted) { providers in
-            guard !vm.isWorkingPhase, !providers.isEmpty else { return false }
+            guard !vm.isWorkingPhase, !vm.isWritingProject, !providers.isEmpty else { return false }
             let group = DispatchGroup()
             let lock = NSLock()
             var collected: [URL] = []
@@ -272,10 +278,14 @@ private struct SceneArea: View {
         }()
 
         ZStack {
-            if vm.hasScene {
+            if !vm.isWorkingPhase, !vm.isReadyPhase, vm.probe?.isVideo == true, let video = vm.selectedURL {
+                VideoTrimView(videoURL: video, trim: $vm.preprocess.videoTrim).id(video)
+            } else if vm.hasScene && (vm.isReadyPhase || vm.isWorkingPhase || vm.isSparsePreviewOnly) {
                 MetalViewportView(vm: vm)
             } else if let idx = selectedIdx, !vm.isLoadingScene && (!vm.isPreprocessing || vm.isMaskingPreview) {
                 PreTrainingPhotoPreview(vm: vm, index: idx)
+            } else if !vm.isWorkingPhase, let first = vm.displayPhotoPaths.first {
+                StudioInputPreview(vm: vm, path: first)
             } else {
                 PlinthDesign.viewportBackground
                     .overlay {

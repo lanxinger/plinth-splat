@@ -282,14 +282,7 @@ struct ConfigureInspectorView: View {
                 }
                 .buttonStyle(PlinthPrimaryButtonStyle(fullWidth: true))
                 .keyboardShortcut(.defaultAction)
-                .disabled(vm.selectedURL == nil || vm.probe == nil || vm.probe?.kind == "Unknown" || vm.isLoadingScene || vm.isPreprocessing)
-
-                if vm.isPreprocessing {
-                    Button("Cancel", role: .destructive) {
-                        vm.cancelPreprocess()
-                    }
-                    .buttonStyle(PlinthDestructiveButtonStyle(compact: true, fullWidth: true))
-                }
+                .disabled(!vm.canStartSplat)
 
                 Button {
                     vm.openPanelForInput()
@@ -551,7 +544,7 @@ struct ConfigureInspectorView: View {
     @ViewBuilder
     private var poseEstimationControls: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if vm.probe?.kind == "PlinthQuickScan" && vm.localTools["colmap_sparse"] == true {
+            if vm.probe?.kind == "PlinthQuickScan" && vm.params.projectResume == nil && vm.localTools["colmap_sparse"] == true {
                 Toggle("Refine ARKit Poses", isOn: $vm.preprocess.refineQuickScanPoses)
                     .font(.caption.weight(.medium))
                 gossamerNote("Runs Metal SIFT bundle adjustment on ARKit poses before training.")
@@ -853,7 +846,7 @@ struct ConfigureInspectorView: View {
                     get: { Double(vm.params.iterations) },
                     set: { vm.params.iterations = Int($0) }
                 ),
-                in: 500...30_000,
+                in: Double(vm.params.minimumIterations)...Double(max(30_000, vm.params.minimumIterations + 3_000)),
                 step: 500
             )
 

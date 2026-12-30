@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreMedia
 import CoreML
 import Foundation
@@ -11,10 +12,12 @@ struct PreparationTests {
         testPresets()
         testMatchingScope()
         try testCheckpointTargets()
+        try testStudioProject()
         try testCameraOutputs()
         testPhotoDiagnostics()
         try testThumbnailCache()
         try testVideoMotion()
+        try testVideoTrim()
         try testMaskWriter()
         try testParallelStaging()
         try testMaskPrefetch()
@@ -24,8 +27,64 @@ struct PreparationTests {
         try testAlignmentLog()
         try testFisheyeConsensus()
         try testCameraReuse()
+        try testCameraExport()
         testDepthPercentile()
         print("Image preparation tests passed")
+    }
+
+    static func testStudioProject() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: root) }
+        let project = root.appendingPathComponent("Run.plinthsplat")
+        let dataset = root.appendingPathComponent("original")
+        var settings = TrainingParams()
+        settings.apply(.quick)
+        settings.useDepthSupervision = true
+        settings.depthsDir = dataset.appendingPathComponent("depths").path
+        settings.outputDir = "/unused"
+        let training = StudioProject.Training(dataset: dataset, mode: .environment, settings: settings)
+        let run = StudioProject(iteration: 3_000, training: training)
+        func writeFixture(_ dir: URL) throws {
+            let model = run.checkpoint(in: dir)
+            try fm.createDirectory(at: model, withIntermediateDirectories: true)
+            for name in ["config.json", "cameras.json"] { try Data("{}".utf8).write(to: dir.appendingPathComponent(name)) }
+            for name in ["point_cloud.ply", "optimizer.bin"] { try Data("fixture".utf8).write(to: model.appendingPathComponent(name)) }
+        }
+        try run.write(to: project, modelWriter: writeFixture)
+        try run.write(to: project, modelWriter: writeFixture)
+        let loaded = try StudioProject.read(from: project)
+        precondition(loaded.training?.mode == .environment && loaded.training?.settings.outputDir.isEmpty == true)
+        let probe = IGSStudioEngine.probeInput(atPath: project.path)
+        precondition(probe.isTrainedScene && probe.kind == "PlinthProject")
+        let moved = root.appendingPathComponent("moved")
+        let p = try loaded.resumeSettings(in: project, dataset: moved, output: "new-output")
+        precondition(p.outputDir == "new-output" && p.depthsDir == moved.appendingPathComponent("depths").path)
+        precondition(p.iterations == 6_000 && p.strategies == settings.strategies)
+        precondition(p.minimumIterations == 3_500 && p.maxGaussians == 500_000)
+        var manual = p
+        manual.resumePath = "/different"
+        precondition(manual.projectResume == nil && manual.maxGaussians == 0 && manual.minimumIterations == 500)
+        precondition(p.resumePath == run.checkpoint(in: project).appendingPathComponent("point_cloud.ply").path)
+        do {
+            try run.write(to: project) { _ in throw CocoaError(.fileWriteOutOfSpace) }
+            preconditionFailure("Failed project save published")
+        } catch { }
+        let snapshot = StudioProject(iteration: 0, training: nil)
+        func snapshotWriter(_ dir: URL) throws { try Data("scene".utf8).write(to: dir.appendingPathComponent("scene_edited.ply")) }
+        do {
+            try snapshot.write(to: project, modelWriter: snapshotWriter)
+            preconditionFailure("Scene-only save overwrote training state")
+        } catch { }
+        let retained = try StudioProject.read(from: project)
+        precondition(retained.iteration == 3_000)
+        let copy = root.appendingPathComponent("Scene.plinthsplat")
+        try snapshot.write(to: copy, modelWriter: snapshotWriter)
+        let scene = try StudioProject.read(from: copy)
+        precondition(scene.training == nil && scene.scene(in: copy).lastPathComponent == "scene_edited.ply")
+        let files = try fm.contentsOfDirectory(atPath: root.path)
+        precondition(!files.contains { $0.hasPrefix(".plinth-save-") })
     }
 
     static func testCheckpointTargets() throws {
@@ -183,6 +242,128 @@ struct PreparationTests {
             let preserved = try Data(contentsOf: original)
             let files = try FileManager.default.contentsOfDirectory(atPath: root.path)
             precondition(preserved == Data([42]) && !files.contains { $0.hasPrefix(".video_work_stage_") })
+        }
+    }
+
+    static func testVideoTrim() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let movie = root.appendingPathComponent("variable.mp4")
+        let finished = DispatchSemaphore(value: 0)
+        var video: VideoTimeline?
+        var failure: Error?
+        Task {
+            defer { finished.signal() }
+            do {
+                // A one-second empty edit followed by alternating 3/8 and
+                // 1/8 second frames. Movie time and media time differ.
+                // Keep the index intact when damaging the video payload below.
+                let writer = try AVAssetWriter(outputURL: movie, fileType: .mp4)
+                writer.shouldOptimizeForNetworkUse = true
+                let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+                    AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 64, AVVideoHeightKey: 64,
+                    AVVideoCompressionPropertiesKey: [AVVideoMaxKeyFrameIntervalKey: 1]
+                ])
+                let pixels = CVPixelBufferCreationAttributes(pixelFormatType: .init(rawValue: kCVPixelFormatType_32BGRA),
+                                                             size: .init(width: 64, height: 64))
+                let receiver = writer.inputPixelBufferReceiver(for: input, pixelBufferAttributes: pixels)
+                try writer.start()
+                writer.startSession(atSourceTime: .zero)
+                for i in 0..<40 {
+                    var image = try CVMutablePixelBuffer(pixels)
+                    image.accessUnsafeMutableRawPlaneBytes { planes in
+                        let level = i == 1 ? 64 : i == 2 ? 192 : 20 + i * 5
+                        _ = planes[0].bytes.initializeMemory(as: UInt8.self, repeating: UInt8(level))
+                    }
+                    let pts = CMTime(value: Int64(8 + i * 2 + i % 2), timescale: 8)
+                    try await receiver.append(CVReadOnlyPixelBuffer(image), with: pts)
+                }
+                writer.endSession(atSourceTime: CMTime(value: 11, timescale: 1))
+                receiver.finish()
+                await writer.finishWriting()
+                if let error = writer.error { throw error }
+                video = try await VideoTimeline(url: movie)
+            } catch { failure = error }
+        }
+        finished.wait()
+        if let failure { throw failure }
+        let timeline = video!
+        let t = { (value: Int64) in CMTime(value: 8 + value, timescale: 8) }
+        precondition(timeline.range.start == t(0) && timeline.range.end == t(80))
+        let first = timeline.frame(at: .zero)!
+        precondition(first.start == t(0) && first.end == t(3))
+        let second = timeline.frame(at: first.start, step: 1)!
+        precondition(second.start == t(3) && second.end == t(4))
+        precondition(timeline.frame(at: second.start, step: -1) == first)
+        precondition((try? timeline.checkedRange(second)) == nil)
+        precondition((try? timeline.checkedRange(CMTimeRange(start: t(1), end: t(8)))) == nil)
+
+        var options = PreprocessOptions()
+        let original = AlignmentSignature(preprocess: options, invertMasks: false)
+        let masks = MaskingSignature(preprocess: options, invertMasks: false)
+        options.videoTrim = CMTimeRange(start: t(3), end: t(7))
+        precondition(original != AlignmentSignature(preprocess: options, invertMasks: false))
+        precondition(masks != MaskingSignature(preprocess: options, invertMasks: false))
+
+        let code = VideoTimecode(startFrame: 1799, origin: t(3), frameDuration: CMTime(value: 1001, timescale: 30000),
+                                 fps: 30, dropFrame: true)
+        precondition(code.label(at: t(3)) == "00:00:59;29")
+        precondition(code.label(at: t(3) + code.frameDuration) == "00:01:00;02")
+        let midnight = VideoTimecode(startFrame: 24 * 3600 * 25 - 1, origin: .zero,
+                                     frameDuration: CMTime(value: 1, timescale: 25), fps: 25, dropFrame: false)
+        precondition(midnight.label(at: midnight.frameDuration) == "00:00:00:00")
+        let fine = VideoTimecode(startFrame: 239, origin: .zero, frameDuration: CMTime(value: 1, timescale: 240),
+                                 fps: 240, dropFrame: false)
+        precondition(fine.label(at: fine.frameDuration) == "00:00:01:000")
+        precondition(VideoTimecode.elapsed(t(3) - t(0)) == "00:00:00.375")
+
+        func extract(_ url: URL, _ clip: CMTimeRange?, fast: Bool = false) throws -> Int {
+            try NativeCapturePipeline.extractSharpVideoFrames(videoURL: url, outDir: root, fps: 2, maxFrames: 8,
+                isEquirectangular: fast, trim: clip, cancelToken: NativePipelineCancelToken(),
+                onStatus: { _ in }, onLog: { _ in }).frameCount
+        }
+        let pair = try extract(movie, options.videoTrim)
+        precondition(pair == 2)
+        // Verify that the two JPEGs are precisely the marked frames, in
+        // presentation order. Allow for the video and JPEG color transforms.
+        for (index, level) in [64, 192].enumerated() {
+            let file = root.appendingPathComponent("video_work/images/frame_0000\(index + 1).jpg")
+            let source = CGImageSourceCreateWithURL(file as CFURL, nil)!
+            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)!
+            let ctx = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 1,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            precondition(abs(Int(ctx.data!.load(as: UInt8.self)) - level) < 15)
+        }
+        let interval = CMTimeRange(start: t(8), end: t(72))
+        for fast in [false, true] {
+            let count = try extract(movie, interval, fast: fast)
+            precondition((2...8).contains(count))
+        }
+
+        // A readable prefix does not make the entire movie usable.
+        var data = try Data(contentsOf: movie)
+        let payload = data.range(of: Data("mdat".utf8))!.upperBound
+        let damage = (payload + data.count) / 2
+        data.replaceSubrange(damage..., with: Data(repeating: 0xa5, count: data.count - damage))
+        let broken = root.appendingPathComponent("damaged.mp4")
+        try data.write(to: broken)
+        let prefix = try extract(broken, options.videoTrim)
+        precondition(prefix == 2)
+        let sentinel = root.appendingPathComponent("video_work/images/frame_00001.jpg")
+        let previous = try Data(contentsOf: sentinel)
+        for fast in [false, true] {
+            do {
+                _ = try extract(broken, nil, fast: fast)
+                preconditionFailure("Accepted a partially decoded movie")
+            } catch {
+                precondition(error.localizedDescription.contains(broken.lastPathComponent))
+            }
+            let kept = try Data(contentsOf: sentinel)
+            let files = try fm.contentsOfDirectory(atPath: root.path)
+            precondition(kept == previous && !files.contains { $0.hasPrefix(".video_work_stage_") })
         }
     }
 
@@ -542,6 +723,60 @@ struct PreparationTests {
         frame(0, circular: false)
         for i in 2..<5 { frame(i, circular: true) }
         precondition(projection() == "fisheye")
+    }
+
+    static func testCameraExport() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        for (path, ext) in [("colmap/sparse/0", "txt"), ("sparse", "bin")] {
+            let dataset = root.appendingPathComponent(ext)
+            let sparse = dataset.appendingPathComponent(path)
+            let folder = root.appendingPathComponent("export-\(ext)")
+            try fm.createDirectory(at: sparse, withIntermediateDirectories: true)
+            let manifest = (ext == "txt" ? dataset.appendingPathComponent("colmap") : dataset)
+                .appendingPathComponent("rig_manifest.json")
+            try Data(#"{"frames":[]}"#.utf8).write(to: manifest)
+            let names = ["cameras", "images", "rigs", "frames", "points3D"]
+            for name in names {
+                precondition(CameraExport.source(for: dataset) == nil)
+                let bytes = ext == "txt" ? Data("# \(name) 01 left/photo 1.jpg\n".utf8) : Data([0, 255, UInt8(name.count)])
+                try bytes.write(to: sparse.appendingPathComponent("\(name).\(ext)"))
+            }
+            try Data([1]).write(to: sparse.appendingPathComponent("unrelated.jpg"))
+            let source = CameraExport.source(for: dataset)!
+            precondition(source.path == sparse.path)
+            try CameraExport.save(source: source, to: folder)
+            let saved = folder.appendingPathComponent("sparse/0")
+            let exported = try fm.contentsOfDirectory(atPath: saved.path)
+            precondition(Set(exported) == Set(names.map { "\($0).\(ext)" }))
+            for file in exported {
+                precondition(fm.contentsEqual(atPath: sparse.appendingPathComponent(file).path,
+                                              andPath: saved.appendingPathComponent(file).path))
+            }
+            precondition(fm.contentsEqual(atPath: manifest.path, andPath: folder.appendingPathComponent("rig_manifest.json").path))
+            do {
+                try CameraExport.save(source: source, to: folder)
+                preconditionFailure("Replaced an existing camera export")
+            } catch CocoaError.fileWriteFileExists {}
+            if ext == "txt" {
+                // A higher-priority camera pair with only a PLY must not
+                // accidentally export an older, complete nested solve.
+                let active = dataset.appendingPathComponent("sparse")
+                try fm.createDirectory(at: active, withIntermediateDirectories: false)
+                for file in ["cameras.bin", "images.bin", "points3D.ply"] {
+                    try Data([1]).write(to: active.appendingPathComponent(file))
+                }
+                precondition(CameraExport.source(for: dataset) == nil)
+            }
+            try fm.removeItem(at: sparse.appendingPathComponent("images.\(ext)"))
+            let other = root.appendingPathComponent("incomplete")
+            do {
+                try CameraExport.save(source: source, to: other)
+                preconditionFailure("Exported an incomplete camera model")
+            } catch CocoaError.fileReadCorruptFile {}
+            precondition(!fm.fileExists(atPath: other.path))
+        }
     }
 
     static func testCameraReuse() throws {

@@ -25,6 +25,15 @@ void check(bool cond, const std::string& msg) {
     if (!cond) throw std::runtime_error("ASSERT FAILED: " + msg);
 }
 
+NSString* save_project(IGSStudioEngine* eng, const fs::path& root) {
+    fs::create_directory(root);
+    NSString* path = [NSString stringWithUTF8String:root.c_str()];
+    NSError* error = nil;
+    if (![eng writeProjectModelTo:path error:&error])
+        throw std::runtime_error(error ? error.localizedDescription.UTF8String : "Save Studio project");
+    return path;
+}
+
 void verify_texture_has_signal(id<MTLTexture> tex, const std::string& label) {
     const NSUInteger w = tex.width, h = tex.height;
     std::vector<uint8_t> buf(w * h * 4u, 0);
@@ -92,6 +101,12 @@ void test_reopened_projection(IGSStudioEngine* eng, const fs::path& root) {
         check(sum > 0 && std::abs(x / sum - (i ? 63.5 : 95.5)) < .1 && std::abs(y / sum - (i ? 63.5 : 47.5)) < .1,
               "Reopened Studio camera must use the recorded principal point or default to center");
     }
+    const auto copy = root / "copy";
+    save_project(eng, copy);
+    const auto reopened = igs::load_model_folder(copy.string());
+    check(reopened.train_cameras.size() == 2 && reopened.train_cameras[0].cx == 95.5 &&
+          reopened.train_cameras[0].cy == 47.5 && reopened.train_cameras[1].cx == 63.5,
+          "Project copy changed a loaded camera's principal point");
     std::printf("[Studio Test] Off-center and legacy checkpoint projection OK\n");
 }
 
@@ -112,6 +127,38 @@ void test_export_snapshot(IGSStudioEngine* eng, const fs::path& root) {
           "Prepared exports must retain the original scene revision and target");
     [eng undoEdit];
     std::printf("[Studio Test] Immutable export snapshots OK\n");
+}
+
+void test_edited_ply(IGSStudioEngine* eng, const fs::path& root) {
+    // Keep every other point across the boundary between two output batches.
+    constexpr uint32_t P = 2 * (8192 + 3);
+    std::vector<float> xyz(3*P), sc(3*P, -2), rot(4*P), op(P, 1), dc(3*P);
+    for (size_t i = 0; i < P; ++i) {
+        xyz[3*i] = i % 2 ? 1 : -1;
+        xyz[3*i+1] = float(i) / P;
+        rot[4*i] = 1;
+    }
+    const std::string path = (root / "edit.ply").string();
+    igs_metal::export_ply(path, {P, 0, xyz.data(), sc.data(), rot.data(), op.data(), dc.data(), nullptr, {}});
+    NSString* file = [NSString stringWithUTF8String:path.c_str()];
+    NSError* error = nil;
+    check([eng loadTrainedSceneAtPath:file error:&error], "Open PLY before crop");
+    [eng cropBoxMinX:0 minY:-2 minZ:-2 maxX:2 maxY:2 maxZ:2 keepInside:YES];
+    [eng scaleSceneBy:2];
+    IGSExportResult* saved = [eng exportPLYCheckpointToDir:file error:&error];
+    check(saved.gaussianCount == P / 2, "Edited PLY snapshot count");
+    igs_metal::OwnedGaussianData loaded;
+    igs_metal::load_ply_gaussians(path, loaded);
+    check(loaded.count == P / 2, "Edited PLY header count");
+    for (size_t i = 0; i < loaded.count; ++i)
+        check(loaded.means3D[3*i] == 2 && loaded.means3D[3*i+1] == 2 * xyz[3*(2*i+1)+1],
+              "Edited PLY lost a transform or skipped a surviving splat");
+    const auto standalone = root / "standalone";
+    save_project(eng, standalone);
+    check(!fs::exists(standalone / "config.json") && !fs::exists(standalone / "point_cloud") &&
+          [eng loadTrainedSceneAtPath:[NSString stringWithUTF8String:(standalone / "scene_edited.ply").c_str()]
+                                error:&error] && eng.currentSnapshot.aliveCount == P / 2,
+          "Camera-free projects should reopen as standalone edited PLY files");
 }
 
 void test_compare_projection(IGSStudioEngine* eng, const fs::path& root) {
@@ -255,6 +302,63 @@ void test_holdout_and_cancellation(IGSStudioEngine* eng, const fs::path& root) {
     std::printf("[Studio Test] Final holdout, diagnostics and cancellation OK\n");
 }
 
+void test_project_roundtrip(IGSStudioEngine* eng, const fs::path& root) {
+    // Reuse the ten-image holdout fixture with off-center cameras and a white background.
+    IGSTrainConfig* cfg = [IGSTrainConfig new];
+    cfg.sourcePath = [NSString stringWithUTF8String:root.c_str()];
+    cfg.iterations = 20;
+    cfg.resolution = 1;
+    cfg.progressive = NO;
+    cfg.evalSplit = YES;
+    cfg.nativePrincipalPoint = YES;
+    cfg.optPP = YES;
+    cfg.poseFromIter = 1;
+    cfg.whiteBackground = YES;
+    cfg.saveResume = NO;
+    NSError* error = nil;
+    check([eng startTrainingWithConfig:cfg error:&error] && [eng stepTraining:4 error:&error].iteration == 4,
+          "Start resumable training project");
+    const auto live = root / "live";
+    NSString* livePath = save_project(eng, live);
+    const auto before = igs::load_model_folder(live.string());
+    check(eng.currentSnapshot.isLiveTraining && before.train_cameras.size() == 8 && before.test_cameras.size() == 2 &&
+          fs::file_size(live / "point_cloud/iteration_4/optimizer.bin") > 0,
+          "Project save should include the live optimizer even with saveResume off");
+    check([eng exportPLYCheckpointToDir:[NSString stringWithUTF8String:(root / "plain").c_str()] error:&error] &&
+          !fs::exists(root / "plain/point_cloud/iteration_4/optimizer.bin"),
+          "Project save must not change ordinary checkpoint export options");
+
+    check([eng handoffLiveToEdit:&error], "Hand off the live project");
+    [eng scaleSceneBy:2];
+    [eng rotateSceneAxis:1 degrees:90];
+    const auto edited = root / "edited";
+    NSString* editedPath = save_project(eng, edited);
+    const auto after = igs::load_model_folder(edited.string());
+    check(after.eval && after.background[0] == 1 && after.train_cameras.size() == 8 && after.test_cameras.size() == 2 &&
+          std::abs(after.cameras_extent - 2 * before.cameras_extent) < 1e-5 &&
+          !fs::exists(edited / "point_cloud/iteration_0/optimizer.bin"), "Wrong edited project metadata");
+    auto verify_pose = [](const igs::CameraEntry& a, const igs::CameraEntry& b) {
+        check(a.name == b.name && a.fx == b.fx && a.fy == b.fy && a.cx == b.cx && a.cy == b.cy &&
+              std::abs(b.position[0] - 2 * a.position[2]) < 1e-5 &&
+              std::abs(b.position[2] + 2 * a.position[0]) < 1e-5 && std::abs(b.rotation[2] - 1) < 1e-5,
+              "Edited project lost camera intrinsics or stored a stale pose");
+    };
+    verify_pose(before.train_cameras.front(), after.train_cameras.front());
+    verify_pose(before.test_cameras.front(), after.test_cameras.front());
+    const auto points = igs::load_ply(before.ply_path);
+    const auto transformed = igs::load_ply((edited / "point_cloud/iteration_0/point_cloud.ply").string());
+    check(points.count > 0 && points.count == transformed.count &&
+          std::abs(transformed.xyz[2] + 2 * points.xyz[0]) < 1e-5, "Project splats must move with cameras");
+    check([eng loadTrainedSceneAtPath:editedPath error:&error] && eng.currentSnapshot.isEditing &&
+          eng.currentSnapshot.cameraCount == 8 && eng.currentSnapshot.testCameraCount == 2,
+          "Reload the edited project in Studio");
+    cfg.resumePath = livePath;
+    check([eng startTrainingWithConfig:cfg error:&error] && eng.currentSnapshot.resumed &&
+          eng.currentSnapshot.iteration == 4 && [eng stepTraining:1 error:&error].iteration == 5,
+          "Restore the live project and continue training");
+    std::printf("[Studio Test] Live project resume and transformed edit project OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -384,9 +488,11 @@ int main() {
                 check(loaded.sh_rest_f.size() == 72 && loaded.sh_rest_f.back() == 0.5f,
                       "SH4 term lost during Studio rotation or SPZ export");
 
+                test_edited_ply(sEng, synthDir);
                 test_reopened_projection(sEng, fs::path(synthDir) / "checkpoint");
                 test_compare_projection(sEng, fs::path(synthDir) / "compare");
                 test_holdout_and_cancellation(sEng, fs::path(synthDir) / "compare");
+                test_project_roundtrip(sEng, fs::path(synthDir) / "compare");
                 fs::remove_all(synthDir);
             }
 
