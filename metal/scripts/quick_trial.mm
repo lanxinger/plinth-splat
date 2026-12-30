@@ -3,11 +3,15 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 int main(int argc, char** argv) {
     @autoreleasepool {
-        if (argc != 7) {
-            std::fprintf(stderr, "Usage: instantgs-quick-trial SCENE OUT SEED SHUFFLE PRUNE_FRACTION MULTIVIEW\n");
+        const char* tier = argc == 8 ? argv[7] : "quick";
+        const bool quick = std::strcmp(tier, "quick") == 0;
+        const bool high = std::strcmp(tier, "high-quality") == 0;
+        if ((argc != 7 && argc != 8) || (!quick && !high && std::strcmp(tier, "standard") != 0)) {
+            std::fprintf(stderr, "Usage: instantgs-quick-trial SCENE OUT SEED SHUFFLE PRUNE_FRACTION MULTIVIEW [quick|standard|high-quality]\n");
             return 2;
         }
         NSError* error = nil;
@@ -17,12 +21,15 @@ int main(int argc, char** argv) {
         auto cfg = [IGSTrainConfig new];
         cfg.sourcePath = [NSString stringWithUTF8String:argv[1]];
         cfg.outputDir = [NSString stringWithUTF8String:argv[2]];
-        cfg.iterations = 3000;
-        cfg.resolution = -2;
-        cfg.maxGaussians = 500000;
-        cfg.qualityPreset = 0;
+        // Match TrainingParams.apply(_:) for a fresh, unmasked Studio session.
+        cfg.iterations = quick ? 3000 : (high ? 30000 : 15000);
+        cfg.resolution = quick ? -2 : (high ? 1 : -1);
+        cfg.maxGaussians = quick ? 500000 : 0;
+        cfg.qualityPreset = quick ? 0 : 2;
         cfg.progressive = YES;
-        cfg.useBilaGrid = NO;
+        cfg.useBilaGrid = !quick;
+        cfg.emaFinal = !quick;
+        cfg.optPP = high;
         cfg.exifExposure = YES;
         cfg.depthsDir = @"none";
         cfg.masksDir = @"none";
@@ -54,6 +61,8 @@ int main(int argc, char** argv) {
             }
         }
         if (!s.isFinished || s.lastEvalIter != cfg.iterations) return 1;
+        std::printf("PRESET %s %u %d %u %u %d %d %d\n", tier, s.lastEvalIter, cfg.resolution,
+                    cfg.maxGaussians, cfg.qualityPreset, cfg.useBilaGrid, cfg.emaFinal, cfg.optPP);
         std::printf("SCORE %u %u %ld %ld %.9f %.9f %.6f\n", before.gaussianCount, s.gaussianCount,
                     long(s.cameraCount), long(s.testCameraCount), s.lastEvalPSNR, s.lastEvalSSIM, s.elapsedSec);
     }

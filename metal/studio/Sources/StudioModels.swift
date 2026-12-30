@@ -137,6 +137,13 @@ enum TrainingPreset: String, CaseIterable, Identifiable {
         }
     }
 
+    var defaultQualityPreset: Int {
+        switch self {
+        case .quick: return 0 // Auto
+        case .standard, .highQuality: return 2 // Quality
+        }
+    }
+
     var badge: String {
         switch self {
         case .quick: return "3K · Preview"
@@ -395,7 +402,7 @@ struct TrainingStrategies: Codable, Equatable {
     var optimizerPruning = false
     var multiviewError = false
 
-    static let quick = TrainingStrategies(shuffleViews: true, optimizerPruning: true, multiviewError: true)
+    static let allEnabled = TrainingStrategies(shuffleViews: true, optimizerPruning: true, multiviewError: true)
 }
 
 struct TrainingParams {
@@ -450,22 +457,23 @@ struct TrainingParams {
     var saveResume: Bool = false
     var outputDir: String = ""
 
-    private var isQuickPreview: Bool {
-        preset == .quick && resolution == Self.previewResolution &&
-            iterations <= preset.defaultIterations && qualityPreset == 0 &&
+    private var usesPresetProfile: Bool {
+        resolution == preset.defaultResolution && qualityPreset == preset.defaultQualityPreset &&
             !useMCMC && resumePath.isEmpty
     }
 
     // Auto at 3K uses the quality schedule. Limit growth without truncating input points.
-    var maxGaussians: UInt32 { isQuickPreview ? 500_000 : 0 }
+    var maxGaussians: UInt32 {
+        preset == .quick && usesPresetProfile && iterations <= preset.defaultIterations ? 500_000 : 0
+    }
 
     var strategies: TrainingStrategies {
         get {
             if let strategyOverride { return strategyOverride }
-            // Only the default progressive Quick schedule was benchmarked.
-            guard isQuickPreview, iterations == preset.defaultIterations, progressive,
+            // Apply the measured defaults only to fresh, preset-length 3D schedules.
+            guard usesPresetProfile, iterations == preset.defaultIterations, progressive,
                   batchSize == 0, !use2DGS else { return TrainingStrategies() }
-            return .quick
+            return .allEnabled
         }
         set { strategyOverride = newValue }
     }
@@ -475,9 +483,9 @@ struct TrainingParams {
         strategyOverride = nil
         iterations = preset.defaultIterations
         resolution = preset.defaultResolution
+        qualityPreset = preset.defaultQualityPreset
         switch preset {
         case .quick:
-            qualityPreset = 0
             progressive = true
             useMipSplatting = true
             useSSIM11x11 = true
@@ -491,7 +499,6 @@ struct TrainingParams {
             lambdaDistort = 0.0
             lambdaOpacityReg = 0.0
         case .standard:
-            qualityPreset = 2
             progressive = true
             useMipSplatting = true
             useSSIM11x11 = true
@@ -506,7 +513,6 @@ struct TrainingParams {
             lambdaDistort = 0.0
             lambdaOpacityReg = 0.0
         case .highQuality:
-            qualityPreset = 2
             progressive = true
             useMipSplatting = true
             useSSIM11x11 = true

@@ -15,6 +15,29 @@ from metal.scripts import benchmark_quick, benchmark_scenes, benchmark_workspace
 
 
 class QuickBenchmarkTests(unittest.TestCase):
+    def test_tier_settings_and_growth_limits(self):
+        def trial(tier, preset, count=750000):
+            output = f"TRAIN a\nTEST b\n{preset}SCORE 100 {count} 1 1 27.1 0.85 12.5\n"
+            with tempfile.TemporaryDirectory() as work, mock.patch.object(
+                subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=output)
+            ) as run:
+                row = benchmark_quick.run_trial(Path("binary"), Path(work) / "scene", 42, "Shuffle",
+                                                (1, 0, 0), 2, tier)
+                self.assertEqual(run.call_args.args[0][7:], [] if tier == "quick" else [tier])
+                self.assertEqual(row["tier"], tier)
+                self.assertEqual(row["final"], count)
+
+        standard = "PRESET standard 15000 -1 0 2 1 1 0\n"
+        high = "PRESET high-quality 30000 1 0 2 1 1 1\n"
+        trial("quick", "", 500000)  # Original control binaries predate the PRESET line.
+        trial("standard", standard)
+        trial("high-quality", high)
+        for tier, preset, count in [("quick", "", 500001), ("standard", standard, 2000001),
+                                    ("standard", "", 100), ("high-quality", standard, 100),
+                                    ("high-quality", high.replace("30000", "15000"), 100)]:
+            with self.subTest(tier=tier, preset=preset, count=count), self.assertRaises(ValueError):
+                trial(tier, preset, count)
+
     def test_quality_and_time_must_pass_on_each_scene(self):
         rows = []
         for scene in benchmark_quick.SCENES:
@@ -37,6 +60,17 @@ class QuickBenchmarkTests(unittest.TestCase):
                 row["seconds"] = 99
         summary = benchmark_quick.report(rows, [42, 137])
         self.assertIn("Passed on all scenes — Shuffle\n", summary)
+        with self.assertRaisesRegex(ValueError, "Mixed training tiers"):
+            benchmark_quick.report(rows, [42, 137], tier="standard")
+        for tier, label in [("standard", "Standard"), ("high-quality", "High Quality")]:
+            controls = benchmark_quick.tier_modes(tier, pairs=True)
+            self.assertEqual(controls[label], (0, 0, 0))
+            self.assertNotIn("Quick", controls)
+            staged = [dict(r, tier=tier, mode=label if r["mode"] == "Quick" else r["mode"]) for r in rows]
+            summary = benchmark_quick.report(staged, [42, 137], tier=tier)
+            self.assertIn(f"# Studio {label} training comparison", summary)
+            self.assertIn(f"The {label} row is the control with all three strategies off.", summary)
+            self.assertIn("Passed on all scenes — Shuffle\n", summary)
         for invalid in [rows[:-1], rows + [rows[-1]]]:
             with self.assertRaises(ValueError):
                 benchmark_quick.report(invalid, [42, 137])
